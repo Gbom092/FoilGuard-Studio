@@ -1,0 +1,33 @@
+# Dependências do FoilGuard Studio
+# Instale com:  pip install -r requirements.txt
+
+numpy>=1.24
+scipy>=1.10
+pandas>=2.0
+matplotlib>=3.7
+openpyxl>=3.1
+PyYAML>=6.0
+
+# Recomendado — acelera ~10x o túnel de vento LBM-LES (aba 6). Sem ele o
+# túnel roda em NumPy, com o mesmo resultado.
+numba>=0.58
+
+# Opcional — GPU NVIDIA para o túnel LBM (aba 6 e comando flow --backend cupy).
+# Escolha o pacote da sua versão do CUDA:  pip install cupy-cuda12x
+# cupy-cuda12x>=13
+
+# SciPy é usado também na condição inicial potencial do LBM.
+
+# Opcional — acelera muito a otimização (pré-filtro antes do XFOIL).
+# O software funciona sem ele; instale com:  pip install neuralfoil
+# neuralfoil>=0.3
+
+# Testes (opcional em produção)
+pytest>=7.4
+
+# Notas:
+# - tkinter faz parte da biblioteca padrão do Python, mas em algumas
+#   distribuições Linux precisa ser instalado à parte:
+#       sudo apt install python3-tk
+# - O XFOIL é um executável externo e NÃO é instalado por pip.
+#   Consulte a seção "Instalação do XFOIL" no README.

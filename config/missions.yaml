@@ -1,0 +1,304 @@
+# ============================================================================
+# Perfis de missão
+#
+# Cada missão define um conjunto coerente de parâmetros de análise, métricas e
+# pesos, refletindo o que a aeronave precisa fazer. Carregue uma missão pela
+# GUI (aba de seleção) ou pelo comando:
+#
+#   python main.py selection --mission carga_maxima
+#
+# Os valores aqui SOBRESCREVEM os de default_config.yaml apenas nos campos
+# declarados; todo o restante é herdado.
+# ============================================================================
+
+carga_maxima:
+  descricao: >
+    Missão clássica de AeroDesign: maximizar carga paga com decolagem em pista
+    curta. A distância de decolagem escala com W/(rho*S*CLmax), então CLmax e o
+    CL na faixa de rotação dominam. Faixa de referência baixa (2°–8°) porque é
+    onde a asa opera na rotação e na subida inicial.
+  analysis:
+    alpha_ref_min: 2.0
+    alpha_ref_max: 8.0
+  topsis:
+    configuration: wing
+    metrics:
+      CLmax:
+        criterion: benefit
+        weight: 0.35
+      CLref:
+        criterion: benefit
+        weight: 0.30
+      alpha_stall:
+        criterion: benefit
+        weight: 0.20
+      CL_CDref:
+        criterion: benefit
+        weight: 0.10
+      CDref:
+        criterion: cost
+        weight: 0.05
+
+eficiencia_cruzeiro:
+  descricao: >
+    Missão de eficiência: circuito longo, muitas voltas, carga moderada. A
+    eficiência aerodinâmica na faixa de cruzeiro passa a dominar, e o arrasto
+    mínimo importa mais que o CLmax. Faixa de referência deslocada para os
+    ângulos baixos típicos de cruzeiro.
+  analysis:
+    alpha_ref_min: 1.0
+    alpha_ref_max: 6.0
+  topsis:
+    configuration: wing
+    metrics:
+      CL_CDref:
+        criterion: benefit
+        weight: 0.40
+      CDref:
+        criterion: cost
+        weight: 0.25
+      CLref:
+        criterion: benefit
+        weight: 0.20
+      CDmin:
+        criterion: cost
+        weight: 0.10
+      alpha_stall:
+        criterion: benefit
+        weight: 0.05
+
+asa_voadora_estavel:
+  descricao: >
+    Asa voadora sem empenagem horizontal. A estabilidade longitudinal exige Cm
+    controlado — tratado como restrição de piso, não como simples benefício.
+    Perfis que violam o limite recebem penalização de 70% do score.
+  topsis:
+    configuration: flying_wing
+    metrics:
+      # Alvo, e não piso: numa asa voadora o momento precisa ser levemente
+      # positivo para trimar sem empenagem. Tratado como piso ("acima de X é
+      # sempre melhor"), o ranking premia o extremo — e o extremo é um perfil
+      # invertido, que tem Cm alto justamente por não sustentar.
+      CMref:
+        criterion: target
+        weight: 0.32
+        target: 0.03
+      CLmax:
+        criterion: benefit
+        weight: 0.23
+      CL_CDref:
+        criterion: benefit
+        weight: 0.20
+      CLref:
+        criterion: benefit
+        weight: 0.15
+      alpha_stall:
+        criterion: benefit
+        weight: 0.10
+
+empenagem_horizontal:
+  descricao: >
+    Estabilizador horizontal convencional. Opera em CL baixo na maior parte do
+    envelope; o que se paga é arrasto parasita e o que se exige é autoridade de
+    controle simétrica. Faixa de referência centrada em zero.
+  analysis:
+    alpha_ref_min: -4.0
+    alpha_ref_max: 4.0
+  topsis:
+    configuration: horizontal_tail
+    metrics:
+      CDmin:
+        criterion: cost
+        weight: 0.30
+      CMref:
+        criterion: target
+        weight: 0.25
+        target: 0.0
+      CL_CDref:
+        criterion: benefit
+        weight: 0.20
+      alpha_stall:
+        criterion: benefit
+        weight: 0.15
+      CDref:
+        criterion: cost
+        weight: 0.10
+
+empenagem_invertida:
+  descricao: >
+    Estabilizador com perfil invertido, gerando carga negativa por projeto. O
+    alvo de CM é diferente de zero e a proximidade desse alvo domina os pesos.
+    Ajuste 'target' conforme o dimensionamento da sua aeronave.
+  analysis:
+    alpha_ref_min: -6.0
+    alpha_ref_max: 2.0
+  topsis:
+    configuration: horizontal_tail_inverted
+    metrics:
+      CMref:
+        criterion: target
+        weight: 0.35
+        target: -0.08
+      CDmin:
+        criterion: cost
+        weight: 0.22
+      CLmin:
+        criterion: cost
+        weight: 0.18
+      CL_CDref:
+        criterion: benefit
+        weight: 0.15
+      alpha_stall:
+        criterion: benefit
+        weight: 0.10
+
+empenagem_vertical:
+  descricao: >
+    Deriva/leme. Perfil simétrico operando em torno de alpha = 0; arrasto
+    mínimo e inclinação da curva de sustentação (autoridade direcional) são o
+    que importa.
+  analysis:
+    alpha_min: -20.0
+    alpha_max: 20.0
+    alpha_ref_min: -5.0
+    alpha_ref_max: 5.0
+  topsis:
+    configuration: vertical_tail
+    metrics:
+      CDmin:
+        criterion: cost
+        weight: 0.35
+      CL_alpha:
+        criterion: benefit
+        weight: 0.25
+      CDref:
+        criterion: cost
+        weight: 0.20
+      alpha_stall:
+        criterion: benefit
+        weight: 0.20
+
+construcao_artesanal:
+  descricao: >
+    Variante da missão de carga máxima para equipes cujo processo de fabricação
+    não é rigorosamente controlado. Os pesos da carga máxima ficam com 75% da
+    decisão e a robustez construtiva (módulo 3, defeitos ampliados, agregada
+    pelo pior caso) com 25%: o ranking favorece perfis tolerantes a
+    imperfeições. A robustez roda o XFOIL com defeitos nos
+    topsis.robustness_top_k primeiros de uma pré-classificação sem ela.
+  analysis:
+    alpha_ref_min: 2.0
+    alpha_ref_max: 8.0
+  topsis:
+    configuration: wing
+    robustness_top_k: 15
+    metrics:
+      CLmax:
+        criterion: benefit
+        weight: 0.26
+      CLref:
+        criterion: benefit
+        weight: 0.22
+      robustness:
+        criterion: benefit
+        weight: 0.25
+      alpha_stall:
+        criterion: benefit
+        weight: 0.15
+      CL_CDref:
+        criterion: benefit
+        weight: 0.08
+      CDref:
+        criterion: cost
+        weight: 0.04
+  construction:
+    roughness:
+      k_min: 0.0003
+      k_max: 0.0030
+      n_levels: 4
+    waviness:
+      amplitudes: [0.010, 0.020, 0.030]
+    leading_edge:
+      amplitudes: [0.004, 0.008]
+    aggregate_worst_case: true
+
+# ---------------------------------------------------------------------------
+# Missões herdadas do FoilGuard, agora com as métricas de docilidade e de
+# eficiência trimada.
+# ---------------------------------------------------------------------------
+
+carga_trimada:
+  descricao: >
+    Carga máxima considerando o custo de trimar o avião. Perfis de momento
+    muito negativo sustentam mais, mas exigem carga na empenagem; CL_CD_trim
+    desconta esse arrasto (estimativa k·CM²). A docilidade premia o estol
+    progressivo, que perdoa uma rotação exagerada na decolagem.
+  analysis:
+    alpha_ref_min: 2.0
+    alpha_ref_max: 8.0
+  topsis:
+    configuration: wing
+    metrics:
+      CLmax:
+        criterion: benefit
+        weight: 0.30
+      CLref:
+        criterion: benefit
+        weight: 0.25
+      CL_CD_trim:
+        criterion: benefit
+        weight: 0.20
+      docility:
+        criterion: benefit
+        weight: 0.15
+      alpha_stall:
+        criterion: benefit
+        weight: 0.10
+
+velocidade:
+  descricao: >
+    Circuito rápido (preset "Velocidade" do FoilGuard): ângulos baixos, arrasto
+    mínimo e momento pequeno para não pagar arrasto de trimagem em alta
+    velocidade.
+  analysis:
+    alpha_ref_min: 0.0
+    alpha_ref_max: 3.0
+  topsis:
+    configuration: wing
+    metrics:
+      CDref:
+        criterion: cost
+        weight: 0.35
+      CDmin:
+        criterion: cost
+        weight: 0.25
+      CD_trim:
+        criterion: cost
+        weight: 0.20
+      CL_CDref:
+        criterion: benefit
+        weight: 0.20
+
+stol_agressivo:
+  descricao: >
+    Decolagem e pouso em espaço mínimo (preset "STOL agressivo" do FoilGuard):
+    CLmax e CL em ângulo alto dominam, com docilidade para tolerar a operação
+    perto do estol.
+  analysis:
+    alpha_ref_min: 8.0
+    alpha_ref_max: 12.0
+  topsis:
+    configuration: wing
+    metrics:
+      CLmax:
+        criterion: benefit
+        weight: 0.40
+      CLref:
+        criterion: benefit
+        weight: 0.25
+      docility:
+        criterion: benefit
+        weight: 0.20
+      alpha_stall:
+        criterion: benefit
+        weight: 0.15

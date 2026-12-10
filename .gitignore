@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+outputs/**/*
+!outputs/**/.gitkeep
+
+# Arquivos que não vão para o GitHub
+_to_delete/
+*.tgz
+*.zip
+config/aeronave_predimensionada.yaml
+# Executável do XFOIL: cada usuário baixa o seu (README, seção 1.1)
+xfoil.exe
+# Perfis e polares de entrada (dados do usuário); só a estrutura de pastas vai
+inputs/**/*
+!inputs/**/
+!inputs/**/.gitkeep
+# Windows / editores
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

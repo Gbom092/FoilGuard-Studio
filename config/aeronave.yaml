@@ -1,0 +1,115 @@
+name: exemplo
+cg_x: 0.085
+cg_z: 0.0
+empty_mass_kg: 3.0
+fuselage:
+  length: 1.0
+  max_width: 0.12
+  wetted_area: 0.0
+  skin_friction: 0.008
+  extra_cd0: 0.015
+  munk_factor: 1.0
+surfaces:
+- name: asa
+  kind: wing
+  position:
+  - 0.0
+  - 0.0
+  - 0.0
+  incidence: 0.0
+  symmetric: true
+  n_span: 18
+  n_chord: 6
+  span_distribution: cosine
+  sections:
+  - y: 0.0
+    chord: 0.32
+    offset: 0.0
+    twist: 0.0
+    dihedral: 2.0
+    airfoil: NACA4412
+  - y: 0.7
+    chord: 0.32
+    offset: 0.0
+    twist: 0.0
+    dihedral: 2.0
+    airfoil: NACA4412
+  - y: 1.1
+    chord: 0.22
+    offset: 0.05
+    twist: -2.0
+    dihedral: 0.0
+    airfoil: NACA2412
+  # Comandos articulados. Positivo é bordo de fuga para baixo na horizontal e
+  # para a direita na vertical. Comandos de mesmo nome em superfícies
+  # diferentes defletem juntos — é assim que se monta um elevon.
+  controls:
+  - name: aileron
+    hinge_chord: 0.75      # dobradiça a 75 % da corda local
+    y_start: 0.70
+    y_end: 1.10
+    antisymmetric: true    # o lado espelhado deflete ao contrário
+    gain: 1.0
+    max_deflection: 18.0
+- name: profundor
+  kind: htail
+  position:
+  - 0.75
+  - 0.0
+  - 0.02
+  incidence: -1.5
+  symmetric: true
+  n_span: 8
+  n_chord: 4
+  span_distribution: cosine
+  sections:
+  - y: 0.0
+    chord: 0.18
+    offset: 0.0
+    twist: 0.0
+    dihedral: 0.0
+    airfoil: NACA0009
+  - y: 0.32
+    chord: 0.14
+    offset: 0.02
+    twist: 0.0
+    dihedral: 0.0
+    airfoil: NACA0009
+  controls:
+  - name: profundor
+    hinge_chord: 0.65
+    y_start: 0.0
+    y_end: 0.32
+    antisymmetric: false
+    max_deflection: 20.0
+- name: deriva
+  kind: vtail
+  position:
+  - 0.75
+  - 0.0
+  - 0.02
+  incidence: 0.0
+  symmetric: false
+  n_span: 6
+  n_chord: 3
+  span_distribution: cosine
+  sections:
+  - y: 0.0
+    chord: 0.18
+    offset: 0.0
+    twist: 0.0
+    dihedral: 0.0
+    airfoil: NACA0009
+  - y: 0.22
+    chord: 0.12
+    offset: 0.06
+    twist: 0.0
+    dihedral: 0.0
+    airfoil: NACA0009
+  controls:
+  - name: leme
+    hinge_chord: 0.60
+    y_start: 0.0
+    y_end: 0.22
+    antisymmetric: false
+    max_deflection: 25.0

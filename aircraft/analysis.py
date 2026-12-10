@@ -1,0 +1,809 @@
+r"""Polar 3D da aeronave, trimagem, margem estática e início do estol.
+
+Como o estol é determinado
+--------------------------
+
+Pelo **método da seção crítica**. O VLM entrega o :math:`c_l` de cada faixa; a
+polar viscosa da seção diz qual é o :math:`c_{l\max}` daquela faixa naquele
+Reynolds. O estol da aeronave começa no ângulo em que a primeira faixa alcança
+o próprio limite.
+
+O valor de projeto não é só *quando* isso acontece, mas **onde**. Se a faixa
+crítica está na raiz, o estol começa no centro, a aeronave avisa com tremor e
+os ailerons continuam funcionando. Se está na ponta, o aileron entra na região
+estolada e o avião rola justamente no momento em que o piloto tem menos
+autoridade. É a diferença entre um estol dócil e uma queda de asa — e é uma
+informação que nenhuma análise 2D pode dar, porque depende da distribuição de
+sustentação, que só existe em 3D.
+
+Limites do método
+-----------------
+
+O acoplamento é **fraco**: o VLM não é reresolvido com a sustentação da faixa
+estolada removida. Isso significa que a polar é confiável até o início do
+estol e não descreve o pós-estol. É a mesma limitação do VLM do XFLR5, e a
+razão de o relatório marcar explicitamente o ponto a partir do qual a curva
+deixa de ter significado físico.
+
+Trimagem e estabilidade
+-----------------------
+
+O momento é calculado em torno do CG e inclui a asa, o profundor, o momento de
+perfil de cada faixa e a contribuição desestabilizante da fuselagem. O ângulo
+de equilíbrio é aquele em que :math:`C_m = 0`, e a margem estática sai da
+inclinação da curva:
+
+.. math:: SM = -\frac{dC_m}{dC_L}
+
+Positiva significa estável: um aumento de sustentação gera momento de picar,
+que reduz o ângulo de ataque e devolve a aeronave ao equilíbrio.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Callable, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from aircraft.geometry import Aircraft
+from aircraft.mesh import PanelMesh, build_mesh
+from aircraft.strip import SectionPolarBank
+from aircraft.vlm import VLMError, VLMSolution, VLMSolver
+from core.config import Analysis3DConfig
+from core.logging_setup import get_logger
+
+logger = get_logger(__name__)
+
+
+@dataclass
+class StripState:
+    """Estado de uma faixa em um ponto da polar.
+
+    Attributes:
+        y: Posição na envergadura [m].
+        chord: Corda local [m].
+        area: Área da faixa [m²].
+        cl: Sustentação local.
+        cl_max: Sustentação máxima da seção no Reynolds local.
+        cd: Arrasto de perfil local.
+        reynolds: Reynolds local.
+        margin: ``cl_max - cl``. Negativo indica faixa estolada.
+        surface: Índice da superfície.
+    """
+
+    y: float
+    chord: float
+    area: float
+    cl: float
+    cl_max: float
+    cd: float
+    reynolds: float
+    margin: float
+    surface: int
+
+
+@dataclass
+class AeroPoint:
+    """Um ponto da polar da aeronave.
+
+    Attributes:
+        alpha: Ângulo de ataque [graus].
+        cl: Sustentação da aeronave.
+        cd: Arrasto total.
+        cd_induced: Parcela induzida.
+        cd_viscous: Parcela viscosa das superfícies.
+        cd_parasite: Parcela da fuselagem e demais itens.
+        cm: Momento de arfagem em torno do CG.
+        oswald: Fator de eficiência de envergadura.
+        stalled: Alguma faixa alcançou o próprio ``clmax``.
+        critical_strip: Índice da faixa de menor margem.
+        min_margin: Menor margem para o estol entre as faixas.
+        deflection: Deflexão do comando de arfagem neste ponto [graus]. Zero
+            quando a polar não é trimada por comando.
+        cm_neutral: Momento com o comando neutro. É dele que sai a margem
+            estática, porque a margem é definida com o comando **fixo**; na
+            polar trimada o ``cm`` vale zero por construção e não serviria.
+        trim_clamped: O equilíbrio pediu mais curso do que existe.
+        strips: Estado de cada faixa.
+    """
+
+    alpha: float
+    cl: float
+    cd: float
+    cd_induced: float
+    cd_viscous: float
+    cd_parasite: float
+    cm: float
+    oswald: float
+    stalled: bool
+    critical_strip: int
+    min_margin: float
+    deflection: float = 0.0
+    cm_neutral: float = float("nan")
+    trim_clamped: bool = False
+    strips: List[StripState] = field(default_factory=list)
+
+    @property
+    def efficiency(self) -> float:
+        """Razão ``CL/CD``."""
+        return float(self.cl / self.cd) if self.cd > 0 else float("nan")
+
+    def to_row(self) -> Dict[str, object]:
+        """Linha de tabela para exportação."""
+        return {
+            "alpha": self.alpha,
+            "CL": self.cl,
+            "CD": self.cd,
+            "CD_induzido": self.cd_induced,
+            "CD_viscoso": self.cd_viscous,
+            "CD_parasita": self.cd_parasite,
+            "CL_CD": self.efficiency,
+            "Cm": self.cm,
+            "e": self.oswald,
+            "margem_estol": self.min_margin,
+            "estolado": self.stalled,
+            "deflexao_trim": self.deflection,
+        }
+
+
+@dataclass
+class AircraftPolar:
+    """Polar completa da aeronave.
+
+    Attributes:
+        aircraft: Nome da aeronave.
+        points: Pontos da varredura, em alpha crescente.
+        stall_alpha: Ângulo em que a primeira faixa estola [graus].
+        stall_cl: Sustentação nesse ângulo.
+        stall_y: Posição na envergadura onde o estol começa [m].
+        stall_relative: Posição relativa ``|y|/(b/2)``: 0 = raiz, 1 = ponta.
+        trim_alpha: Ângulo de equilíbrio [graus].
+        trim_cl: Sustentação no equilíbrio.
+        static_margin: Margem estática, em frações da corda média.
+        neutral_point: Posição do ponto neutro em ``x`` [m].
+        ground_height: Altura usada no efeito solo; ``None`` em ar livre.
+        warnings: Observações relevantes.
+    """
+
+    aircraft: str
+    points: List[AeroPoint] = field(default_factory=list)
+    stall_alpha: float = float("nan")
+    stall_cl: float = float("nan")
+    stall_y: float = float("nan")
+    stall_relative: float = float("nan")
+    trim_alpha: float = float("nan")
+    trim_cl: float = float("nan")
+    static_margin: float = float("nan")
+    neutral_point: float = float("nan")
+    ground_height: Optional[float] = None
+    warnings: List[str] = field(default_factory=list)
+
+    # -- consultas ---------------------------------------------------------- #
+    @property
+    def alpha(self) -> np.ndarray:
+        """Ângulos de ataque."""
+        return np.array([p.alpha for p in self.points], dtype=float)
+
+    @property
+    def cl(self) -> np.ndarray:
+        """Sustentação."""
+        return np.array([p.cl for p in self.points], dtype=float)
+
+    @property
+    def cd(self) -> np.ndarray:
+        """Arrasto."""
+        return np.array([p.cd for p in self.points], dtype=float)
+
+    @property
+    def cm(self) -> np.ndarray:
+        """Momento."""
+        return np.array([p.cm for p in self.points], dtype=float)
+
+    @property
+    def cl_max(self) -> float:
+        """Sustentação máxima utilizável (no início do estol)."""
+        if math.isfinite(self.stall_cl):
+            return float(self.stall_cl)
+        return float(np.max(self.cl)) if self.points else float("nan")
+
+    def usable(self) -> List[AeroPoint]:
+        """Pontos anteriores ao início do estol."""
+        if not math.isfinite(self.stall_alpha):
+            return list(self.points)
+        return [p for p in self.points if p.alpha <= self.stall_alpha + 1e-9]
+
+    def best_efficiency(self) -> Optional[AeroPoint]:
+        """Ponto de maior ``CL/CD`` dentro da faixa utilizável."""
+        candidates = [p for p in self.usable() if p.cd > 0 and p.cl > 0]
+        return max(candidates, key=lambda p: p.efficiency) if candidates else None
+
+    def summary(self) -> Dict[str, object]:
+        """Resumo para o relatório."""
+        best = self.best_efficiency()
+        return {
+            "CLmax utilizável": round(self.cl_max, 4),
+            "Alpha de estol [°]": round(self.stall_alpha, 2),
+            "Estol começa em |y|/(b/2)": round(self.stall_relative, 3),
+            "Melhor CL/CD": round(best.efficiency, 2) if best else float("nan"),
+            "Alpha do melhor CL/CD [°]": round(best.alpha, 2) if best else float("nan"),
+            "Em efeito solo": (
+                "não" if self.ground_height is None
+                else f"sim, a {self.ground_height:.2f} m"
+            ),
+            "Alpha de equilíbrio [°]": round(self.trim_alpha, 2),
+            "CL de equilíbrio": round(self.trim_cl, 4),
+            "Margem estática": round(self.static_margin, 4),
+            "Ponto neutro em x [m]": round(self.neutral_point, 4),
+            **(
+                {
+                    "Deflexão de equilíbrio [°]": (
+                        f"{min(p.deflection for p in self.points):+.1f} a "
+                        f"{max(p.deflection for p in self.points):+.1f}"
+                    )
+                }
+                if self.points and any(
+                    abs(p.deflection) > 1e-9 for p in self.points
+                ) else {}
+            ),
+        }
+
+
+# --------------------------------------------------------------------------- #
+# Analisador
+# --------------------------------------------------------------------------- #
+
+
+class AircraftAnalyzer:
+    """Resolve a aeronave em toda a faixa de ângulos de ataque.
+
+    Args:
+        aircraft: Geometria validada.
+        bank: Polares viscosas das seções. ``None`` roda o VLM puro.
+        config: Parâmetros da análise 3D.
+        parasite_cd: Arrasto parasita adicional referido à área alar.
+        ground_height: Altura da origem da aeronave em relação ao solo [m].
+            ``None`` resolve em ar livre; um valor positivo liga o método das
+            imagens e a polar inteira passa a ser a **em efeito solo**.
+        airfoils: Geometrias dos perfis, ``nome -> Airfoil``. Usadas para
+            estimar o ângulo de sustentação nula quando não há polar — a
+            polar, quando existe, tem preferência por incluir o efeito da
+            camada limite.
+        trim_control: Nome do comando de arfagem que equilibra a aeronave em
+            cada ângulo. ``"auto"`` escolhe sozinho o comando de maior
+            momento de arfagem; vazio desliga e a polar sai com os comandos
+            neutros. Com ele ligado, **cada ponto da polar é um ponto
+            trimado**: CL, arrasto e distribuição já incluem a deflexão que o
+            equilíbrio exige — o que muda de verdade o CLmax de uma asa
+            voadora, onde o elevon defletido descarrega a ponta.
+        cancelled: Consultado a cada ângulo; interrompe a varredura.
+    """
+
+    def __init__(
+        self,
+        aircraft: Aircraft,
+        bank: Optional[SectionPolarBank],
+        config: Analysis3DConfig,
+        parasite_cd: float = 0.0,
+        ground_height: Optional[float] = None,
+        trim_control: str = "",
+        airfoils: Optional[Mapping[str, Any]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        self.aircraft = aircraft
+        self.bank = bank
+        self.config = config
+        self.parasite_cd = float(parasite_cd)
+        self.ground_height = ground_height
+        self.cancelled = cancelled or (lambda: False)
+
+        # A malha depende do Reynolds das faixas (para escolher a polar de
+        # onde sai o alpha_L0), e o Reynolds depende da malha. O laço se
+        # rompe com uma malha preliminar, sem curvatura, que serve só para
+        # medir as cordas.
+        self.mesh: PanelMesh = build_mesh(aircraft)
+        self._reynolds = self._strip_reynolds()
+        self.mesh = build_mesh(
+            aircraft,
+            self._zero_lift_angles(airfoils)
+            if getattr(config, "camber_correction", True) else None,
+        )
+        self.solver = VLMSolver(
+            self.mesh,
+            aircraft.reference_area,
+            aircraft.reference_chord,
+            aircraft.reference_span,
+            cg=(aircraft.cg_x, 0.0, aircraft.cg_z),
+            ground_height=ground_height,
+        )
+        self.trim_control = self._resolve_trim_control(trim_control)
+        self.trim_limit = (
+            float(self.mesh.control_limits.get(self.trim_control, 25.0))
+            if self.trim_control else 0.0
+        )
+
+    # ------------------------------------------------------------------ #
+    def _zero_lift_angles(
+        self, airfoils: Optional[Mapping[str, Any]]
+    ) -> Dict[str, float]:
+        r"""Ângulo de sustentação nula de cada perfil da aeronave [graus].
+
+        Preferência para o valor **medido na polar** do XFOIL, que já inclui o
+        efeito da camada limite; a teoria de perfil fino sobre as coordenadas
+        entra quando não há polar, e zero quando não há nem geometria.
+
+        Sem esta correção o método de vórtices trata todo perfil como placa
+        plana. O erro não é pequeno: na asa voadora de perfil refletido de um
+        caso real, o CL saiu 24 % abaixo do de referência, e o arrasto
+        induzido — que vai com o quadrado do CL — 41 % abaixo.
+        """
+        angles: Dict[str, float] = {}
+        reference_reynolds = (
+            float(np.median(self._reynolds)) if self._reynolds.size else 3e5
+        )
+
+        for name in self.aircraft.airfoil_names():
+            value = 0.0
+            source = "nenhuma"
+            if self.bank is not None and name in self.bank:
+                data = self.bank.data.get(name)
+                if data is not None:
+                    value = data.zero_lift_at(reference_reynolds)
+                    source = "polar"
+            if abs(value) < 1e-9 and airfoils and name in airfoils:
+                geometry = airfoils[name]
+                getter = getattr(geometry, "zero_lift_angle", None)
+                if callable(getter):
+                    value = float(getter())
+                    source = "geometria"
+            angles[name] = float(value)
+            if abs(value) > 1e-9:
+                logger.debug(
+                    "Perfil '%s': alpha_L0 = %+.2f° (%s).", name, value, source
+                )
+        return angles
+
+    # ------------------------------------------------------------------ #
+    def _strip_reynolds(self) -> np.ndarray:
+        """Reynolds local de cada faixa, pela corda local."""
+        velocity = self.config.velocity_ms
+        viscosity = self.config.kinematic_viscosity
+        return self.mesh.strip_chord * velocity / viscosity
+
+    # ------------------------------------------------------------------ #
+    #: Passo em deflexão para descobrir a eficácia do comando de arfagem.
+    TRIM_STEP_DEG = 2.0
+
+    #: Correções de Newton na busca da deflexão de equilíbrio.
+    TRIM_ITERATIONS = 4
+
+    #: Abaixo desta correção o ponto já está equilibrado [graus].
+    TRIM_TOLERANCE_DEG = 1e-4
+
+    def _resolve_trim_control(self, requested: str) -> str:
+        """Descobre qual comando equilibra a aeronave.
+
+        ``auto`` escolhe o comando de maior momento de arfagem — que numa asa
+        voadora é o elevon e num convencional é o profundor, sem precisar que
+        o usuário diga qual é qual. Um nome inexistente vira aviso, não erro:
+        rodar a polar com os comandos neutros é melhor do que não rodar nada.
+        """
+        name = str(requested or "").strip()
+        if not name:
+            return ""
+        available = list(self.mesh.control_names)
+        if not available:
+            logger.warning(
+                "Trimagem por comando pedida, mas a aeronave não declara "
+                "comando nenhum; a polar sai com os comandos neutros."
+            )
+            return ""
+        if name.lower() != "auto":
+            index = self.mesh.control_index(name)
+            if index < 0:
+                logger.warning(
+                    "Comando de trimagem '%s' não existe; disponíveis: %s.",
+                    name, ", ".join(available),
+                )
+                return ""
+            return available[index]
+
+        best, best_power = "", 0.0
+        for candidate in available:
+            power = abs(self._pitch_power(0.0, candidate))
+            if power > best_power:
+                best, best_power = candidate, power
+        if not best:
+            logger.warning(
+                "Nenhum comando produz momento de arfagem mensurável; a polar "
+                "sai com os comandos neutros."
+            )
+        return best
+
+    def _pitch_power(self, alpha_deg: float, control: str) -> float:
+        """Eficácia em arfagem de um comando, por radiano."""
+        step = self.TRIM_STEP_DEG
+        plus = self.solver.solve(alpha_deg, deflections={control: +step})
+        minus = self.solver.solve(alpha_deg, deflections={control: -step})
+        return (plus.cm - minus.cm) / (2.0 * math.radians(step))
+
+    # ------------------------------------------------------------------ #
+    #: Acima deste ``cl`` local a solução não descreve nenhum escoamento real.
+    IMPLAUSIBLE_CL = 4.0
+
+    def evaluate(self, alpha_deg: float) -> AeroPoint:
+        """Resolve um ângulo de ataque e monta o ponto da polar.
+
+        Sem comando de trimagem, resolve o ângulo como está. Com ele, resolve
+        **duas vezes**: uma com o comando neutro, para saber de quanto momento
+        é preciso dar conta e para preservar a margem estática com comando
+        fixo, e outra já com a deflexão de equilíbrio. É essa segunda que vira
+        o ponto da polar.
+
+        Raises:
+            VLMError: Solução singular ou fisicamente implausível.
+        """
+        neutral = self.solver.solve(alpha_deg)
+        self._check_solution(neutral, alpha_deg)
+        neutral_point = self._assemble(neutral)
+        if not self.trim_control:
+            return neutral_point
+
+        point, deflection, clamped = self._trim_point(alpha_deg, neutral_point)
+        point.deflection = float(deflection)
+        point.cm_neutral = float(neutral_point.cm)
+        point.trim_clamped = bool(clamped)
+        return point
+
+    def _trim_point(
+        self, alpha_deg: float, neutral: AeroPoint
+    ) -> Tuple[AeroPoint, float, bool]:
+        r"""Ponto equilibrado, a deflexão que o equilibra e se o curso saturou.
+
+        O alvo é o momento **total** do ponto — não o do VLM. Ele inclui ainda
+        o momento de perfil das faixas e o de Munk da fuselagem, que não
+        dependem da deflexão mas deslocam o ponto de equilíbrio: mirar só no
+        termo potencial deixaria um resíduo que cresce com o ângulo de ataque,
+        e a polar não seria de voo equilibrado coisa nenhuma.
+
+        A primeira estimativa vem da eficácia do comando; como o termo viscoso
+        muda um pouco quando as faixas se recarregam, uma ou duas correções de
+        Newton com a mesma inclinação fecham a conta.
+        """
+        power = self._pitch_power(alpha_deg, self.trim_control)
+        if abs(power) < 1e-9:
+            return neutral, 0.0, False
+
+        limit = self.trim_limit
+        deflection = 0.0
+        clamped = False
+        point = neutral
+
+        for _ in range(self.TRIM_ITERATIONS):
+            correction = math.degrees(-point.cm / power)
+            if abs(correction) < self.TRIM_TOLERANCE_DEG:
+                break
+            deflection += correction
+            if limit > 0 and abs(deflection) > limit:
+                deflection = math.copysign(limit, deflection)
+                clamped = True
+            solution = self.solver.solve(
+                alpha_deg, deflections={self.trim_control: deflection}
+            )
+            self._check_solution(solution, alpha_deg)
+            point = self._assemble(solution)
+            if clamped:
+                break
+
+        return point, deflection, clamped
+
+    def _check_solution(self, solution: VLMSolution, alpha_deg: float) -> None:
+        """Rejeita soluções que não descrevem escoamento nenhum.
+
+        Um ``cl`` local de várias unidades não é um resultado ruim: é sinal de
+        que a discretização quebrou em algum ponto — tipicamente uma junção
+        entre superfícies com painéis quase coincidentes. Entregar esse número
+        adiante contaminaria a polar inteira em silêncio, e o usuário só
+        perceberia pelo absurdo na carga útil.
+        """
+        peak = float(np.max(np.abs(solution.strip_cl))) if solution.strip_cl.size else 0.0
+        if peak > self.IMPLAUSIBLE_CL:
+            index = int(np.argmax(np.abs(solution.strip_cl)))
+            raise VLMError(
+                f"A {alpha_deg:.1f}° o cálculo produziu cl local de {peak:.1f} "
+                f"na faixa em y = {self.mesh.strip_y[index]:+.3f} m, o que não "
+                "corresponde a escoamento nenhum. A causa usual é uma junção "
+                "entre superfícies com painéis quase coincidentes — a raiz de "
+                "um winglet ou de uma deriva encostada na asa. Afaste "
+                "levemente a superfície ou reduza 'n_span' dela."
+            )
+
+    def _assemble(self, solution: VLMSolution) -> AeroPoint:
+        """Aplica a correção viscosa e monta o ponto."""
+        mesh = self.mesh
+        area = self.aircraft.reference_area
+        chord_ref = self.aircraft.reference_chord
+
+        strips: List[StripState] = []
+        viscous_drag = 0.0
+        viscous_moment = 0.0
+        margins: List[float] = []
+
+        for index in range(mesh.n_strips):
+            cl_local = float(solution.strip_cl[index])
+            reynolds = float(self._reynolds[index])
+            inner, outer, blend = mesh.strip_airfoils[index]
+
+            cd_local = float("nan")
+            cl_max_local = float("nan")
+            if self.bank is not None and self.config.viscous:
+                cd_local = self.bank.drag(inner, outer, blend, cl_local, reynolds)
+                cl_max_local = self.bank.cl_max(inner, outer, blend, reynolds)
+                cm_local = self.bank.moment(inner, outer, blend, cl_local, reynolds)
+                if math.isfinite(cd_local):
+                    viscous_drag += cd_local * mesh.strip_area[index]
+                if math.isfinite(cm_local):
+                    # Momento de perfil da faixa, referido à corda média.
+                    viscous_moment += (
+                        cm_local * mesh.strip_area[index] * mesh.strip_chord[index]
+                    )
+
+            margin = (
+                cl_max_local - cl_local
+                if math.isfinite(cl_max_local) else float("inf")
+            )
+            margins.append(margin)
+            strips.append(
+                StripState(
+                    y=float(mesh.strip_y[index]),
+                    chord=float(mesh.strip_chord[index]),
+                    area=float(mesh.strip_area[index]),
+                    cl=cl_local,
+                    cl_max=cl_max_local,
+                    cd=cd_local,
+                    reynolds=reynolds,
+                    margin=float(margin),
+                    surface=int(mesh.strip_surface[index]),
+                )
+            )
+
+        cd_viscous = viscous_drag / area if area > 0 else 0.0
+        cm_viscous = (
+            viscous_moment / (area * chord_ref) if area > 0 and chord_ref > 0 else 0.0
+        )
+
+        cm_fuselage = 0.0
+        if self.aircraft.fuselage is not None:
+            slope = self.aircraft.fuselage.pitching_moment_slope(area, chord_ref)
+            cm_fuselage = slope * math.radians(solution.alpha_deg)
+
+        cd_total = solution.cdi + cd_viscous + self.parasite_cd
+        cm_total = solution.cm + cm_viscous + cm_fuselage
+
+        finite = [m for m in margins if math.isfinite(m)]
+        min_margin = min(finite) if finite else float("inf")
+        critical = int(np.argmin([m if math.isfinite(m) else 1e9 for m in margins]))
+
+        return AeroPoint(
+            alpha=float(solution.alpha_deg),
+            cl=float(solution.cl),
+            cd=float(cd_total),
+            cd_induced=float(solution.cdi),
+            cd_viscous=float(cd_viscous),
+            cd_parasite=float(self.parasite_cd),
+            cm=float(cm_total),
+            oswald=float(solution.oswald),
+            stalled=bool(min_margin <= 0.0),
+            critical_strip=critical,
+            min_margin=float(min_margin),
+            strips=strips,
+        )
+
+    # ------------------------------------------------------------------ #
+    def run(self, alphas: Optional[Sequence[float]] = None) -> AircraftPolar:
+        """Varre a faixa de ângulos e monta a polar completa.
+
+        Args:
+            alphas: Ângulos a resolver; padrão vem da configuração.
+
+        Returns:
+            :class:`AircraftPolar` com estol, trimagem e margem estática.
+        """
+        angles = list(alphas) if alphas is not None else self.config.alphas()
+        interrupted = False
+        polar = AircraftPolar(
+            aircraft=self.aircraft.name, ground_height=self.ground_height
+        )
+
+        for alpha in angles:
+            # Verificação por ângulo: a varredura inteira leva segundos, e sem
+            # isso um cancelamento esperaria por ela.
+            if self.cancelled():
+                interrupted = True
+                break
+            polar.points.append(self.evaluate(alpha))
+
+        if interrupted:
+            polar.warnings.append(
+                "Varredura interrompida pelo usuário: a polar está incompleta."
+            )
+
+        polar.points.sort(key=lambda p: p.alpha)
+        self._detect_stall(polar)
+        self._solve_trim(polar)
+        self._check_consistency(polar)
+        return polar
+
+    # ------------------------------------------------------------------ #
+    def _detect_stall(self, polar: AircraftPolar) -> None:
+        """Localiza o início do estol pela seção crítica.
+
+        O ângulo é obtido por interpolação linear da margem entre os dois
+        pontos que a cruzam, o que dá resolução melhor que o passo da
+        varredura sem custar nenhuma solução adicional.
+        """
+        if not polar.points:
+            return
+
+        half_span = max(self.aircraft.reference_span / 2.0, 1e-9)
+        previous: Optional[AeroPoint] = None
+
+        for point in polar.points:
+            if point.stalled and math.isfinite(point.min_margin):
+                if previous is not None and previous.min_margin > 0:
+                    span = previous.min_margin - point.min_margin
+                    weight = previous.min_margin / span if span > 0 else 0.0
+                    polar.stall_alpha = float(
+                        previous.alpha + weight * (point.alpha - previous.alpha)
+                    )
+                    polar.stall_cl = float(
+                        previous.cl + weight * (point.cl - previous.cl)
+                    )
+                else:
+                    polar.stall_alpha = point.alpha
+                    polar.stall_cl = point.cl
+
+                strip = point.strips[point.critical_strip]
+                polar.stall_y = strip.y
+                polar.stall_relative = float(abs(strip.y) / half_span)
+                return
+            previous = point
+
+        polar.warnings.append(
+            "Nenhuma faixa alcançou o clmax dentro da varredura: aumente "
+            "'alpha_max' para encontrar o estol."
+        )
+
+    # ------------------------------------------------------------------ #
+    def _solve_trim(self, polar: AircraftPolar) -> None:
+        """Ângulo de equilíbrio, margem estática e ponto neutro.
+
+        Com a polar trimada por comando, ``cm`` vale zero em todo ponto por
+        construção — e uma regressão sobre zeros daria margem estática nula.
+        A margem é, por definição, medida com o **comando fixo**, então é o
+        ``cm`` neutro que entra na conta. O ângulo de equilíbrio também muda
+        de significado: passa a ser aquele em que o comando fica neutro, que é
+        a atitude para a qual a aeronave foi ajustada.
+        """
+        if len(polar.points) < 2:
+            return
+
+        usable = polar.usable()
+        points = usable if len(usable) >= 2 else polar.points
+        alpha = np.array([p.alpha for p in points])
+        cl = np.array([p.cl for p in points])
+        trimmed = bool(self.trim_control)
+        cm = np.array(
+            [
+                p.cm_neutral if trimmed and math.isfinite(p.cm_neutral) else p.cm
+                for p in points
+            ]
+        )
+
+        if trimmed:
+            deflection = np.array([p.deflection for p in points])
+            self._interpolate_zero(polar, alpha, cl, deflection)
+            clamped = [p for p in points if p.trim_clamped]
+            if clamped:
+                worst = max(clamped, key=lambda p: abs(p.alpha))
+                polar.warnings.append(
+                    f"O comando '{self.trim_control}' satura antes de "
+                    f"equilibrar a partir de {min(p.alpha for p in clamped):.1f}° "
+                    f"(até {worst.alpha:.1f}°): o curso de "
+                    f"{self.trim_limit:.0f}° não é suficiente. Nessa faixa a "
+                    "polar não é de voo equilibrado."
+                )
+        else:
+            self._interpolate_zero(polar, alpha, cl, cm)
+            if not math.isfinite(polar.trim_alpha):
+                polar.warnings.append(
+                    "A aeronave não trima na faixa analisada: ajuste a "
+                    "incidência do profundor ou a posição do CG."
+                )
+
+        if np.ptp(cl) > 1e-6 and np.ptp(cm) > 1e-12:
+            slope = float(np.polyfit(cl, cm, 1)[0])
+            polar.static_margin = -slope
+            polar.neutral_point = float(
+                self.aircraft.cg_x - slope * self.aircraft.reference_chord
+            )
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _interpolate_zero(
+        polar: AircraftPolar,
+        alpha: np.ndarray,
+        cl: np.ndarray,
+        values: np.ndarray,
+    ) -> None:
+        """Preenche ``trim_alpha`` e ``trim_cl`` na primeira troca de sinal."""
+        for i in range(len(values) - 1):
+            if values[i] == 0.0 or values[i] * values[i + 1] < 0:
+                weight = (
+                    0.0 if values[i] == 0.0
+                    else values[i] / (values[i] - values[i + 1])
+                )
+                polar.trim_alpha = float(
+                    alpha[i] + weight * (alpha[i + 1] - alpha[i])
+                )
+                polar.trim_cl = float(cl[i] + weight * (cl[i + 1] - cl[i]))
+                return
+
+    # ------------------------------------------------------------------ #
+    def _check_consistency(self, polar: AircraftPolar) -> None:
+        """Avisos que separam um resultado utilizável de um enganoso."""
+        if math.isfinite(polar.static_margin):
+            if polar.static_margin < 0:
+                polar.warnings.append(
+                    f"Margem estática negativa ({polar.static_margin:.3f}): a "
+                    "aeronave é instável em arfagem. Avance o CG."
+                )
+            elif polar.static_margin < 0.05:
+                polar.warnings.append(
+                    f"Margem estática de apenas {polar.static_margin:.3f}: "
+                    "estável, mas com pouca folga para erro de CG."
+                )
+            elif polar.static_margin > 0.30:
+                polar.warnings.append(
+                    f"Margem estática de {polar.static_margin:.3f}: muito "
+                    "estável, o que custa arrasto de trimagem e resposta lenta."
+                )
+
+        if math.isfinite(polar.stall_relative) and polar.stall_relative > 0.70:
+            polar.warnings.append(
+                f"O estol começa a {polar.stall_relative:.0%} da semienvergadura "
+                "— região de aileron. Considere mais washout ou um perfil de "
+                "ponta com clmax maior."
+            )
+
+        if self.ground_height is not None:
+            polar.warnings.append(
+                f"Polar calculada **em efeito solo**, com a aeronave a "
+                f"{self.ground_height:.2f} m do chão. Ela vale para a corrida "
+                "de decolagem, não para voo livre."
+            )
+
+        if self.bank is None or not self.config.viscous:
+            polar.warnings.append(
+                "Análise sem acoplamento viscoso: o arrasto não inclui a "
+                "parcela de perfil e não há detecção de estol."
+            )
+
+
+def spanwise_table(point: AeroPoint) -> List[Dict[str, object]]:
+    """Distribuição ao longo da envergadura, em formato de tabela."""
+    return [
+        {
+            "y": s.y,
+            "corda": s.chord,
+            "cl_local": s.cl,
+            "clmax_local": s.cl_max,
+            "margem": s.margin,
+            "cd_local": s.cd,
+            "Reynolds": s.reynolds,
+            "carga_local": s.cl * s.chord,
+            "superficie": s.surface,
+        }
+        for s in sorted(point.strips, key=lambda s: s.y)
+    ]

@@ -1,0 +1,578 @@
+# ============================================================================
+# aero_profile_tool — configuração padrão
+#
+# Todos os valores podem ser editados aqui ou pela interface gráfica.
+# Os padrões abaixo são os pedidos na especificação do projeto.
+# ============================================================================
+
+xfoil:
+  # Caminho do executável. null = autodetecção (PATH, XFOIL_PATH, pastas usuais).
+  executable: null
+  reynolds: 500000.0
+  mach: 0.0
+  ncrit: 9.0
+  panels: 220
+  # Razão de densidade de painéis entre bordo de fuga e bordo de ataque (PPAR).
+  te_le_density_ratio: 1.15
+  cvpar: 1.0
+  cterat: 0.15
+  max_iterations: 500
+  # Iterações usadas na re-tentativa automática após falha de convergência.
+  retry_iterations: 1200
+  timeout: 180.0
+  # Transição livre (1.0) — a análise de rugosidade sobrescreve estes valores.
+  xtr_top: 1.0
+  xtr_bottom: 1.0
+  vaccel: 0.01
+  max_retries: 2
+
+analysis:
+  alpha_min: -10.0
+  alpha_max: 25.0
+  alpha_step: 0.25
+  # Intervalo de referência para as métricas *ref.
+  alpha_ref_min: 0.0
+  alpha_ref_max: 8.0
+  # mean | max | min | at_alpha
+  ref_statistic: mean
+  ref_alpha_point: 5.0
+  # cl_max | dcl_dalpha | hybrid
+  stall_criterion: hybrid
+  stall_cl_drop: 0.02
+  stall_slope_fraction: 0.30
+  smoothing_window: 5
+  bidirectional_sweep: true
+  drop_nonconverged: true
+  # Graus além do pico de CL que a varredura precisa cobrir para medir a
+  # docilidade. Se o CL ainda sobe no fim da faixa, a seleção reroda o XFOIL
+  # com alpha_max estendido. 0 desativa.
+  extend_past_stall: 4.0
+  # Empenagem de referência para CD_trim, CL_CD_trim e CLt_trim:
+  #   CM_ac + CL·(h_cg - h_ac) - eta·V_H·CL_t = 0
+  #   CD_trim = eta·(S_h/S)·CL_t² / (pi·AR_t·e_t)
+  trim:
+    tail_volume: 0.50
+    tail_area_ratio: 0.18
+    tail_aspect_ratio: 4.0
+    tail_oswald: 0.80
+    tail_efficiency: 0.90
+    cg_offset: 0.05        # h_cg - h_ac, em frações da corda
+    tail_cl_max: 0.90
+
+topsis:
+  # wing | flying_wing | horizontal_tail | horizontal_tail_inverted
+  # | vertical_tail | custom
+  configuration: wing
+  # vector | linear_max | minmax | zscore
+  normalization: vector
+  # expert | entropy | critic | hybrid
+  weighting_method: expert
+  hybrid_expert_share: 0.6
+  distance_p: 2.0
+  top_n_winners: 5
+  # Critério com mais desta fração de perfis sem valor sai do TOPSIS (com
+  # aviso no relatório) em vez de decidir o ranking por imputação. 1 desativa.
+  max_missing_fraction: 0.5
+  # Métrica opcional "robustness" (benefit): robustez construtiva do módulo 3
+  # (1/(1+S), defeitos do bloco construction). Custa ~10-15 polares por
+  # perfil; só os robustness_top_k primeiros de um TOPSIS preliminar sem ela
+  # são analisados e entram no ranking final (0 = todos).
+  robustness_top_k: 15
+
+  # Critérios: benefit | cost | target | min_bound | max_bound
+  metrics:
+    CLref:
+      criterion: benefit
+      weight: 0.30
+      enabled: true
+    CLmax:
+      criterion: benefit
+      weight: 0.25
+      enabled: true
+    CL_CDref:
+      criterion: benefit
+      weight: 0.20
+      enabled: true
+    alpha_stall:
+      criterion: benefit
+      weight: 0.15
+      enabled: true
+    CDref:
+      criterion: cost
+      weight: 0.10
+      enabled: true
+
+  weight_sensitivity:
+    enabled: true
+    weight_min: 0.05
+    weight_max: 0.50
+    weight_step: 0.05
+    # grid | dirichlet
+    mode: grid
+    n_samples: 2000
+    random_seed: 12345
+    optimize_weights: false
+    # A busca custa ~1 s por geração a cada 100 perfis. Com centenas de perfis
+    # ela pode não caber em minutos, então tem orçamento de tempo: esgotado,
+    # devolve o melhor vetor encontrado em vez de continuar indefinidamente.
+    optimize_iterations: 60
+    optimize_max_seconds: 180.0
+    optimize_perturbations: 60
+
+optimizer:
+  # cst | hicks_henne
+  parameterization: cst
+  cst_order: 6
+  cst_bound_amplitude: 0.35
+  cst_bound_absolute_floor: 0.03
+  hicks_henne_bumps: 8
+  hicks_henne_amplitude: 0.01
+  # differential_evolution | nsga2 | nelder_mead
+  algorithm: differential_evolution
+  # Evolução diferencial: indivíduos por geração = population_size × nº de
+  # variáveis (CST ordem 6 = 14 variáveis -> 84). max_iterations e
+  # stall_generations contam gerações; max_time_seconds vale por perfil.
+  population_size: 6
+  max_iterations: 60
+  stall_generations: 15
+  tolerance: 0.0001
+  max_time_seconds: 3600.0
+  penalty_scale: 10.0
+  failure_penalty: 1000.0
+  seed_with_original: true
+  random_seed: 42
+  workers: 1
+  # absolute | relative_gain | hybrid
+  final_ranking_mode: hybrid
+
+  # Bandas de busca por região do perfil: o bordo de ataque é sensível demais
+  # para variar livremente; o bordo de fuga controla o reflex e o CM.
+  cst_leading_edge_factor: 0.55
+  cst_trailing_edge_factor: 1.60
+
+  # Rampa de restrições: começam afrouxadas e apertam até o limite declarado.
+  # Evita que a população inicial seja inteiramente inviável.
+  # 0 desativa (limites duros desde o início).
+  constraint_ramp_fraction: 0.45
+  constraint_initial_slack: 1.0
+
+  # Penalização de dCD/dalpha: detecta separação progressiva na janela
+  # operacional, defeito distinto de "arrasto médio alto".
+  drag_slope_weight: 0.30
+  drag_slope_limit: 0.0015
+
+  # Pré-filtro por modelo substituto (NeuralFoil). Opcional: se o pacote não
+  # estiver instalado, é ignorado e todos os candidatos vão ao XFOIL.
+  #   pip install neuralfoil
+  prefilter:
+    enabled: true
+    # xsmall | small | medium | large | xlarge
+    model_size: medium
+    margin: 0.35
+    alpha_step: 2.0
+
+  # Coerência de forma: impede que a otimização mude a família do perfil
+  # (por exemplo, removendo o reflex de um perfil de asa voadora).
+  shape_coherence:
+    enabled: true
+    camber_station: 0.028
+    thickness_station: 0.028
+    camber_rms: 0.022
+    le_thickness: 0.032
+    enforce_reflex: true
+    n_stations: 20
+
+  objectives:
+    - metric: CLmax
+      sense: maximize
+      weight: 0.40
+      target: null
+    - metric: CLref
+      sense: maximize
+      weight: 0.30
+      target: null
+    - metric: alpha_stall
+      sense: maximize
+      weight: 0.20
+      target: null
+    - metric: CL_CDref
+      sense: maximize
+      weight: 0.10
+      target: null
+
+  aero_constraints:
+    - metric: CMref
+      operator: ">="
+      value: -0.15
+      tolerance: 0.005
+      weight: 1.0
+    - metric: CDref
+      operator: "<="
+      value: 0.05
+      tolerance: 0.005
+      weight: 1.0
+
+  geometry:
+    thickness_min: 0.06
+    thickness_max: 0.22
+    camber_min: -0.02
+    camber_max: 0.10
+    max_thickness_pos_min: 0.15
+    max_thickness_pos_max: 0.55
+    le_radius_min: 0.002
+    te_thickness_max: 0.005
+    max_shape_deviation: 0.05
+
+construction:
+  roughness:
+    enabled: true
+    k_min: 0.0001
+    k_max: 0.0015
+    n_levels: 3
+    wavelength: 0.01
+    force_transition: true
+    transition_sensitivity: 400.0
+    xtr_min: 0.02
+    random_seed: 2024
+
+  waviness:
+    enabled: true
+    # Regiões chapeadas: 0–15% (bordo de ataque) e 85–100% (bordo de fuga).
+    le_sheeting_end: 0.15
+    te_sheeting_start: 0.85
+    amplitudes: [0.005, 0.010, 0.020]
+    lower_surface_factor: 1.0
+    # Usado apenas quando a geometria real abaixo não é informada.
+    n_half_waves: 1
+    # GEOMETRIA REAL DA SUA ASA — meça e preencha. Com os dois valores, o
+    # número de bolhas passa a sair da geometria (uma por vão de nervura) em
+    # vez do n_half_waves acima. Deixe 0 para usar o modo antigo.
+    #   Ex.: corda 750 mm com nervuras a cada 90 mm -> 6 vãos na região livre.
+    chord_mm: 0.0
+    rib_spacing_mm: 0.0
+    # Variabilidade de amplitude entre vãos (0 = todos idênticos). Só tem
+    # efeito com o Monte Carlo ligado.
+    bay_amplitude_cv: 0.35
+
+  leading_edge:
+    enabled: true
+    position: 0.02
+    amplitudes: [0.002, 0.005]
+    width: 0.02
+    # upper | lower | both
+    surface: upper
+    sign: 1.0
+
+  # Folga/degrau no fechamento do bordo de fuga. Altera a condição de Kutta:
+  # engrossa a esteira e desloca o CM, efeito distinto dos demais defeitos.
+  trailing_gap:
+    enabled: true
+    gaps: [0.0006, 0.0015]
+    ramp_length: 0.10
+
+  # Realizações aleatórias por caso de defeito. Converte o índice num valor
+  # médio com desvio, permitindo saber se a diferença entre dois perfis é
+  # maior que a própria variabilidade de fabricação.
+  # ATENÇÃO: multiplica diretamente o número de execuções do XFOIL.
+  monte_carlo:
+    enabled: false
+    n_realizations: 10
+    random_seed: 4242
+
+  include_combined: true
+
+  sensitivity_weights:
+    CLmax: 0.25
+    CLref: 0.20
+    CDref: 0.20
+    CL_CDref: 0.20
+    CMref: 0.05
+    alpha_stall: 0.10
+
+  aggregate_worst_case: false
+  # Tolerância de fabricação: maior intensidade de cada defeito que mantém a
+  # perda de cada métrica abaixo deste valor [%]. Vai para o relatório.
+  tolerance_loss_percent: 2.0
+  # Tolerância ligada ao estol: antecipação do estol [graus] e perda absoluta
+  # de CLmax admitidas.
+  tolerance_stall_deg: 1.0
+  tolerance_clmax: 0.05
+
+# --------------------------------------------------------------------------- #
+# Desempenho de missão: da polar do perfil à carga útil em quilogramas
+# --------------------------------------------------------------------------- #
+performance:
+
+  aircraft:
+    wing_area_m2: 0.90          # área alar de referência S
+    wing_span_m: 2.20           # envergadura b
+    empty_mass_kg: 3.00         # avião pronto, sem carga útil
+    oswald_efficiency: 0.85     # fator de Oswald do arrasto induzido
+    cd0_extra: 0.030            # fuselagem, empenagem, trem, interferência
+    # A asa finita nunca atinge o CLmax do perfil: a seção mais carregada
+    # estola antes das demais. 0.85-0.92 para asas bem comportadas.
+    cl_3d_factor: 0.90
+    ground_alpha_deg: 2.0       # atitude travada pelo trem de pouso
+    # Grama alta 0.08 | grama baixa 0.05 | asfalto 0.03
+    rolling_friction: 0.05
+    wing_height_m: 0.20         # altura da asa no solo, para o efeito solo
+    ground_effect: true
+    max_pitch_deg: 12.0         # atitude máxima na rotação
+    pitch_rate_deg_s: 8.0       # velocidade com que o piloto levanta o nariz
+
+  propulsion:
+    # quadratic | table | electric
+    #
+    # 'electric' resolve motor, hélice e bateria acoplados: a rotação sai da
+    # interseção entre o torque do motor e o da hélice, o limite de potência do
+    # regulamento age como acelerador, e a tensão da bateria cai com o uso.
+    model: quadratic
+
+    static_thrust_n: 32.0       # tração medida com o avião parado
+    zero_thrust_speed_ms: 28.0  # velocidade em que a hélice deixa de tracionar
+    # CSV de bancada com colunas V,T. Quando presente, tem precedência sobre
+    # o modelo quadrático acima. Caminho relativo à raiz do projeto.
+    thrust_curve_csv: ""
+    installed_efficiency: 1.0   # perdas de instalação (bloqueio, esteira)
+
+    # Usados apenas quando model = electric
+    motor:
+      kv: 500.0                 # [RPM/V]
+      internal_resistance_ohm: 0.045
+      no_load_current_a: 1.5
+      power_limit_w: 600.0      # limite do regulamento; zero desativa
+      gear_ratio: 1.0
+
+    propeller:
+      diameter_m: 0.5588        # 22 pol
+      pitch_m: 0.254            # 10 pol
+      ct_static: 0.105
+      cp_static: 0.045
+      thrust_advance_factor: 1.15
+      power_advance_factor: 1.30
+      # Tração estática medida em bancada. Quando informada, calibra o CT0
+      # para reproduzi-la: a forma da curva vem da teoria, o nível vem da sua
+      # medição. A rotação medida, se houver, calibra também o CP0.
+      static_thrust_n: 0.0
+      static_rpm: 0.0
+      installed_efficiency: 0.88
+
+    battery:
+      cells: 6
+      capacity_mah: 1500.0
+      internal_resistance_ohm: 0.012
+      initial_soc: 100.0
+
+  mission:
+    runway_length_m: 60.0
+    safety_margin_m: 0.0
+    # Critério de decolagem: a aeronave precisa alcançar esta altura DENTRO da
+    # pista. É bem mais exigente que apenas rotacionar — uma carga que levanta
+    # o nariz nos últimos metros não sobe os 90 cm seguintes. Zero recupera o
+    # critério antigo, de só rotacionar.
+    obstacle_height_m: 0.9
+    time_step_s: 0.01
+    altitude_m: 600.0           # entra pela densidade; altitude custa pista
+    temperature_offset_c: 0.0   # desvio em relação à ISA (dia quente)
+    headwind_ms: 0.0
+    # Componente perpendicular à pista. Em voo livre um vento constante não
+    # produz derrapagem — a aeronave só deriva em relação ao solo. Na corrida,
+    # sim: as rodas prendem a trajetória e o vento lateral vira derrapagem de
+    # verdade. Zero desliga o caso.
+    crosswind_ms: 0.0
+    rotation_margin: 1.10       # V_rotação / V_estol
+    climb_speed_factor: 1.20    # V_subida / V_estol
+    min_climb_rate_ms: 1.0      # impede aceitar carga que decola mas não sobe
+    max_payload_kg: 25.0        # teto da busca por bisseção
+    payload_tolerance_kg: 0.005
+    integration_steps: 400
+
+  # Análise da aeronave completa (módulo 5)
+  analysis3d:
+    alpha_min: -4.0
+    alpha_max: 16.0
+    alpha_step: 1.0
+    # Define o Reynolds local de cada faixa, pela corda local daquela faixa.
+    velocity_ms: 14.0
+    kinematic_viscosity: 1.5e-05
+    # Reynolds distintos por perfil; as polares são interpoladas em log(Re).
+    n_reynolds: 3
+    viscous: true
+    # Alturas em que a polar em efeito solo é resolvida, em múltiplos da altura
+    # da asa. A polar de ar livre completa o conjunto, e os coeficientes são
+    # interpolados pela altura instantânea durante a decolagem.
+    ground_height_factors: [1.0, 2.0, 4.0]
+    stall_margin: 0.05
+    elevator_min: -8.0
+    elevator_max: 4.0
+    # Dá ao VLM a curvatura dos perfis, como torção efetiva de -alpha_L0 por
+    # faixa. Sem isso toda seção vira placa plana e o CL sai baixo: num caso
+    # real conferido contra o XFLR5, 24 % baixo em CL e 41 % em CDi.
+    camber_correction: true
+    # Comando que equilibra a aeronave em cada ângulo da polar. "auto" escolhe
+    # o de maior momento de arfagem, um nome escolhe aquele comando, e vazio
+    # deixa os comandos neutros. Ligado, cada ponto da polar passa a ser de voo
+    # equilibrado: CL, arrasto e distribuição já incluem a deflexão necessária.
+    trim_control: ""
+
+    # Varredura em derrapagem: mostra até onde a derivada látero-direcional
+    # descreve a curva. Zero deixa só as derivadas.
+    beta_max_deg: 15.0
+    beta_step_deg: 2.5
+
+  # Otimização automática da configuração (torções, cordas, profundor)
+  configuration_optimizer:
+    enabled: false
+    optimize_twist: true
+    optimize_chord: true
+    optimize_span: false
+    optimize_elevator: true
+    twist_range: [-6.0, 2.0]
+    chord_scale_range: [0.75, 1.30]
+    span_scale_range: [0.90, 1.10]
+    # Limites de projeto. Zero desativa. Sem um limite de área, a busca
+    # simplesmente aumenta a asa — o que é correto, mas raramente é o que se
+    # quer perguntar.
+    max_span_m: 2.50
+    max_area_m2: 0.0
+    min_static_margin: 0.05
+    max_static_margin: 0.25
+    # Exige que o estol comece na metade interna da semienvergadura, de modo
+    # que o aileron continue funcionando quando a asa começa a estolar.
+    max_stall_position: 0.55
+    objective: payload
+    max_iterations: 25
+    population: 8
+    alpha_step: 2.0
+    seed: 20260818
+
+  # Arquivo YAML da aeronave usada pelo módulo 5
+  aircraft_file: config/aeronave.yaml
+
+# ---------------------------------------------------------------------------
+# Estrutura: cargas na envergadura, longarina e massa vazia
+# ---------------------------------------------------------------------------
+structure:
+  # Liga o dimensionamento na aba da aeronave.
+  enabled: false
+  # Caso de projeto. O fator de carga é quantas vezes o peso a estrutura
+  # precisa aguentar; o de segurança multiplica os esforços por cima disso.
+  load_factor: 2.5
+  safety_factor: 1.5
+  # 0 usa a velocidade de referência da análise 3D.
+  design_velocity_ms: 0.0
+  # 0 dimensiona no ponto de maior sustentação utilizável.
+  target_cl: 0.0
+  elastic_axis: 0.25
+  # Momento de perfil em torno de c/4, usado só na torção. Perto de zero num
+  # perfil refletido de asa voadora.
+  section_cm: -0.05
+  # Desconta o peso da própria asa da flexão. Conservador desligar.
+  inertial_relief: true
+  # Substitui a massa vazia da geometria pela estimada, realimentando a carga
+  # útil e a otimização.
+  use_estimated_mass: false
+
+  spar:
+    # tube | elliptic | box | rod — mais de uma pode ser listada.
+    kinds: [tube]
+    material: carbono_tecido
+    web_material: balsa
+    # Liste o que a equipe consegue comprar de fato: a busca escolhe a peça
+    # mais leve deste catálogo que passa em todos os critérios.
+    diameters_mm: [8, 10, 12, 14, 16, 18, 20, 22, 25, 28, 32]
+    walls_mm: [0.5, 0.75, 1.0, 1.5, 2.0, 3.0]
+    widths_mm: [8, 10, 12, 15, 20, 25, 30]
+    heights_mm: [10, 15, 20, 25, 30, 35, 40]
+    cap_thicknesses_mm: [0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0]
+    web_thicknesses_mm: [1.5, 3.0, 5.0]
+    # 2 = caixa fechada, 1 = perfil C ou I.
+    web_count: 2
+
+  criteria:
+    # Flecha da ponta em frações da semi-envergadura.
+    max_tip_deflection_fraction: 0.05
+    max_tip_twist_deg: 3.0
+    # Espessura relativa do perfil onde a longarina passa, e quanto dela
+    # sobra de fato depois do revestimento.
+    thickness_ratio: 0.12
+    usable_thickness: 0.80
+    min_margin: 0.0
+
+  mass:
+    # Substitua por medidas da própria equipe assim que houver: pesar um
+    # pedaço de revestimento vale mais que qualquer tabela.
+    skin_mass_per_area: 0.25
+    rib_mass_per_area: 0.9
+    ribs_per_meter: 6.0
+    tail_mass_per_area: 0.9
+    fuselage_mass_per_length: 0.35
+    contingency: 0.10
+    fixed_items:
+      motor: 0.20
+      ESC: 0.06
+      bateria: 0.30
+      servos e receptor: 0.12
+      trem de pouso: 0.25
+
+  # Materiais próprios, em unidades do SI (Pa e kg/m³). Um material com a mesma
+  # chave de um do catálogo padrão o substitui. Também dá para cadastrar pela
+  # interface, no botão "Materiais próprios..." da aba da aeronave.
+  #
+  # custom_materials:
+  #   carbono_da_equipe:
+  #     name: Carbono ensaiado pela equipe
+  #     young_modulus: 95.0e9
+  #     shear_modulus: 4.5e9
+  #     tensile_allowable: 520.0e6
+  #     shear_allowable: 40.0e6
+  #     density: 1580
+  custom_materials: {}
+
+flow:
+  # Figuras de escoamento 2D dos vencedores no relatório da seleção:
+  # none | panel (Cp por painéis, instantâneo) | panel_lbm (+ túnel LBM-LES)
+  report_mode: panel
+  report_top_n: 5
+  # Ângulo das figuras; null = meio do intervalo de referência.
+  report_alpha: null
+  lbm_reynolds: 3000.0
+  lbm_nx: 240
+  # O LBM roda até a média sobre ciclos completos convergir ou até este
+  # número de travessias da corda.
+  lbm_max_flow_times: 25.0
+  lbm_tolerance: 0.03
+  # Malha do LBM: uniforme (lbm_nx) | rapida (256 células/corda) |
+  # media (512) | fina (1024, Re até ~4·10⁵ com a camada limite resolvida)
+  lbm_mesh: uniforme
+  # auto | numba (CPU) | numpy | cupy (GPU NVIDIA: pip install cupy-cuda12x)
+  lbm_backend: auto
+  # bgk | regularized (experimental)
+  lbm_collision: bgk
+  # auto (Vreman se a malha resolve a camada limite, senão Smagorinsky)
+  # | vreman | smagorinsky | none
+  lbm_sgs: auto
+  # OpenFOAM: RANS k-ω SST com transição γ-Reθ (aba 8, comando openfoam).
+  # auto = WSL no Windows, nativo no Linux.
+  openfoam_launcher: auto
+  openfoam_bashrc: null        # caminho do etc/bashrc; null = procurar
+  openfoam_workers: 2          # ângulos rodando ao mesmo tempo
+  openfoam_iterations: 4000
+  openfoam_model: kOmegaSSTLM  # ou kOmegaSST (sem transição)
+  openfoam_turbulence: 0.001   # intensidade de turbulência (0,1%)
+  openfoam_workdir: outputs/openfoam
+
+runtime:
+  # 0 = automático (número de núcleos - 1)
+  n_workers: 0
+  use_cache: true
+  cache_dir: outputs/cache
+  inputs_dir: inputs
+  outputs_dir: outputs
+  log_level: INFO
+  keep_temp_dirs: false
+  # Move os arquivos problemáticos para subpastas dentro da pasta de perfis,
+  # de modo que a próxima execução não perca tempo com eles. Nada é apagado.
+  quarantine_failed: true
+  quarantine_dirname: _com_erro
+  duplicates_dirname: _duplicados

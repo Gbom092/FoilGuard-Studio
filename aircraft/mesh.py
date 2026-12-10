@@ -1,0 +1,557 @@
+r"""Malha de painéis da aeronave.
+
+Cada painel guarda o que o solver precisa: os dois pontos do vórtice ligado (a
+1/4 da corda do painel), o ponto de controle (a 3/4), a normal, a área e a
+faixa da envergadura à qual pertence.
+
+Por que 1/4 e 3/4
+-----------------
+
+É a condição de Pistolesi: com o vórtice ligado no quarto de corda e o ponto de
+controle a três quartos, um único painel reproduz **exatamente** a inclinação
+:math:`2\pi` da placa plana e põe o centro de pressão no lugar certo. Nenhuma
+outra combinação faz as duas coisas ao mesmo tempo, e é por isso que todo VLM
+usa essa, do XFLR5 ao AVL.
+
+Normais e torção
+----------------
+
+A normal de cada painel carrega a torção geométrica local, a incidência da
+superfície e o diedro. É por aí que o washout entra no problema: uma seção com
+torção negativa tem a normal girada, vê menos ângulo de ataque e produz menos
+circulação — exatamente o efeito físico que se busca ao torcer a ponta.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Mapping, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from aircraft.geometry import SURFACE_VTAIL, Aircraft, LiftingSurface
+from core.logging_setup import get_logger
+
+logger = get_logger(__name__)
+
+#: Razão máxima entre o comprimento de um painel na corda e sua largura na
+#: envergadura. Painéis muito alongados na corda têm vórtice ligado curto
+#: demais em relação à distância até o ponto de controle: a autoinfluência
+#: enfraquece, a circulação precisa crescer muito para satisfazer a condição de
+#: contorno e a solução deixa de ser confiável. É o caso típico de um
+#: *endplate* baixo com muitas faixas.
+MAX_PANEL_ASPECT = 6.0
+
+
+@dataclass
+class PanelMesh:
+    """Malha de painéis de uma aeronave inteira.
+
+    Attributes:
+        vortex_a: Extremidade interna do vórtice ligado, ``(n, 3)``.
+        vortex_b: Extremidade externa do vórtice ligado, ``(n, 3)``.
+        control: Pontos de controle, ``(n, 3)``.
+        trail_a: Ponto do bordo de fuga na estação interna de cada painel,
+            ``(n, 3)``. É por ele que o filamento livre passa antes de deixar
+            a superfície.
+        trail_b: Idem na estação externa.
+        normal: Normais unitárias, ``(n, 3)``.
+        area: Área de cada painel, ``(n,)``.
+        chord: Corda local da faixa de cada painel, ``(n,)``.
+        strip: Índice da faixa de envergadura de cada painel, ``(n,)``.
+        surface_index: Índice da superfície de cada painel, ``(n,)``.
+        strip_surface: Superfície de cada faixa.
+        strip_y: Posição na envergadura de cada faixa (com sinal).
+        strip_chord: Corda de cada faixa.
+        strip_area: Área de cada faixa.
+        strip_width: Largura de cada faixa.
+        strip_twist: Torção total (seção + incidência) de cada faixa [graus].
+        strip_airfoils: ``(perfil_interno, perfil_externo, fração)`` por faixa.
+        strip_dihedral: Diedro de cada faixa [graus].
+        strip_side: ``+1`` para a metade direita, ``-1`` para a espelhada.
+        strip_vertical: Indica faixas de superfície vertical.
+        control_names: Nome de cada comando.
+        control_masks: Painéis que cada comando move.
+        control_signs: Sinal e ganho de cada painel, por comando. Um painel
+            pode obedecer a **mais de um** comando — é assim que um elevon
+            responde ao mesmo tempo à arfagem e ao rolamento.
+        control_hinges: Eixo unitário da dobradiça de cada painel, por comando.
+        control_limits: Deflexão máxima de cada comando [graus].
+    """
+
+    vortex_a: np.ndarray
+    vortex_b: np.ndarray
+    control: np.ndarray
+    trail_a: np.ndarray
+    trail_b: np.ndarray
+    normal: np.ndarray
+    area: np.ndarray
+    chord: np.ndarray
+    strip: np.ndarray
+    surface_index: np.ndarray
+
+    strip_surface: List[int] = field(default_factory=list)
+    strip_y: np.ndarray = field(default_factory=lambda: np.empty(0))
+    strip_chord: np.ndarray = field(default_factory=lambda: np.empty(0))
+    strip_area: np.ndarray = field(default_factory=lambda: np.empty(0))
+    strip_width: np.ndarray = field(default_factory=lambda: np.empty(0))
+    strip_twist: np.ndarray = field(default_factory=lambda: np.empty(0))
+    strip_airfoils: List[Tuple[str, str, float]] = field(default_factory=list)
+    strip_dihedral: np.ndarray = field(default_factory=lambda: np.empty(0))
+    strip_le: np.ndarray = field(default_factory=lambda: np.empty(0))
+    strip_side: np.ndarray = field(default_factory=lambda: np.empty(0))
+    strip_vertical: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=bool))
+
+    control_names: List[str] = field(default_factory=list)
+    control_masks: List[np.ndarray] = field(default_factory=list)
+    control_signs: List[np.ndarray] = field(default_factory=list)
+    control_hinges: List[np.ndarray] = field(default_factory=list)
+    control_limits: Dict[str, float] = field(default_factory=dict)
+
+    @property
+    def n_panels(self) -> int:
+        """Número de painéis."""
+        return int(self.vortex_a.shape[0])
+
+    @property
+    def n_strips(self) -> int:
+        """Número de faixas de envergadura."""
+        return int(self.strip_y.size)
+
+    def control_index(self, name: str) -> int:
+        """Índice de um comando pelo nome, ou ``-1`` se não existir."""
+        key = str(name).strip().lower()
+        for index, existing in enumerate(self.control_names):
+            if existing.strip().lower() == key:
+                return index
+        return -1
+
+    def control_panels(self, name: str) -> np.ndarray:
+        """Máscara dos painéis que obedecem a um comando."""
+        index = self.control_index(name)
+        if index < 0:
+            return np.zeros(self.n_panels, dtype=bool)
+        return self.control_masks[index]
+
+    def control_sign(self, name: str) -> np.ndarray:
+        """Sinal e ganho de cada painel movido por um comando."""
+        index = self.control_index(name)
+        if index < 0:
+            return np.zeros(self.n_panels)
+        return self.control_signs[index]
+
+    def control_hinge(self, name: str) -> np.ndarray:
+        """Eixo da dobradiça de cada painel movido por um comando."""
+        index = self.control_index(name)
+        if index < 0:
+            return np.zeros((self.n_panels, 3))
+        return self.control_hinges[index]
+
+
+def build_mesh(
+    aircraft: Aircraft,
+    zero_lift_angles: Optional[Mapping[str, float]] = None,
+) -> PanelMesh:
+    r"""Discretiza a aeronave inteira em painéis.
+
+    Args:
+        aircraft: Aeronave validada.
+        zero_lift_angles: Ângulo de sustentação nula de cada perfil [graus],
+            ``nome -> alpha_L0``. Entram como **torção efetiva**: a faixa é
+            inclinada de :math:`-\alpha_{L0}`, que é o quanto a curvatura do
+            perfil vale em incidência.
+
+            Sem isso, uma malha de painéis planos não sabe que a seção
+            sustenta a ângulo de ataque nulo, e o CL de qualquer asa cambada
+            sai baixo — numa asa voadora real de perfil refletido, 24 % baixo.
+
+    Returns:
+        :class:`PanelMesh` com painéis e faixas de todas as superfícies.
+    """
+    camber = dict(zero_lift_angles or {})
+    vortex_a: List[np.ndarray] = []
+    vortex_b: List[np.ndarray] = []
+    control: List[np.ndarray] = []
+    trail_a: List[np.ndarray] = []
+    trail_b: List[np.ndarray] = []
+    normal: List[np.ndarray] = []
+    area: List[float] = []
+    chord: List[float] = []
+    strip_of_panel: List[int] = []
+    surface_of_panel: List[int] = []
+
+    strip_surface: List[int] = []
+    strip_y: List[float] = []
+    strip_chord: List[float] = []
+    strip_area: List[float] = []
+    strip_width: List[float] = []
+    strip_twist: List[float] = []
+    strip_airfoils: List[Tuple[str, str, float]] = []
+    strip_dihedral: List[float] = []
+    strip_le: List[float] = []
+    strip_side: List[float] = []
+    strip_vertical: List[bool] = []
+
+    # Cada comando tem a sua própria lista de sinal e de eixo por painel,
+    # porque um painel pode obedecer a mais de um comando ao mesmo tempo.
+    panel_signs: Dict[str, List[float]] = {}
+    panel_hinges: Dict[str, List[np.ndarray]] = {}
+
+    # Comandos de mesmo nome, ainda que em superfícies diferentes, são o
+    # **mesmo** comando: é assim que um elevon presente nas duas semiasas, ou
+    # um leme repartido entre dois endplates, defletem juntos.
+    control_names: List[str] = []
+    control_limits: Dict[str, float] = {}
+    for surface in aircraft.surfaces:
+        for item in surface.controls:
+            key = item.name.strip()
+            if mesh_control_index(control_names, key) < 0:
+                control_names.append(key)
+            limit = control_limits.get(key)
+            control_limits[key] = (
+                item.max_deflection if limit is None
+                else min(limit, item.max_deflection)
+            )
+    for name in control_names:
+        panel_signs[name] = []
+        panel_hinges[name] = []
+
+    strip_counter = 0
+
+    for surface_index, surface in enumerate(aircraft.surfaces):
+        n_span = _limited_span_panels(surface)
+        mirrors = (1.0, -1.0) if surface.symmetric else (1.0,)
+        if surface.kind == SURFACE_VTAIL and abs(surface.position[1]) < 1e-9:
+            # Deriva na linha de centro: espelhar produziria duas cópias no
+            # mesmo lugar. Uma deriva central é única por definição.
+            mirrors = (1.0,)
+        stations = surface.span_stations(n_span)
+        chord_fractions = surface.chord_stations()
+
+        for mirror in mirrors:
+            for i in range(n_span):
+                y_in, y_out = stations[i], stations[i + 1]
+                y_mid = 0.5 * (y_in + y_out)
+                width = y_out - y_in
+
+                c_in, off_in, _, _, _, _ = surface.interpolate(y_in)
+                c_out, off_out, _, _, _, _ = surface.interpolate(y_out)
+                c_mid, off_mid, twist, foil_in, foil_out, blend = surface.interpolate(y_mid)
+
+                # A curvatura do perfil entra como incidência: é a mistura
+                # dos dois perfis que envolvem a faixa, na mesma proporção em
+                # que a geometria é interpolada.
+                inner_zero = camber.get(foil_in, 0.0)
+                outer_zero = camber.get(foil_out, 0.0)
+                zero_lift = inner_zero + blend * (outer_zero - inner_zero)
+                total_twist = twist + surface.incidence - zero_lift
+                dihedral = _dihedral_at(surface, y_mid)
+
+                strip_surface.append(surface_index)
+                # Numa superfície vertical a coordenada da seção corre em
+                # ``z``; a posição na envergadura da aeronave é a da própria
+                # superfície. Guardar a coordenada da seção aqui faria um
+                # *endplate* na ponta parecer estar junto à raiz.
+                if surface.kind == SURFACE_VTAIL:
+                    strip_y.append(float(mirror * surface.position[1]))
+                else:
+                    strip_y.append(float(mirror * y_mid))
+                strip_chord.append(float(c_mid))
+                strip_area.append(float(0.5 * (c_in + c_out) * width))
+                strip_width.append(float(width))
+                strip_twist.append(float(total_twist))
+                strip_airfoils.append((foil_in, foil_out, float(blend)))
+                strip_dihedral.append(float(dihedral))
+                strip_le.append(float(surface.position[0] + off_mid))
+                strip_side.append(float(mirror))
+                strip_vertical.append(surface.kind == SURFACE_VTAIL)
+
+                # Um comando cobre a faixa inteira ou nenhuma parte dela: a
+                # faixa é a menor unidade da envergadura, e partir uma faixa
+                # ao meio criaria um painel que obedece pela metade. Mais de
+                # um comando pode cobrir a mesma faixa — é o caso do elevon.
+                active = [c for c in surface.controls if c.covers(y_mid)]
+                hinge_axes = {
+                    item.name: _hinge_axis(
+                        surface, y_in, y_out, c_in, c_out, off_in, off_out,
+                        item.hinge_chord, mirror,
+                    )
+                    for item in active
+                }
+                signs = {}
+                for item in active:
+                    sign = item.gain
+                    if item.antisymmetric and mirror < 0:
+                        sign = -sign
+                    signs[item.name] = sign
+
+                for j in range(surface.n_chord):
+                    f0, f1 = chord_fractions[j], chord_fractions[j + 1]
+                    # Vórtice ligado a 1/4 do painel; controle a 3/4.
+                    f_vortex = f0 + 0.25 * (f1 - f0)
+                    f_control = f0 + 0.75 * (f1 - f0)
+
+                    p_in = _point(surface, y_in, c_in, off_in, f_vortex, mirror)
+                    p_out = _point(surface, y_out, c_out, off_out, f_vortex, mirror)
+                    p_ctrl = _point(surface, y_mid, c_mid, off_mid, f_control, mirror)
+                    # Bordo de fuga nas mesmas estações: o filamento livre
+                    # corre por cima da superfície até aqui antes de seguir na
+                    # direção da esteira.
+                    t_in = _point(surface, y_in, c_in, off_in, 1.0, mirror)
+                    t_out = _point(surface, y_out, c_out, off_out, 1.0, mirror)
+
+                    # Todas as ferraduras são orientadas no mesmo sentido (y
+                    # crescente). Espelhar a semiasa invertendo o sentido do
+                    # vórtice ligado resolveria o escoamento igual, mas com
+                    # circulação de sinal trocado — e a integral de Trefftz,
+                    # que multiplica circulação por velocidade induzida,
+                    # cancelaria as duas metades em vez de somá-las.
+                    if mirror < 0 and surface.kind != SURFACE_VTAIL:
+                        p_in, p_out = p_out, p_in
+                        t_in, t_out = t_out, t_in
+
+                    vortex_a.append(p_in)
+                    vortex_b.append(p_out)
+                    trail_a.append(t_in)
+                    trail_b.append(t_out)
+                    control.append(p_ctrl)
+                    normal.append(
+                        _panel_normal(surface, total_twist, dihedral, mirror)
+                    )
+                    area.append(float((f1 - f0) * 0.5 * (c_in + c_out) * width))
+                    chord.append(float(c_mid))
+                    strip_of_panel.append(strip_counter)
+                    surface_of_panel.append(surface_index)
+
+                    # O painel obedece ao comando se o **ponto de controle**
+                    # dele está atrás da dobradiça. Usar o ponto de controle,
+                    # e não a borda do painel, é o que mantém a transição
+                    # estável quando a malha refina.
+                    for name in control_names:
+                        # ``item``, e não ``control``: ``control`` é a lista de
+                        # pontos de controle dos painéis, e sombreá-la aqui
+                        # apagaria a malha inteira.
+                        item = next(
+                            (c for c in active if c.name.strip() == name), None
+                        )
+                        behind = (
+                            item is not None
+                            and f_control >= item.hinge_chord - 1e-9
+                        )
+                        panel_signs[name].append(
+                            signs[item.name] if behind else 0.0
+                        )
+                        panel_hinges[name].append(
+                            hinge_axes[item.name] if behind else np.zeros(3)
+                        )
+
+                strip_counter += 1
+
+    return PanelMesh(
+        vortex_a=np.asarray(vortex_a, float),
+        vortex_b=np.asarray(vortex_b, float),
+        control=np.asarray(control, float),
+        trail_a=np.asarray(trail_a, float),
+        trail_b=np.asarray(trail_b, float),
+        normal=np.asarray(normal, float),
+        area=np.asarray(area, float),
+        chord=np.asarray(chord, float),
+        strip=np.asarray(strip_of_panel, int),
+        surface_index=np.asarray(surface_of_panel, int),
+        strip_surface=strip_surface,
+        strip_y=np.asarray(strip_y, float),
+        strip_chord=np.asarray(strip_chord, float),
+        strip_area=np.asarray(strip_area, float),
+        strip_width=np.asarray(strip_width, float),
+        strip_twist=np.asarray(strip_twist, float),
+        strip_airfoils=strip_airfoils,
+        strip_dihedral=np.asarray(strip_dihedral, float),
+        strip_le=np.asarray(strip_le, float),
+        strip_side=np.asarray(strip_side, float),
+        strip_vertical=np.asarray(strip_vertical, bool),
+        control_names=control_names,
+        control_masks=[
+            np.asarray(panel_signs[name], float) != 0.0
+            for name in control_names
+        ],
+        control_signs=[
+            np.asarray(panel_signs[name], float) for name in control_names
+        ],
+        control_hinges=[
+            np.asarray(panel_hinges[name], float) for name in control_names
+        ],
+        control_limits=control_limits,
+    )
+
+
+def mesh_control_index(names: Sequence[str], name: str) -> int:
+    """Índice de um comando numa lista de nomes, sem distinção de caixa."""
+    key = str(name).strip().lower()
+    for index, existing in enumerate(names):
+        if str(existing).strip().lower() == key:
+            return index
+    return -1
+
+
+def _hinge_axis(
+    surface: LiftingSurface,
+    y_in: float,
+    y_out: float,
+    c_in: float,
+    c_out: float,
+    off_in: float,
+    off_out: float,
+    hinge_chord: float,
+    mirror: float,
+) -> np.ndarray:
+    r"""Eixo unitário da dobradiça de uma faixa.
+
+    Sai dos dois pontos reais da linha de articulação, de modo que enflechamento
+    e diedro entram sozinhos — a dobradiça de uma asa enflechada não é paralela
+    a ``y``, e tratá-la como se fosse erraria a direção da força que a deflexão
+    produz.
+
+    O sentido é fixado no referencial **global**, e não no da semiasa: para
+    superfície horizontal, componente ``y`` positiva; para vertical, componente
+    ``z`` positiva. Sem essa normalização, a metade espelhada giraria ao
+    contrário e um profundor inteiro se comportaria como aileron.
+    """
+    inner = _point(surface, y_in, c_in, off_in, hinge_chord, mirror)
+    outer = _point(surface, y_out, c_out, off_out, hinge_chord, mirror)
+    axis = np.asarray(outer, float) - np.asarray(inner, float)
+    norm = float(np.linalg.norm(axis))
+    if norm < 1e-12:
+        return np.zeros(3)
+    axis = axis / norm
+
+    reference = 2 if surface.kind == SURFACE_VTAIL else 1
+    if axis[reference] < 0:
+        axis = -axis
+    return axis
+
+
+def _limited_span_panels(surface: LiftingSurface) -> int:
+    """Número de faixas efetivo, limitado pela proporção dos painéis.
+
+    Um painel muito mais longo na corda do que largo na envergadura tem o
+    vórtice ligado curto em relação à distância até o ponto de controle. A
+    autoinfluência cai, a circulação necessária dispara e a solução passa a
+    oscilar — numa superfície vertical baixa com muitas faixas, o resultado é
+    uma carga absurda que contamina a asa inteira.
+
+    A verificação usa a **faixa mais estreita**, não a média. Com distribuição
+    cossenoidal a largura mínima é várias vezes menor que a média, e é
+    exatamente essa faixa que estraga a solução — uma média confortável
+    esconderia o problema.
+
+    Args:
+        surface: Superfície a discretizar.
+
+    Returns:
+        Número de faixas a usar, sempre >= 2.
+    """
+    extent = surface.sections[-1].y - surface.sections[0].y
+    mean_chord = float(np.mean([section.chord for section in surface.sections]))
+    if extent <= 0 or mean_chord <= 0:
+        return int(surface.n_span)
+
+    panel_length = mean_chord / max(1, surface.n_chord)
+
+    for count in range(int(surface.n_span), 1, -1):
+        stations = surface.span_stations(count)
+        narrowest = float(np.min(np.diff(stations)))
+        if narrowest <= 0:
+            continue
+        if panel_length / narrowest <= MAX_PANEL_ASPECT:
+            if count < surface.n_span:
+                logger.warning(
+                    "'%s': com %d faixas o painel mais estreito ficaria %.1f× "
+                    "mais longo na corda do que largo, o que degrada a solução. "
+                    "Usando %d faixas. Para mais resolução, aumente 'n_chord' "
+                    "junto.",
+                    surface.name, surface.n_span,
+                    panel_length / float(np.min(np.diff(
+                        surface.span_stations(surface.n_span)
+                    ))),
+                    count,
+                )
+            return count
+
+    logger.warning(
+        "'%s': a superfície é curta demais em relação à corda para a malha "
+        "pedida; usando 2 faixas.", surface.name,
+    )
+    return 2
+
+
+def _dihedral_at(surface: LiftingSurface, y: float) -> float:
+    """Diedro do painel que contém a estação ``y`` [graus]."""
+    for a, b in zip(surface.sections, surface.sections[1:]):
+        if a.y <= y <= b.y:
+            return float(a.dihedral)
+    return float(surface.sections[-2].dihedral)
+
+
+def _point(
+    surface: LiftingSurface,
+    y: float,
+    chord: float,
+    offset: float,
+    fraction: float,
+    mirror: float,
+) -> np.ndarray:
+    """Ponto na superfície, em coordenadas da aeronave.
+
+    A deriva é tratada girando o plano da superfície 90°: a "envergadura" dela
+    cresce em ``z`` em vez de ``y``. Isso permite usar a mesma estrutura de
+    seções para as três superfícies.
+    """
+    x0, y0, z0 = surface.position
+    x = x0 + offset + fraction * chord
+
+    if surface.kind == SURFACE_VTAIL:
+        # Superfície vertical: a "envergadura" cresce em ``z``. O espelhamento
+        # atua na **posição** em ``y``, e não na coordenada da seção — é assim
+        # que um par de *endplates* nas pontas da asa é descrito por uma única
+        # superfície simétrica. Ignorar o espelhamento aqui geraria duas cópias
+        # exatamente sobrepostas, com pontos de controle coincidentes e matriz
+        # de influência singular.
+        return np.array([x, mirror * y0, z0 + y], dtype=float)
+
+    z = z0 + surface.dihedral_height(y)
+    return np.array([x, y0 + mirror * y, z], dtype=float)
+
+
+def _panel_normal(
+    surface: LiftingSurface, twist_deg: float, dihedral_deg: float, mirror: float
+) -> np.ndarray:
+    """Normal unitária do painel.
+
+    A torção gira a normal no plano ``x-z``; o diedro a gira no plano ``y-z``.
+    Na deriva a normal é horizontal, o que faz dela uma superfície que só
+    responde a derrapagem — e, num cálculo puramente simétrico, não carrega.
+    """
+    twist = math.radians(twist_deg)
+
+    if surface.kind == SURFACE_VTAIL:
+        # A normal de uma superfície vertical é horizontal; ao espelhar, ela
+        # aponta para o outro lado.
+        return np.array(
+            [math.sin(twist), mirror * math.cos(twist), 0.0], dtype=float
+        )
+
+    dihedral = math.radians(dihedral_deg) * mirror
+    # Normal da placa com torção, depois girada pelo diedro em torno de x.
+    #
+    # O sinal de ``nx`` é o que faz a torção significar a coisa certa. Com
+    # ``n = (sin θ, 0, cos θ)`` a condição de contorno vira
+    # ``-n·V∞ = -sen(α + θ)``: torção positiva soma ângulo de ataque local e
+    # negativa (*washout*) subtrai. Com o sinal trocado o washout **aumentaria**
+    # a carga da ponta em vez de aliviá-la — e o recurso clássico contra o
+    # estol de ponta passaria a piorá-lo no cálculo.
+    nx, nz = math.sin(twist), math.cos(twist)
+    ny = -nz * math.sin(dihedral)
+    nz = nz * math.cos(dihedral)
+    normal = np.array([nx, ny, nz], dtype=float)
+    return normal / np.linalg.norm(normal)

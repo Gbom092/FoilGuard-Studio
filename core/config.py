@@ -1,0 +1,1847 @@
+"""Modelo de configuração do ``aero_profile_tool``.
+
+Toda a configuração da aplicação é descrita por dataclasses tipadas que podem
+ser serializadas para YAML/JSON e editadas pela GUI. O objetivo é que nenhuma
+constante numérica relevante para engenharia fique escondida no código: o
+usuário deve poder auditar e alterar cada valor.
+
+Hierarquia::
+
+    AppConfig
+    ├── XfoilConfig       parâmetros do solver (Re, Ncrit, painéis, iterações)
+    ├── AnalysisConfig    faixa de alpha, intervalo de referência, critério de estol
+    ├── TopsisConfig      configuração aerodinâmica, métricas, pesos
+    ├── OptimizerConfig   parametrização, objetivos, restrições, critérios de parada
+    ├── ConstructionConfig defeitos construtivos e pesos do índice de sensibilidade
+    └── RuntimeConfig     paralelismo, cache, caminhos, nível de log
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import yaml
+
+# --------------------------------------------------------------------------- #
+# Constantes de domínio
+# --------------------------------------------------------------------------- #
+
+#: Direções possíveis de um critério no TOPSIS.
+CRITERION_BENEFIT = "benefit"
+CRITERION_COST = "cost"
+CRITERION_TARGET = "target"
+CRITERION_MIN_BOUND = "min_bound"   # quanto maior melhor, mas com piso obrigatório
+CRITERION_MAX_BOUND = "max_bound"   # quanto menor melhor, mas com teto obrigatório
+
+VALID_CRITERIA = (
+    CRITERION_BENEFIT,
+    CRITERION_COST,
+    CRITERION_TARGET,
+    CRITERION_MIN_BOUND,
+    CRITERION_MAX_BOUND,
+)
+
+#: Configurações aerodinâmicas suportadas pela GUI.
+CONFIG_WING = "wing"
+CONFIG_FLYING_WING = "flying_wing"
+CONFIG_HTAIL = "horizontal_tail"
+CONFIG_HTAIL_INVERTED = "horizontal_tail_inverted"
+CONFIG_VTAIL = "vertical_tail"
+CONFIG_CUSTOM = "custom"
+
+VALID_CONFIGURATIONS = (
+    CONFIG_WING,
+    CONFIG_FLYING_WING,
+    CONFIG_HTAIL,
+    CONFIG_HTAIL_INVERTED,
+    CONFIG_VTAIL,
+    CONFIG_CUSTOM,
+)
+
+
+class ConfigError(ValueError):
+    """Erro de validação de configuração."""
+
+
+# --------------------------------------------------------------------------- #
+# Blocos de configuração
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class XfoilConfig:
+    """Parâmetros do solver XFOIL.
+
+    Os campos estão agrupados conforme os três blocos exigidos pelo projeto:
+
+    * ``XFOIL_GEOMETRY_SETUP``  -> ``panels``, ``te_le_density_ratio``,
+      ``refined_le``, ``cvpar``, ``cterat``
+    * ``XFOIL_SOLVER_SETUP``    -> ``ncrit``, ``xtr_top``, ``xtr_bottom``,
+      ``vaccel``, ``max_iterations``
+    * ``XFOIL_ANALYSIS_SETUP``  -> ``reynolds``, ``mach``
+
+    Attributes:
+        executable: Caminho do binário do XFOIL. ``None`` aciona autodetecção.
+        reynolds: Número de Reynolds baseado na corda.
+        mach: Número de Mach (0.0 para escoamento incompressível).
+        ncrit: Parâmetro N do método e^N de transição.
+        panels: Número de painéis do PANE/PPAR.
+        te_le_density_ratio: Razão de densidade de painéis entre bordo de fuga e
+            bordo de ataque (``CTE/CLE`` do menu PPAR). O valor 1.15 exigido no
+            enunciado corresponde ao parâmetro ``CTRRAT``/``CTE`` do XFOIL.
+        cvpar: Parâmetro de concentração por curvatura (PPAR ``P``).
+        cterat: Razão de tamanho de painel no bordo de fuga (PPAR ``T``).
+        max_iterations: Iterações do solver viscoso (``ITER``).
+        retry_iterations: Iterações usadas na re-tentativa automática.
+        timeout: Timeout em segundos por invocação do XFOIL.
+        xtr_top: Posição forçada de transição no extradorso (1.0 = livre).
+        xtr_bottom: Posição forçada de transição no intradorso.
+        vaccel: Parâmetro de aceleração de Newton (``VACC``).
+        max_retries: Número de re-tentativas automáticas em caso de falha.
+    """
+
+    executable: Optional[str] = None
+    reynolds: float = 500_000.0
+    mach: float = 0.0
+    ncrit: float = 9.0
+    panels: int = 220
+    te_le_density_ratio: float = 1.15
+    cvpar: float = 1.0
+    cterat: float = 0.15
+    max_iterations: int = 500
+    retry_iterations: int = 1200
+    timeout: float = 180.0
+    xtr_top: float = 1.0
+    xtr_bottom: float = 1.0
+    vaccel: float = 0.01
+    max_retries: int = 2
+
+    def validate(self) -> None:
+        if self.reynolds <= 0:
+            raise ConfigError("xfoil.reynolds deve ser positivo.")
+        if not 0.0 <= self.mach < 1.0:
+            raise ConfigError("xfoil.mach deve estar em [0, 1).")
+        if self.ncrit <= 0:
+            raise ConfigError("xfoil.ncrit deve ser positivo.")
+        if not 40 <= self.panels <= 500:
+            raise ConfigError("xfoil.panels deve estar entre 40 e 500.")
+        if self.max_iterations < 10:
+            raise ConfigError("xfoil.max_iterations muito baixo (< 10).")
+        if self.timeout <= 0:
+            raise ConfigError("xfoil.timeout deve ser positivo.")
+        if not 0.0 < self.xtr_top <= 1.0 or not 0.0 < self.xtr_bottom <= 1.0:
+            raise ConfigError("xfoil.xtr_* deve estar em (0, 1].")
+
+
+@dataclass
+class TrimConfig:
+    """Empenagem de referência para o arrasto de trimagem dos perfis de asa.
+
+    Usada pelas métricas ``CD_trim`` e ``CL_CD_trim``. A empenagem equilibra o
+    momento da asa em torno do CG:
+
+    ``CM_ac + CL·(h_cg - h_ac) - eta·V_H·CL_t = 0``
+
+    e o arrasto que isso custa é o induzido da empenagem, referido à área da
+    asa: ``CD_trim = eta·(S_h/S)·CL_t² / (pi·AR_t·e_t)``. A sustentação líquida
+    passa a ser ``CL + eta·(S_h/S)·CL_t`` (negativa quando a cauda empurra
+    para baixo).
+
+    Attributes:
+        tail_volume: Volume de cauda horizontal ``V_H = S_h·l_t/(S·c)``.
+        tail_area_ratio: ``S_h/S``.
+        tail_aspect_ratio: Alongamento da empenagem horizontal.
+        tail_oswald: Fator de Oswald da empenagem.
+        tail_efficiency: Razão de pressão dinâmica na cauda ``eta``.
+        cg_offset: ``h_cg - h_ac`` em frações da corda (positivo = CG atrás
+            do centro aerodinâmico).
+        tail_cl_max: |CL| máximo do perfil da cauda; acima disso a métrica
+            registra que a cauda não trima o perfil.
+    """
+
+    tail_volume: float = 0.50
+    tail_area_ratio: float = 0.18
+    tail_aspect_ratio: float = 4.0
+    tail_oswald: float = 0.80
+    tail_efficiency: float = 0.90
+    cg_offset: float = 0.05
+    tail_cl_max: float = 0.90
+
+    def validate(self) -> None:
+        for name in ("tail_volume", "tail_area_ratio", "tail_aspect_ratio",
+                     "tail_oswald", "tail_efficiency", "tail_cl_max"):
+            if getattr(self, name) <= 0:
+                raise ConfigError(f"analysis.trim.{name} deve ser positivo.")
+
+
+@dataclass
+class AnalysisConfig:
+    """Faixa de varredura de alpha, intervalo de referência e critério de estol.
+
+    Attributes:
+        alpha_min: Ângulo inicial da varredura [graus].
+        alpha_max: Ângulo final da varredura [graus].
+        alpha_step: Passo angular [graus].
+        alpha_ref_min: Início do intervalo de referência (métricas ``*ref``).
+        alpha_ref_max: Fim do intervalo de referência.
+        ref_statistic: Estatística usada no intervalo de referência
+            (``mean``, ``max``, ``min`` ou ``at_alpha``).
+        ref_alpha_point: Alpha usado quando ``ref_statistic == "at_alpha"``.
+        stall_criterion: ``cl_max``, ``dcl_dalpha`` ou ``hybrid``.
+        stall_cl_drop: Queda relativa de CL após o pico usada para confirmar o
+            estol no critério ``cl_max`` (0.02 = 2 %).
+        stall_slope_fraction: Fração da inclinação linear ``dCL/dalpha`` abaixo
+            da qual se considera início de estol (critério ``dcl_dalpha``).
+        smoothing_window: Janela (em pontos) da média móvel aplicada à curva de
+            CL antes da detecção de estol. Deve ser ímpar; 1 desativa.
+        bidirectional_sweep: Se ``True``, executa a varredura em dois ramos
+            (de alpha=0 para cima e para baixo), o que melhora sensivelmente a
+            convergência do XFOIL em ângulos altos.
+        drop_nonconverged: Remove pontos não convergidos da polar.
+    """
+
+    alpha_min: float = -10.0
+    alpha_max: float = 25.0
+    alpha_step: float = 0.25
+    alpha_ref_min: float = 0.0
+    alpha_ref_max: float = 8.0
+    ref_statistic: str = "mean"
+    ref_alpha_point: float = 5.0
+    stall_criterion: str = "hybrid"
+    stall_cl_drop: float = 0.02
+    stall_slope_fraction: float = 0.30
+    smoothing_window: int = 5
+    bidirectional_sweep: bool = True
+    drop_nonconverged: bool = True
+    #: Graus além do pico de CL que a varredura precisa cobrir para medir a
+    #: docilidade. Quando o pico cai no fim da faixa, a seleção reroda o
+    #: XFOIL com ``alpha_max`` estendido. Zero desativa.
+    extend_past_stall: float = 4.0
+    trim: TrimConfig = field(default_factory=TrimConfig)
+
+    def validate(self) -> None:
+        self.trim.validate()
+        if self.extend_past_stall < 0:
+            raise ConfigError("analysis.extend_past_stall não pode ser negativo.")
+        if self.alpha_max <= self.alpha_min:
+            raise ConfigError("analysis.alpha_max deve ser maior que alpha_min.")
+        if self.alpha_step <= 0:
+            raise ConfigError("analysis.alpha_step deve ser positivo.")
+        if (self.alpha_max - self.alpha_min) / self.alpha_step > 5000:
+            raise ConfigError("analysis: passo de alpha gera pontos demais (>5000).")
+        if self.alpha_ref_max < self.alpha_ref_min:
+            raise ConfigError("analysis.alpha_ref_max < alpha_ref_min.")
+        if self.ref_statistic not in ("mean", "max", "min", "at_alpha"):
+            raise ConfigError("analysis.ref_statistic inválido.")
+        if self.stall_criterion not in ("cl_max", "dcl_dalpha", "hybrid"):
+            raise ConfigError("analysis.stall_criterion inválido.")
+        if self.smoothing_window < 1 or self.smoothing_window % 2 == 0:
+            raise ConfigError("analysis.smoothing_window deve ser ímpar e >= 1.")
+
+
+@dataclass
+class MetricSpec:
+    """Especificação de uma métrica dentro do TOPSIS.
+
+    Attributes:
+        criterion: Um de :data:`VALID_CRITERIA`.
+        weight: Peso do especialista (renormalizado internamente).
+        target: Valor-alvo, usado quando ``criterion == "target"``.
+        bound: Limite, usado em ``min_bound``/``max_bound``.
+        violation_policy: ``penalize`` (aplica fator de penalização) ou
+            ``infeasible`` (remove a alternativa do ranking).
+        penalty_factor: Multiplicador aplicado ao score quando o limite é
+            violado e a política é ``penalize`` (0 < f <= 1).
+        enabled: Se a métrica participa da decisão.
+    """
+
+    criterion: str = CRITERION_BENEFIT
+    weight: float = 1.0
+    target: Optional[float] = None
+    bound: Optional[float] = None
+    violation_policy: str = "penalize"
+    penalty_factor: float = 0.5
+    enabled: bool = True
+
+    def validate(self, name: str = "") -> None:
+        if self.criterion not in VALID_CRITERIA:
+            raise ConfigError(f"Métrica {name}: critério '{self.criterion}' inválido.")
+        if self.weight < 0:
+            raise ConfigError(f"Métrica {name}: peso negativo.")
+        if self.criterion == CRITERION_TARGET and self.target is None:
+            raise ConfigError(f"Métrica {name}: critério 'target' exige 'target'.")
+        if self.criterion in (CRITERION_MIN_BOUND, CRITERION_MAX_BOUND) and self.bound is None:
+            raise ConfigError(f"Métrica {name}: critério '{self.criterion}' exige 'bound'.")
+        if self.violation_policy not in ("penalize", "infeasible"):
+            raise ConfigError(f"Métrica {name}: violation_policy inválida.")
+        if not 0.0 < self.penalty_factor <= 1.0:
+            raise ConfigError(f"Métrica {name}: penalty_factor deve estar em (0, 1].")
+
+
+@dataclass
+class WeightSensitivityConfig:
+    """Configuração da análise de sensibilidade dos pesos."""
+
+    enabled: bool = True
+    weight_min: float = 0.05
+    weight_max: float = 0.50
+    weight_step: float = 0.05
+    #: ``grid`` = varredura sistemática de um peso por vez com renormalização
+    #: proporcional dos demais; ``dirichlet`` = amostragem aleatória no simplex.
+    mode: str = "grid"
+    n_samples: int = 2000
+    random_seed: int = 12345
+    optimize_weights: bool = False
+    #: Gerações da evolução diferencial que busca pesos robustos.
+    optimize_iterations: int = 60
+    #: Tempo máximo da busca [s]. A busca devolve o melhor encontrado até ali,
+    #: em vez de rodar até o fim: com centenas de perfis, o custo cresce com o
+    #: tamanho do lote e uma espera sem previsão é pior que um resultado
+    #: ligeiramente sub-ótimo.
+    optimize_max_seconds: float = 180.0
+    #: Perturbações usadas para medir a estabilidade de cada candidato.
+    optimize_perturbations: int = 60
+
+    def validate(self) -> None:
+        if not 0.0 < self.weight_min < self.weight_max <= 1.0:
+            raise ConfigError("weight_sensitivity: exige 0 < min < max <= 1.")
+        if self.weight_step <= 0:
+            raise ConfigError("weight_sensitivity.weight_step deve ser positivo.")
+        if self.mode not in ("grid", "dirichlet"):
+            raise ConfigError("weight_sensitivity.mode inválido.")
+        if self.optimize_iterations < 1:
+            raise ConfigError("weight_sensitivity.optimize_iterations deve ser >= 1.")
+        if self.optimize_max_seconds <= 0:
+            raise ConfigError("weight_sensitivity.optimize_max_seconds deve ser > 0.")
+        if self.optimize_perturbations < 5:
+            raise ConfigError("weight_sensitivity.optimize_perturbations deve ser >= 5.")
+
+
+@dataclass
+class TopsisConfig:
+    """Configuração da decisão multicritério."""
+
+    #: Sustentação mínima admissível no intervalo de referência.
+    #:
+    #: Um perfil que produz sustentação negativa na faixa de operação não é
+    #: candidato a asa — mas, sem esta barreira, ele ainda pode vencer o
+    #: ranking por ser extremo em **outro** critério, já que o TOPSIS compara
+    #: distâncias e não impõe viabilidade física. ``None`` desativa; os presets
+    #: de asa e de asa voadora definem zero, e o de empenagem invertida
+    #: deliberadamente não define, porque ali a sustentação negativa é o objetivo.
+    min_reference_lift: Optional[float] = None
+
+    configuration: str = CONFIG_WING
+    #: ``vector`` (padrão clássico), ``linear_max``, ``minmax`` ou ``zscore``.
+    normalization: str = "vector"
+    #: ``expert``, ``entropy``, ``critic`` ou ``hybrid``.
+    weighting_method: str = "expert"
+    #: Peso do componente de especialista na combinação híbrida.
+    hybrid_expert_share: float = 0.6
+    #: Distância usada no cálculo (2 = euclidiana).
+    distance_p: float = 2.0
+    top_n_winners: int = 5
+    #: Fração máxima de perfis sem valor num critério. Acima dela o critério é
+    #: retirado do TOPSIS (com aviso), em vez de decidir o ranking por
+    #: imputação. 1 desativa.
+    max_missing_fraction: float = 0.5
+    #: Com a métrica ``robustness`` no TOPSIS: quantos perfis, pré-classificados
+    #: sem ela, passam pela análise de defeitos (0 = todos).
+    robustness_top_k: int = 15
+    metrics: Dict[str, MetricSpec] = field(default_factory=dict)
+    weight_sensitivity: WeightSensitivityConfig = field(
+        default_factory=WeightSensitivityConfig
+    )
+
+    def validate(self) -> None:
+        if self.configuration not in VALID_CONFIGURATIONS:
+            raise ConfigError(f"topsis.configuration '{self.configuration}' inválida.")
+        if self.normalization not in ("vector", "linear_max", "minmax", "zscore"):
+            raise ConfigError("topsis.normalization inválida.")
+        if self.weighting_method not in ("expert", "entropy", "critic", "hybrid"):
+            raise ConfigError("topsis.weighting_method inválido.")
+        if not 0.0 <= self.hybrid_expert_share <= 1.0:
+            raise ConfigError("topsis.hybrid_expert_share deve estar em [0, 1].")
+        if self.distance_p < 1.0:
+            raise ConfigError("topsis.distance_p deve ser >= 1.")
+        if self.top_n_winners < 1:
+            raise ConfigError("topsis.top_n_winners deve ser >= 1.")
+        if not 0.0 < self.max_missing_fraction <= 1.0:
+            raise ConfigError("topsis.max_missing_fraction deve estar em (0, 1].")
+        if self.robustness_top_k < 0:
+            raise ConfigError("topsis.robustness_top_k deve ser >= 0.")
+        enabled = [n for n, m in self.metrics.items() if m.enabled]
+        if not enabled:
+            raise ConfigError("topsis: nenhuma métrica habilitada.")
+        for name, spec in self.metrics.items():
+            spec.validate(name)
+
+    def enabled_metrics(self) -> Dict[str, MetricSpec]:
+        """Retorna apenas as métricas habilitadas, preservando a ordem."""
+        return {n: s for n, s in self.metrics.items() if s.enabled}
+
+
+@dataclass
+class GeometryConstraints:
+    """Restrições geométricas aplicadas ao otimizador."""
+
+    thickness_min: float = 0.06
+    thickness_max: float = 0.22
+    camber_min: float = -0.02
+    camber_max: float = 0.10
+    max_thickness_pos_min: float = 0.15
+    max_thickness_pos_max: float = 0.55
+    le_radius_min: float = 0.002
+    te_thickness_max: float = 0.005
+    #: Deslocamento máximo permitido em relação à geometria de partida [corda].
+    max_shape_deviation: float = 0.05
+
+    def validate(self) -> None:
+        if self.thickness_min <= 0 or self.thickness_max <= self.thickness_min:
+            raise ConfigError("geometry: thickness_min/max inconsistentes.")
+        if self.camber_max < self.camber_min:
+            raise ConfigError("geometry: camber_max < camber_min.")
+        if not 0.0 < self.max_thickness_pos_min < self.max_thickness_pos_max < 1.0:
+            raise ConfigError("geometry: posições de espessura máxima inconsistentes.")
+
+
+@dataclass
+class AeroConstraint:
+    """Restrição aerodinâmica genérica ``métrica <op> valor``.
+
+    Attributes:
+        metric: Nome da métrica (ver :mod:`topsis.metrics`).
+        operator: ``>=``, ``<=`` ou ``==`` (com ``tolerance``).
+        value: Valor limite.
+        tolerance: Tolerância para o operador ``==``.
+        weight: Multiplicador da penalização desta restrição.
+    """
+
+    metric: str
+    operator: str
+    value: float
+    tolerance: float = 0.005
+    weight: float = 1.0
+
+    def validate(self) -> None:
+        if self.operator not in (">=", "<=", "=="):
+            raise ConfigError(f"Restrição {self.metric}: operador inválido.")
+
+
+@dataclass
+class ObjectiveTerm:
+    """Termo da função objetivo composta do otimizador.
+
+    Attributes:
+        metric: Nome da métrica.
+        sense: ``maximize``, ``minimize`` ou ``target``.
+        weight: Peso relativo do termo (renormalizado para somar 1).
+        target: Valor desejado quando ``sense == "target"``.
+    """
+
+    metric: str
+    sense: str = "maximize"
+    weight: float = 1.0
+    target: Optional[float] = None
+
+    def validate(self) -> None:
+        if self.sense not in ("maximize", "minimize", "target"):
+            raise ConfigError(f"Objetivo {self.metric}: sense inválido.")
+        if self.sense == "target" and self.target is None:
+            raise ConfigError(f"Objetivo {self.metric}: 'target' exige valor alvo.")
+
+
+@dataclass
+class PrefilterConfig:
+    """Pré-filtro por modelo substituto (NeuralFoil), aplicado antes do XFOIL.
+
+    Attributes:
+        enabled: Liga a peneira. Sem o pacote ``neuralfoil`` instalado, é
+            ignorada silenciosamente e todos os candidatos vão ao XFOIL.
+        model_size: ``xsmall``, ``small``, ``medium``, ``large`` ou ``xlarge``.
+        margin: Folga relativa aplicada aos limites, para cobrir o erro do
+            modelo. Mais alto = peneira mais permissiva e mais segura.
+        alpha_step: Passo da varredura de triagem [graus].
+    """
+
+    enabled: bool = True
+    model_size: str = "medium"
+    margin: float = 0.35
+    alpha_step: float = 2.0
+
+    def validate(self) -> None:
+        valid = ("xsmall", "small", "medium", "large", "xlarge")
+        if self.model_size not in valid:
+            raise ConfigError(f"prefilter.model_size deve ser um de {valid}.")
+        if not 0.0 <= self.margin <= 2.0:
+            raise ConfigError("prefilter.margin deve estar em [0, 2].")
+        if self.alpha_step <= 0:
+            raise ConfigError("prefilter.alpha_step deve ser positivo.")
+
+
+@dataclass
+class ShapeCoherenceConfig:
+    """Coerência de forma entre o candidato e o perfil de partida.
+
+    Impede que a otimização mude a **família** do perfil — por exemplo,
+    removendo o reflex de um perfil de asa voadora em troca de sustentação.
+
+    Attributes:
+        enabled: Liga a verificação.
+        camber_station: Desvio máximo de curvatura por estação [corda].
+        thickness_station: Desvio máximo de espessura por estação [corda].
+        camber_rms: Desvio máximo do arqueamento global [corda].
+        le_thickness: Desvio máximo da espessura junto ao bordo de ataque.
+        enforce_reflex: Exige preservar o reflex quando a semente o tem.
+        n_stations: Número de estações de comparação.
+    """
+
+    enabled: bool = True
+    camber_station: float = 0.028
+    thickness_station: float = 0.028
+    camber_rms: float = 0.022
+    le_thickness: float = 0.032
+    enforce_reflex: bool = True
+    n_stations: int = 20
+
+    def validate(self) -> None:
+        for name in ("camber_station", "thickness_station", "camber_rms", "le_thickness"):
+            if getattr(self, name) <= 0:
+                raise ConfigError(f"shape_coherence.{name} deve ser positivo.")
+        if self.n_stations < 5:
+            raise ConfigError("shape_coherence.n_stations deve ser >= 5.")
+
+
+@dataclass
+class OptimizerConfig:
+    """Configuração do módulo de otimização."""
+
+    #: ``cst`` (padrão) ou ``hicks_henne``.
+    parameterization: str = "cst"
+    cst_order: int = 6
+    #: Amplitude máxima de variação relativa dos coeficientes CST em torno do
+    #: perfil de partida (bounds = c0 * (1 ± amplitude) com piso absoluto).
+    cst_bound_amplitude: float = 0.35
+    cst_bound_absolute_floor: float = 0.03
+    hicks_henne_bumps: int = 8
+    hicks_henne_amplitude: float = 0.01
+    #: ``differential_evolution``, ``nsga2`` ou ``nelder_mead``.
+    algorithm: str = "differential_evolution"
+    population_size: int = 6
+    max_iterations: int = 60
+    stall_generations: int = 15
+    tolerance: float = 1e-4
+    max_time_seconds: float = 3600.0
+    #: Fator multiplicativo da penalização exterior por restrição violada.
+    penalty_scale: float = 10.0
+    #: Penalização adicional aplicada quando o XFOIL não converge.
+    failure_penalty: float = 1e3
+    #: Preserva o perfil original entre os candidatos iniciais.
+    seed_with_original: bool = True
+    random_seed: int = 42
+    workers: int = 1
+    objectives: List[ObjectiveTerm] = field(default_factory=list)
+    aero_constraints: List[AeroConstraint] = field(default_factory=list)
+    geometry: GeometryConstraints = field(default_factory=GeometryConstraints)
+    #: ``absolute``, ``relative_gain`` ou ``hybrid`` para o TOPSIS final.
+    final_ranking_mode: str = "hybrid"
+    #: Fator de banda de busca junto ao bordo de ataque (região sensível).
+    cst_leading_edge_factor: float = 0.55
+    #: Fator de banda de busca junto ao bordo de fuga (reflex, controle de CM).
+    cst_trailing_edge_factor: float = 1.60
+    #: Fração da busca durante a qual as restrições são progressivamente
+    #: apertadas. 0 desativa a rampa (limites duros desde o início).
+    constraint_ramp_fraction: float = 0.45
+    #: Folga relativa dos limites no início da rampa.
+    constraint_initial_slack: float = 1.0
+    #: Peso da penalização de dCD/dalpha (separação progressiva).
+    drag_slope_weight: float = 0.30
+    #: Inclinação de arrasto tolerada sem penalização [1/grau].
+    drag_slope_limit: float = 0.0015
+    prefilter: PrefilterConfig = field(default_factory=PrefilterConfig)
+    shape_coherence: ShapeCoherenceConfig = field(
+        default_factory=ShapeCoherenceConfig
+    )
+
+    def validate(self) -> None:
+        if self.parameterization not in ("cst", "hicks_henne"):
+            raise ConfigError("optimizer.parameterization inválida.")
+        if self.algorithm not in ("differential_evolution", "nsga2", "nelder_mead"):
+            raise ConfigError("optimizer.algorithm inválido.")
+        if self.cst_order < 2 or self.cst_order > 12:
+            raise ConfigError("optimizer.cst_order deve estar entre 2 e 12.")
+        if self.max_iterations < 1:
+            raise ConfigError("optimizer.max_iterations deve ser >= 1.")
+        if self.final_ranking_mode not in ("absolute", "relative_gain", "hybrid"):
+            raise ConfigError("optimizer.final_ranking_mode inválido.")
+        if not self.objectives:
+            raise ConfigError("optimizer: nenhum objetivo definido.")
+        for obj in self.objectives:
+            obj.validate()
+        for con in self.aero_constraints:
+            con.validate()
+        self.geometry.validate()
+        self.prefilter.validate()
+        self.shape_coherence.validate()
+        if not 0.0 <= self.constraint_ramp_fraction <= 1.0:
+            raise ConfigError("optimizer.constraint_ramp_fraction deve estar em [0, 1].")
+        if self.cst_leading_edge_factor <= 0 or self.cst_trailing_edge_factor <= 0:
+            raise ConfigError("optimizer.cst_*_factor devem ser positivos.")
+
+
+@dataclass
+class RoughnessConfig:
+    """Modelo de rugosidade de superfície.
+
+    A rugosidade é representada de duas formas complementares:
+
+    1. **Geométrica** — ruído de banda limitada superposto à superfície, com
+       amplitude RMS ``k_rms`` (em fração da corda).
+    2. **Transição forçada** — a rugosidade antecipa a transição laminar-
+       turbulenta; o modelo desloca ``xtr`` para montante em função da altura
+       de rugosidade adimensional. Isto é fisicamente mais representativo do
+       que apenas deformar a superfície, pois o XFOIL trata a transição
+       explicitamente.
+    """
+
+    enabled: bool = True
+    k_min: float = 0.0001
+    k_max: float = 0.0015
+    n_levels: int = 3
+    #: Comprimento de onda característico do ruído [corda].
+    wavelength: float = 0.01
+    #: Se ``True``, também desloca a transição forçada.
+    force_transition: bool = True
+    #: Constante do modelo de transição: xtr = clamp(xtr_ref - c * k/k_ref).
+    transition_sensitivity: float = 400.0
+    xtr_min: float = 0.02
+    random_seed: int = 2024
+
+
+@dataclass
+class WavinessConfig:
+    """Abaulamento (waviness) da região entre nervuras.
+
+    A região chapeada padrão é 0–15 % (bordo de ataque) e 85–100 % (bordo de
+    fuga); apenas a faixa intermediária pode abaular.
+    """
+
+    enabled: bool = True
+    le_sheeting_end: float = 0.15
+    te_sheeting_start: float = 0.85
+    amplitudes: List[float] = field(default_factory=lambda: [0.005, 0.010, 0.020])
+    #: Fator aplicado ao intradorso em relação ao extradorso (1.0 = simétrico,
+    #: 0.0 = apenas extradorso, negativo = abaulamento oposto).
+    lower_surface_factor: float = 1.0
+    #: Número de meias-ondas, usado apenas quando a geometria real (corda e
+    #: espaçamento de nervuras) não é informada.
+    n_half_waves: int = 1
+    #: Corda local em milímetros. Junto com ``rib_spacing_mm``, faz o número de
+    #: bolhas sair da geometria real em vez de ``n_half_waves``.
+    chord_mm: float = 0.0
+    #: Espaçamento entre nervuras em milímetros (meça na sua asa).
+    rib_spacing_mm: float = 0.0
+    #: Coeficiente de variação da amplitude entre vãos. 0 = todos idênticos.
+    #: Usado pelas realizações de Monte Carlo.
+    bay_amplitude_cv: float = 0.35
+
+
+@dataclass
+class LeadingEdgeConfig:
+    """Protuberância/deformação local no bordo de ataque."""
+
+    enabled: bool = True
+    position: float = 0.02
+    amplitudes: List[float] = field(default_factory=lambda: [0.002, 0.005])
+    width: float = 0.02
+    #: ``upper``, ``lower`` ou ``both``.
+    surface: str = "upper"
+    #: Sinal: +1 protuberância, -1 amassado.
+    sign: float = 1.0
+
+
+@dataclass
+class TrailingGapConfig:
+    """Folga ou degrau no fechamento do bordo de fuga.
+
+    Numa asa entelada, extradorso e intradorso são colados um ao outro no bordo
+    de fuga. Um fechamento imperfeito deixa um degrau ou uma pequena abertura,
+    que engrossa a esteira e altera a circulação — afetando ``CM`` e o arrasto
+    de base de forma distinta dos demais defeitos.
+
+    Attributes:
+        enabled: Liga a simulação deste defeito.
+        gaps: Meia-abertura extra no bordo de fuga, em frações da corda.
+        ramp_length: Extensão, a partir do bordo de fuga, ao longo da qual o
+            degrau é rampeado até zero. Rampear é essencial: um degrau abrupto
+            seria uma descontinuidade geométrica, não um defeito de colagem.
+    """
+
+    enabled: bool = True
+    gaps: List[float] = field(default_factory=lambda: [0.0006, 0.0015])
+    ramp_length: float = 0.10
+
+
+@dataclass
+class MonteCarloConfig:
+    """Realizações aleatórias por caso de defeito.
+
+    A construção real é variável: dois vãos entre nervuras nunca saem iguais.
+    Rodar várias realizações converte o resultado de um número único numa
+    **distribuição**, com média e desvio — o que permite dizer se a diferença
+    entre dois perfis é maior que a própria variabilidade de fabricação.
+
+    Attributes:
+        enabled: Liga as realizações múltiplas.
+        n_realizations: Número de realizações por caso de defeito. Multiplica
+            diretamente o custo em execuções do XFOIL.
+        random_seed: Semente base, para reprodutibilidade.
+    """
+
+    enabled: bool = False
+    n_realizations: int = 10
+    random_seed: int = 4242
+
+    def validate(self) -> None:
+        if self.n_realizations < 1:
+            raise ConfigError("monte_carlo.n_realizations deve ser >= 1.")
+
+
+@dataclass
+class ConstructionConfig:
+    """Configuração completa do módulo de sensibilidade construtiva."""
+
+    roughness: RoughnessConfig = field(default_factory=RoughnessConfig)
+    waviness: WavinessConfig = field(default_factory=WavinessConfig)
+    leading_edge: LeadingEdgeConfig = field(default_factory=LeadingEdgeConfig)
+    trailing_gap: TrailingGapConfig = field(default_factory=TrailingGapConfig)
+    monte_carlo: MonteCarloConfig = field(default_factory=MonteCarloConfig)
+    include_combined: bool = True
+    #: Pesos do índice de sensibilidade. Chaves = nomes de métricas.
+    sensitivity_weights: Dict[str, float] = field(
+        default_factory=lambda: {
+            "CLmax": 0.25,
+            "CLref": 0.20,
+            "CDref": 0.20,
+            "CL_CDref": 0.20,
+            "CMref": 0.05,
+            "alpha_stall": 0.10,
+        }
+    )
+    #: Se ``True``, o índice agrega os defeitos pelo pior caso; senão, pela média.
+    aggregate_worst_case: bool = False
+    #: Perda [%] que define a tolerância de fabricação de cada defeito: a maior
+    #: intensidade com perda menor que esta em cada métrica.
+    tolerance_loss_percent: float = 2.0
+    #: Antecipação de estol [°] e perda absoluta de CLmax admitidas na
+    #: tolerância de fabricação ligada ao estol.
+    tolerance_stall_deg: float = 1.0
+    tolerance_clmax: float = 0.05
+
+    def validate(self) -> None:
+        w = self.waviness
+        if not 0.0 <= w.le_sheeting_end < w.te_sheeting_start <= 1.0:
+            raise ConfigError("construction.waviness: regiões chapeadas inconsistentes.")
+        if self.roughness.n_levels < 1:
+            raise ConfigError("construction.roughness.n_levels deve ser >= 1.")
+        if self.leading_edge.surface not in ("upper", "lower", "both"):
+            raise ConfigError("construction.leading_edge.surface inválido.")
+        if not 0.0 < self.trailing_gap.ramp_length <= 0.5:
+            raise ConfigError("construction.trailing_gap.ramp_length deve estar em (0, 0.5].")
+        if self.waviness.bay_amplitude_cv < 0:
+            raise ConfigError("construction.waviness.bay_amplitude_cv não pode ser negativo.")
+        self.monte_carlo.validate()
+        if not self.sensitivity_weights:
+            raise ConfigError("construction: sensitivity_weights vazio.")
+
+
+@dataclass
+class RuntimeConfig:
+    """Paralelismo, cache, caminhos e logging."""
+
+    #: 0 = automático (``os.cpu_count() - 1``).
+    n_workers: int = 0
+    use_cache: bool = True
+    cache_dir: str = "outputs/cache"
+    inputs_dir: str = "inputs"
+    outputs_dir: str = "outputs"
+    log_level: str = "INFO"
+    keep_temp_dirs: bool = False
+    #: Move para uma subpasta os arquivos que falharam, para que a próxima
+    #: execução não gaste tempo tentando analisá-los de novo.
+    quarantine_failed: bool = True
+    #: Subpasta de quarentena, criada dentro da própria pasta de entrada.
+    quarantine_dirname: str = "_com_erro"
+    #: Subpasta para onde vão as cópias duplicadas.
+    duplicates_dirname: str = "_duplicados"
+
+    def resolved_workers(self) -> int:
+        """Número efetivo de processos paralelos."""
+        if self.n_workers > 0:
+            return self.n_workers
+        return max(1, (os.cpu_count() or 2) - 1)
+
+
+# --------------------------------------------------------------------------- #
+# Desempenho de missão (decolagem e carga útil)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class MotorConfig:
+    r"""Motor elétrico *brushless*, pelo modelo de três constantes.
+
+    O modelo clássico do motor de ímãs permanentes precisa de três números que
+    todo fabricante publica e que qualquer bancada mede:
+
+    .. math::
+
+        I = \frac{V - \omega/K_v}{R_i}, \qquad
+        Q = \frac{I - I_0}{K_v}
+
+    A primeira equação diz que a corrente é o que sobra da tensão depois de
+    descontar a força contraeletromotriz; a segunda, que o torque é
+    proporcional à corrente útil. Juntas, elas fazem o motor **responder à
+    carga**: hélice mais pesada derruba a rotação, sobe a corrente e sobe o
+    torque, até o equilíbrio.
+
+    Attributes:
+        kv: Constante de velocidade [RPM/V].
+        internal_resistance_ohm: Resistência interna do enrolamento.
+        no_load_current_a: Corrente a vazio (perdas mecânicas e de ferro).
+        power_limit_w: Limite de potência elétrica de entrada [W]. É a
+            restrição de regulamento do AeroDesign; zero desativa.
+        gear_ratio: Redução entre motor e hélice (1 = acionamento direto).
+    """
+
+    kv: float = 500.0
+    internal_resistance_ohm: float = 0.045
+    no_load_current_a: float = 1.5
+    power_limit_w: float = 600.0
+    gear_ratio: float = 1.0
+
+    @property
+    def kv_rad(self) -> float:
+        """Constante de velocidade em rad/(s·V)."""
+        return self.kv * 2.0 * math.pi / 60.0
+
+    def validate(self) -> None:
+        if self.kv <= 0:
+            raise ConfigError("motor.kv deve ser positivo.")
+        if self.internal_resistance_ohm <= 0:
+            raise ConfigError("motor.internal_resistance_ohm deve ser positivo.")
+        if self.no_load_current_a < 0:
+            raise ConfigError("motor.no_load_current_a não pode ser negativa.")
+        if self.gear_ratio <= 0:
+            raise ConfigError("motor.gear_ratio deve ser positivo.")
+
+
+@dataclass
+class PropellerConfig:
+    r"""Hélice de passo fixo, por coeficientes adimensionais.
+
+    .. math::
+
+        T = C_T\,\rho\,n^{2}D^{4}, \qquad P = C_P\,\rho\,n^{3}D^{5}
+
+    com :math:`C_T` e :math:`C_P` caindo com a razão de avanço
+    :math:`J = V/(nD)`. A forma da queda é a de uma hélice de passo fixo: o
+    empuxo se anula quando a velocidade de voo alcança o passo geométrico
+    multiplicado pela rotação.
+
+    O **nível** dos coeficientes não é adivinhado: quando a tração estática
+    medida em bancada é informada, :math:`C_{T0}` é calibrado para reproduzi-la
+    exatamente no ponto de operação correspondente. O modelo fica com a forma
+    da teoria e o nível da sua medição.
+
+    Attributes:
+        diameter_m: Diâmetro [m].
+        pitch_m: Passo geométrico [m].
+        ct_static: :math:`C_T` em :math:`J = 0`. Recalculado quando há tração
+            estática medida.
+        cp_static: :math:`C_P` em :math:`J = 0`.
+        thrust_advance_factor: Razão entre o :math:`J` de empuxo nulo e o passo
+            adimensional :math:`p/D`. Acima de 1 porque a pá continua tracionando
+            um pouco além do passo geométrico.
+        power_advance_factor: O mesmo para a potência.
+        static_thrust_n: Tração estática medida [N], da hélice **isolada** na
+            bancada. Zero desativa a calibração.
+        static_rpm: Rotação medida junto com a tração estática. Quando
+            informada, calibra também o :math:`C_P`.
+        installed_efficiency: Fração da tração da hélice isolada que sobra
+            depois de instalada no avião. A hélice na bancada trabalha em ar
+            limpo; montada, ela sopra contra a fuselagem, a asa e a empenagem,
+            e parte do que ela produz vira arrasto dessas superfícies em vez de
+            empuxo líquido. Também há a distorção do escoamento que chega ao
+            disco. Valores usuais: 0,85 a 0,92 em tratora; menos em propulsora,
+            que engole a esteira da asa. Use 1,0 se a sua tração estática foi
+            medida com a hélice **já montada** no avião — nesse caso a perda já
+            está dentro da medida.
+    """
+
+    diameter_m: float = 0.5588
+    pitch_m: float = 0.254
+    ct_static: float = 0.105
+    cp_static: float = 0.045
+    thrust_advance_factor: float = 1.15
+    power_advance_factor: float = 1.30
+    static_thrust_n: float = 0.0
+    static_rpm: float = 0.0
+    installed_efficiency: float = 0.88
+
+    def validate(self) -> None:
+        if self.diameter_m <= 0:
+            raise ConfigError("propeller.diameter_m deve ser positivo.")
+        if self.pitch_m <= 0:
+            raise ConfigError("propeller.pitch_m deve ser positivo.")
+        if self.ct_static <= 0 or self.cp_static <= 0:
+            raise ConfigError("propeller: coeficientes estáticos devem ser positivos.")
+        if not 0 < self.installed_efficiency <= 1.5:
+            raise ConfigError("propeller.installed_efficiency fora de (0, 1.5].")
+
+
+@dataclass
+class BatteryConfig:
+    """Bateria de lítio-polímero.
+
+    A tensão de uma LiPo cai ao longo da descarga, e com ela cai a rotação, a
+    tração e a aceleração. Numa corrida de decolagem de poucos segundos o efeito
+    é pequeno; numa missão inteira, não é — e ignorá-lo superestima o
+    desempenho no fim do voo, que costuma ser onde ele importa.
+
+    Attributes:
+        cells: Número de células em série.
+        capacity_mah: Capacidade nominal [mAh].
+        internal_resistance_ohm: Resistência interna do pacote.
+        initial_soc: Estado de carga inicial [%].
+        voltage_curve: Pares ``[SOC %, tensão por célula]``, do vazio ao cheio.
+            A curva padrão é a de uma LiPo típica a 25 °C.
+    """
+
+    cells: int = 6
+    capacity_mah: float = 1500.0
+    internal_resistance_ohm: float = 0.012
+    initial_soc: float = 100.0
+    voltage_curve: List[List[float]] = field(
+        default_factory=lambda: [
+            [0.0, 3.30], [10.0, 3.55], [20.0, 3.65], [30.0, 3.72],
+            [40.0, 3.78], [50.0, 3.83], [60.0, 3.88], [70.0, 3.94],
+            [80.0, 4.01], [90.0, 4.10], [100.0, 4.20],
+        ]
+    )
+
+    @property
+    def capacity_as(self) -> float:
+        """Capacidade em ampère-segundo."""
+        return self.capacity_mah * 3.6
+
+    def validate(self) -> None:
+        if self.cells < 1:
+            raise ConfigError("battery.cells deve ser >= 1.")
+        if self.capacity_mah <= 0:
+            raise ConfigError("battery.capacity_mah deve ser positivo.")
+        if self.internal_resistance_ohm < 0:
+            raise ConfigError("battery.internal_resistance_ohm não pode ser negativa.")
+        if not 0 < self.initial_soc <= 100:
+            raise ConfigError("battery.initial_soc fora de (0, 100].")
+        if len(self.voltage_curve) < 2:
+            raise ConfigError("battery.voltage_curve precisa de ao menos dois pontos.")
+
+
+@dataclass
+class PropulsionConfig:
+    """Conjunto motor-hélice.
+
+    A tração cai com a velocidade porque a hélice perde ângulo de ataque
+    efetivo à medida que o avião acelera. Ignorar essa queda superestima a
+    aceleração no fim da corrida — justamente o trecho que mais contribui para
+    a distância — e infla a carga útil calculada.
+
+    Attributes:
+        static_thrust_n: Tração estática :math:`T_0` [N], medida em bancada
+            com o avião parado.
+        zero_thrust_speed_ms: Velocidade em que a tração se anula [m/s].
+            Corresponde aproximadamente ao passo geométrico da hélice
+            multiplicado pela rotação.
+        thrust_curve_csv: Caminho de um CSV com colunas ``V`` [m/s] e ``T``
+            [N] medidas em bancada. Quando informado, tem precedência sobre o
+            modelo quadrático.
+        installed_efficiency: Fator sobre a tração para representar perdas de
+            instalação (bloqueio da fuselagem, esteira sobre a asa).
+    """
+
+    static_thrust_n: float = 32.0
+    zero_thrust_speed_ms: float = 28.0
+    thrust_curve_csv: str = ""
+    installed_efficiency: float = 1.0
+    #: ``quadratic``, ``table`` ou ``electric``.
+    model: str = "quadratic"
+    motor: MotorConfig = field(default_factory=MotorConfig)
+    propeller: PropellerConfig = field(default_factory=PropellerConfig)
+    battery: BatteryConfig = field(default_factory=BatteryConfig)
+
+    def validate(self) -> None:
+        if self.model not in ("quadratic", "table", "electric"):
+            raise ConfigError("propulsion.model inválido.")
+        if self.model == "electric":
+            self.motor.validate()
+            self.propeller.validate()
+            self.battery.validate()
+        if self.static_thrust_n <= 0:
+            raise ConfigError("propulsion.static_thrust_n deve ser positivo.")
+        if self.zero_thrust_speed_ms <= 0:
+            raise ConfigError("propulsion.zero_thrust_speed_ms deve ser positivo.")
+        if not 0 < self.installed_efficiency <= 1.5:
+            raise ConfigError("propulsion.installed_efficiency fora de (0, 1.5].")
+
+
+@dataclass
+class AircraftConfig:
+    r"""Geometria, massa e arrasto da aeronave completa.
+
+    O perfil analisado pelo XFOIL descreve **uma seção** da asa. Para chegar à
+    aeronave é preciso somar três coisas que o cálculo 2D não tem: a perda de
+    sustentação da asa finita, o arrasto induzido e o arrasto de tudo que não é
+    asa (fuselagem, empenagem, trem de pouso, interferência).
+
+    Attributes:
+        wing_area_m2: Área alar de referência :math:`S` [m²].
+        wing_span_m: Envergadura :math:`b` [m].
+        empty_mass_kg: Massa do avião vazio, sem carga útil [kg].
+        oswald_efficiency: Fator de Oswald :math:`e` do arrasto induzido.
+        cd0_extra: Arrasto parasita de tudo exceto a asa, referido a ``S``.
+        cl_3d_factor: Razão :math:`C_{L\max,\text{asa}} / c_{l\max,\text{perfil}}`.
+            A asa finita nunca atinge o CLmax do perfil: a distribuição de
+            sustentação não é uniforme e a seção mais carregada estola antes
+            das demais. Valores típicos: 0,85–0,92.
+        ground_alpha_deg: Ângulo de ataque da asa durante a corrida, fixado
+            pela geometria do trem de pouso.
+        rolling_friction: Coeficiente de atrito de rolamento :math:`\mu`.
+            Grama alta 0,08; grama baixa 0,05; asfalto 0,03.
+        wing_height_m: Altura da asa em relação ao solo durante a corrida [m],
+            usada no efeito solo.
+        ground_effect: Ativa o tratamento do efeito solo.
+        max_pitch_deg: Atitude máxima admitida na rotação [graus]. Limita o
+            ângulo de ataque efetivo e evita que a simulação "puxe" o avião para
+            além do que ele aguenta.
+        pitch_rate_deg_s: Taxa com que a atitude é levantada após a velocidade
+            de rotação.
+    """
+
+    wing_area_m2: float = 0.90
+    wing_span_m: float = 2.20
+    empty_mass_kg: float = 3.00
+    oswald_efficiency: float = 0.85
+    cd0_extra: float = 0.030
+    cl_3d_factor: float = 0.90
+    ground_alpha_deg: float = 2.0
+    rolling_friction: float = 0.05
+    wing_height_m: float = 0.20
+    ground_effect: bool = True
+    #: Atitude máxima de arfagem durante a rotação [graus].
+    max_pitch_deg: float = 12.0
+    #: Velocidade com que o piloto levanta o nariz [graus/s].
+    pitch_rate_deg_s: float = 8.0
+
+    @property
+    def aspect_ratio(self) -> float:
+        """Alongamento :math:`AR = b^2 / S`."""
+        return (self.wing_span_m ** 2) / self.wing_area_m2
+
+    def validate(self) -> None:
+        if self.wing_area_m2 <= 0:
+            raise ConfigError("aircraft.wing_area_m2 deve ser positivo.")
+        if self.wing_span_m <= 0:
+            raise ConfigError("aircraft.wing_span_m deve ser positivo.")
+        if self.empty_mass_kg <= 0:
+            raise ConfigError("aircraft.empty_mass_kg deve ser positivo.")
+        if not 0 < self.oswald_efficiency <= 1.0:
+            raise ConfigError("aircraft.oswald_efficiency fora de (0, 1].")
+        if self.cd0_extra < 0:
+            raise ConfigError("aircraft.cd0_extra não pode ser negativo.")
+        if not 0.5 <= self.cl_3d_factor <= 1.0:
+            raise ConfigError("aircraft.cl_3d_factor fora de [0.5, 1.0].")
+        if not 0 <= self.rolling_friction < 0.5:
+            raise ConfigError("aircraft.rolling_friction fora de [0, 0.5).")
+        if self.wing_height_m <= 0:
+            raise ConfigError("aircraft.wing_height_m deve ser positivo.")
+        if not 0 < self.max_pitch_deg <= 30:
+            raise ConfigError("aircraft.max_pitch_deg fora de (0, 30].")
+        if self.pitch_rate_deg_s <= 0:
+            raise ConfigError("aircraft.pitch_rate_deg_s deve ser positivo.")
+
+
+@dataclass
+class MissionConfig:
+    """Pista, atmosfera e critérios de aceitação da decolagem.
+
+    Attributes:
+        runway_length_m: Comprimento de pista disponível [m].
+        safety_margin_m: Margem descontada da pista antes do cálculo.
+        obstacle_height_m: Altura que a aeronave precisa alcançar **dentro** da
+            pista [m]. É o critério de decolagem do AeroDesign, e é bem mais
+            exigente que apenas rotacionar: uma carga que levanta o nariz no fim
+            da pista e não sobe o obstáculo não decolou.
+        time_step_s: Passo de tempo da integração da trajetória.
+        altitude_m: Altitude-pressão do campo [m]. Entra pela densidade: a
+            mesma aeronave decola bem mais longe em altitude.
+        temperature_offset_c: Desvio da temperatura em relação à ISA [°C].
+        headwind_ms: Componente de vento de proa [m/s].
+        crosswind_ms: Componente de vento perpendicular à pista [m/s]. Em voo
+            livre um vento constante não produz derrapagem — a aeronave apenas
+            deriva em relação ao solo. Na corrida, sim: as rodas prendem a
+            trajetória à pista e o vento lateral vira derrapagem de verdade.
+        rotation_margin: Razão :math:`V_{LO}/V_{stall}`. Rotacionar exatamente
+            na velocidade de estol não é voo; a margem usual é 1,10–1,20.
+        climb_speed_factor: Razão :math:`V_2/V_{stall}` no segmento de subida.
+        min_climb_rate_ms: Razão de subida mínima aceitável [m/s]. Impede que
+            uma carga que decola dentro da pista, mas não sobe, seja aceita.
+        max_payload_kg: Limite superior da busca de carga útil.
+        payload_tolerance_kg: Precisão da bisseção.
+        integration_steps: Número de passos da integração da corrida.
+    """
+
+    runway_length_m: float = 60.0
+    safety_margin_m: float = 0.0
+    #: Altura a transpor dentro da pista [m]. Zero exige apenas a rotação.
+    obstacle_height_m: float = 0.9
+    #: Passo de tempo da integração da trajetória [s].
+    time_step_s: float = 0.01
+    altitude_m: float = 600.0
+    temperature_offset_c: float = 0.0
+    headwind_ms: float = 0.0
+    crosswind_ms: float = 0.0
+    rotation_margin: float = 1.10
+    climb_speed_factor: float = 1.20
+    min_climb_rate_ms: float = 1.0
+    max_payload_kg: float = 25.0
+    payload_tolerance_kg: float = 0.005
+    integration_steps: int = 400
+
+    @property
+    def usable_runway_m(self) -> float:
+        """Pista efetivamente utilizável, já descontada a margem."""
+        return max(0.0, self.runway_length_m - self.safety_margin_m)
+
+    def validate(self) -> None:
+        if self.runway_length_m <= 0:
+            raise ConfigError("mission.runway_length_m deve ser positivo.")
+        if self.usable_runway_m <= 0:
+            raise ConfigError("mission.safety_margin_m consome toda a pista.")
+        if self.rotation_margin < 1.0:
+            raise ConfigError("mission.rotation_margin deve ser >= 1.0.")
+        if self.climb_speed_factor < self.rotation_margin:
+            raise ConfigError(
+                "mission.climb_speed_factor deve ser >= rotation_margin."
+            )
+        if self.max_payload_kg <= 0:
+            raise ConfigError("mission.max_payload_kg deve ser positivo.")
+        if self.payload_tolerance_kg <= 0:
+            raise ConfigError("mission.payload_tolerance_kg deve ser positivo.")
+        if self.integration_steps < 20:
+            raise ConfigError("mission.integration_steps deve ser >= 20.")
+        if self.obstacle_height_m < 0:
+            raise ConfigError("mission.obstacle_height_m não pode ser negativa.")
+        if not 1e-4 <= self.time_step_s <= 0.1:
+            raise ConfigError("mission.time_step_s fora de [1e-4, 0.1].")
+
+
+@dataclass
+class Analysis3DConfig:
+    """Análise aerodinâmica da aeronave completa.
+
+    Attributes:
+        alpha_min: Início da varredura de ângulo de ataque [graus].
+        alpha_max: Fim da varredura.
+        alpha_step: Passo angular.
+        velocity_ms: Velocidade de referência usada para o Reynolds local.
+        kinematic_viscosity: Viscosidade cinemática do ar [m²/s].
+        n_reynolds: Número de Reynolds distintos por perfil. Mais níveis
+            captam melhor a variação ao longo da envergadura, ao custo de mais
+            execuções do XFOIL.
+        viscous: Acopla as polares do XFOIL faixa a faixa. Desativar deixa
+            apenas o VLM, útil para conferência rápida da geometria.
+        stall_margin: Fração do ``clmax`` local a partir da qual a faixa é
+            considerada em risco de estol (0.05 = a 5 % do limite).
+        elevator_min: Menor incidência do profundor admitida na trimagem [°].
+        elevator_max: Maior incidência admitida [°].
+        camber_correction: Dá ao método de vórtices a curvatura dos perfis,
+            entrando como torção efetiva de ``-alpha_L0`` em cada faixa. Sem
+            ela toda seção é tratada como placa plana e o CL de uma asa
+            cambada sai baixo — 24 % baixo numa asa voadora de perfil
+            refletido, num caso real conferido contra o XFLR5. Desligar só
+            faz sentido para comparar com resultados antigos.
+        trim_control: Comando que equilibra a aeronave em cada ângulo da
+            polar. ``auto`` escolhe o de maior momento de arfagem, um nome
+            escolhe aquele comando, e vazio deixa os comandos neutros. Com ele
+            ligado a polar inteira passa a ser de **voo equilibrado**: CL,
+            arrasto e distribuição já incluem a deflexão que o equilíbrio
+            exige — o que muda de verdade o CLmax de uma asa voadora.
+        beta_max_deg: Maior derrapagem da varredura látero-direcional [°].
+            Zero desliga a varredura e deixa só as derivadas.
+        beta_step_deg: Passo da varredura em derrapagem [°].
+    """
+
+    alpha_min: float = -4.0
+    alpha_max: float = 16.0
+    alpha_step: float = 1.0
+    velocity_ms: float = 14.0
+    kinematic_viscosity: float = 1.5e-5
+    n_reynolds: int = 3
+    viscous: bool = True
+    #: Alturas em que a polar em efeito solo é resolvida, em múltiplos da
+    #: altura da asa. A polar de ar livre completa o conjunto.
+    ground_height_factors: List[float] = field(
+        default_factory=lambda: [1.0, 2.0, 4.0]
+    )
+    stall_margin: float = 0.05
+    elevator_min: float = -8.0
+    elevator_max: float = 4.0
+    camber_correction: bool = True
+    trim_control: str = ""
+    beta_max_deg: float = 15.0
+    beta_step_deg: float = 2.5
+
+    def alphas(self) -> List[float]:
+        """Ângulos da varredura."""
+        count = int(round((self.alpha_max - self.alpha_min) / self.alpha_step)) + 1
+        return [self.alpha_min + i * self.alpha_step for i in range(max(2, count))]
+
+    def validate(self) -> None:
+        if self.alpha_max <= self.alpha_min:
+            raise ConfigError("analysis3d.alpha_max deve ser maior que alpha_min.")
+        if self.alpha_step <= 0:
+            raise ConfigError("analysis3d.alpha_step deve ser positivo.")
+        if (self.alpha_max - self.alpha_min) / self.alpha_step > 400:
+            raise ConfigError("analysis3d: passo de alpha gera pontos demais.")
+        if self.velocity_ms <= 0:
+            raise ConfigError("analysis3d.velocity_ms deve ser positivo.")
+        if self.kinematic_viscosity <= 0:
+            raise ConfigError("analysis3d.kinematic_viscosity deve ser positivo.")
+        if self.n_reynolds < 1:
+            raise ConfigError("analysis3d.n_reynolds deve ser >= 1.")
+        if not 0.0 <= self.stall_margin < 0.5:
+            raise ConfigError("analysis3d.stall_margin fora de [0, 0.5).")
+        if self.elevator_max <= self.elevator_min:
+            raise ConfigError("analysis3d.elevator_max deve ser maior que elevator_min.")
+        if self.beta_max_deg < 0:
+            raise ConfigError("analysis3d.beta_max_deg não pode ser negativo.")
+        if self.beta_max_deg > 45:
+            raise ConfigError(
+                "analysis3d.beta_max_deg acima de 45° não descreve nada: o "
+                "modelo é potencial e a deriva real já estolou muito antes."
+            )
+        if self.beta_step_deg <= 0:
+            raise ConfigError("analysis3d.beta_step_deg deve ser positivo.")
+
+
+@dataclass
+class ConfigurationOptimizerConfig:
+    """Otimização automática da configuração da aeronave.
+
+    O que se otimiza aqui não é o perfil — isso é o módulo 2 — e sim **como a
+    asa é montada**: torções, cordas, envergadura e a incidência do profundor.
+    São as variáveis que decidem a distribuição de sustentação e, com ela, o
+    arrasto induzido e onde o estol começa.
+
+    Attributes:
+        enabled: Liga a otimização.
+        optimize_twist: Inclui a torção de cada seção (exceto a raiz).
+        optimize_chord: Inclui a corda de cada seção.
+        optimize_span: Inclui um fator de escala da envergadura.
+        optimize_elevator: Inclui a incidência do profundor.
+        twist_range: Faixa de torção admitida [graus].
+        chord_scale_range: Faixa do fator multiplicativo da corda.
+        span_scale_range: Faixa do fator de escala da envergadura.
+        max_span_m: Envergadura máxima permitida [m]. Zero desativa.
+        max_area_m2: Área alar máxima permitida [m²]. Zero desativa.
+        min_static_margin: Margem estática mínima aceitável.
+        max_static_margin: Margem estática máxima aceitável.
+        max_stall_position: Posição relativa máxima do início do estol
+            (0 = raiz, 1 = ponta). O padrão exige que comece na metade
+            interna da semienvergadura.
+        objective: ``payload`` ou ``efficiency``.
+        max_iterations: Gerações da evolução diferencial.
+        population: Multiplicador do tamanho da população.
+        alpha_step: Passo angular usado **durante** a busca. Maior que o da
+            análise final, porque cada avaliação resolve a aeronave inteira.
+        seed: Semente do gerador aleatório.
+    """
+
+    enabled: bool = False
+    optimize_twist: bool = True
+    optimize_chord: bool = True
+    optimize_span: bool = False
+    optimize_elevator: bool = True
+
+    twist_range: List[float] = field(default_factory=lambda: [-6.0, 2.0])
+    chord_scale_range: List[float] = field(default_factory=lambda: [0.75, 1.30])
+    span_scale_range: List[float] = field(default_factory=lambda: [0.90, 1.10])
+
+    max_span_m: float = 2.50
+    max_area_m2: float = 0.0
+    min_static_margin: float = 0.05
+    max_static_margin: float = 0.25
+    max_stall_position: float = 0.55
+
+    objective: str = "payload"
+    max_iterations: int = 25
+    population: int = 8
+    alpha_step: float = 2.0
+    seed: int = 20260818
+
+    def validate(self) -> None:
+        if self.objective not in ("payload", "efficiency"):
+            raise ConfigError("configuration_optimizer.objective inválido.")
+        if len(self.twist_range) != 2 or self.twist_range[0] >= self.twist_range[1]:
+            raise ConfigError("configuration_optimizer.twist_range inválido.")
+        if (
+            len(self.chord_scale_range) != 2
+            or self.chord_scale_range[0] <= 0
+            or self.chord_scale_range[0] >= self.chord_scale_range[1]
+        ):
+            raise ConfigError("configuration_optimizer.chord_scale_range inválido.")
+        if self.max_static_margin <= self.min_static_margin:
+            raise ConfigError(
+                "configuration_optimizer.max_static_margin deve superar o mínimo."
+            )
+        if not 0.0 < self.max_stall_position <= 1.0:
+            raise ConfigError(
+                "configuration_optimizer.max_stall_position fora de (0, 1]."
+            )
+        if self.max_iterations < 1 or self.population < 1:
+            raise ConfigError("configuration_optimizer: orçamento de busca inválido.")
+        if self.alpha_step <= 0:
+            raise ConfigError("configuration_optimizer.alpha_step deve ser positivo.")
+
+
+@dataclass
+class PerformanceConfig:
+    """Configuração completa do módulo de desempenho de missão."""
+
+    aircraft: AircraftConfig = field(default_factory=AircraftConfig)
+    propulsion: PropulsionConfig = field(default_factory=PropulsionConfig)
+    mission: MissionConfig = field(default_factory=MissionConfig)
+    analysis3d: Analysis3DConfig = field(default_factory=Analysis3DConfig)
+    configuration_optimizer: ConfigurationOptimizerConfig = field(
+        default_factory=ConfigurationOptimizerConfig
+    )
+    #: Arquivo YAML da aeronave usada pelo módulo 5.
+    aircraft_file: str = "config/aeronave.yaml"
+
+    def validate(self) -> None:
+        self.aircraft.validate()
+        self.propulsion.validate()
+        self.mission.validate()
+        self.analysis3d.validate()
+        self.configuration_optimizer.validate()
+
+
+@dataclass
+class SparCatalogConfig:
+    """Catálogo de seções candidatas para a longarina.
+
+    O dimensionamento é uma escolha dentro de um catálogo, não uma otimização
+    contínua: de nada adianta apontar um tubo de 17,3 mm se o que existe para
+    comprar é 16 ou 18. Liste aqui o que a equipe consegue de fato obter.
+
+    Attributes:
+        kinds: Famílias consideradas: ``tube``, ``elliptic``, ``box``, ``rod``.
+            Mais de uma pode ser listada, e a busca escolhe a mais leve entre
+            todas.
+        material: Material principal (tubo, mesas ou barra).
+        web_material: Material da alma nas seções em caixa e C.
+        diameters_mm: Diâmetros externos de tubo disponíveis.
+        walls_mm: Espessuras de parede disponíveis.
+        widths_mm: Larguras para seção elíptica, caixa e barra.
+        heights_mm: Alturas para seção elíptica, caixa e barra.
+        cap_thicknesses_mm: Espessuras de mesa da seção em caixa.
+        web_thicknesses_mm: Espessuras de alma da seção em caixa.
+        web_count: 2 para caixa fechada, 1 para perfil C ou I.
+    """
+
+    kinds: List[str] = field(default_factory=lambda: ["tube"])
+    material: str = "carbono_tecido"
+    web_material: str = "balsa"
+    diameters_mm: List[float] = field(
+        default_factory=lambda: [8, 10, 12, 14, 16, 18, 20, 22, 25, 28, 32]
+    )
+    walls_mm: List[float] = field(
+        default_factory=lambda: [0.5, 0.75, 1.0, 1.5, 2.0, 3.0]
+    )
+    widths_mm: List[float] = field(
+        default_factory=lambda: [8, 10, 12, 15, 20, 25, 30]
+    )
+    heights_mm: List[float] = field(
+        default_factory=lambda: [10, 15, 20, 25, 30, 35, 40]
+    )
+    cap_thicknesses_mm: List[float] = field(
+        default_factory=lambda: [0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0]
+    )
+    web_thicknesses_mm: List[float] = field(
+        default_factory=lambda: [1.5, 3.0, 5.0]
+    )
+    web_count: int = 2
+
+    #: Famílias reconhecidas.
+    KINDS = ("tube", "elliptic", "box", "rod")
+
+    def validate(self) -> None:
+        if not self.kinds:
+            raise ConfigError(
+                "structure.spar.kinds: escolha ao menos uma família de seção "
+                f"entre {', '.join(self.KINDS)}."
+            )
+        for kind in self.kinds:
+            if kind not in self.KINDS:
+                raise ConfigError(
+                    f"structure.spar.kinds: '{kind}' não é reconhecido. "
+                    f"Use um entre {', '.join(self.KINDS)}."
+                )
+        if self.web_count not in (1, 2):
+            raise ConfigError("structure.spar.web_count deve ser 1 ou 2.")
+        for name in (
+            "diameters_mm", "walls_mm", "widths_mm", "heights_mm",
+            "cap_thicknesses_mm", "web_thicknesses_mm",
+        ):
+            values = getattr(self, name)
+            if any(float(v) <= 0 for v in values):
+                raise ConfigError(f"structure.spar.{name}: valores devem ser positivos.")
+
+
+@dataclass
+class SparCriteriaConfig:
+    """Limites que a longarina precisa respeitar.
+
+    Attributes:
+        max_tip_deflection_fraction: Flecha máxima da ponta, em frações da
+            semi-envergadura.
+        max_tip_twist_deg: Torção máxima da ponta [graus].
+        thickness_ratio: Espessura relativa do perfil onde a longarina passa.
+        usable_thickness: Fração dessa espessura realmente disponível.
+        min_margin: Margem mínima exigida em resistência.
+    """
+
+    max_tip_deflection_fraction: float = 0.05
+    max_tip_twist_deg: float = 3.0
+    thickness_ratio: float = 0.12
+    usable_thickness: float = 0.80
+    min_margin: float = 0.0
+
+    def validate(self) -> None:
+        if not 0 < self.max_tip_deflection_fraction < 1:
+            raise ConfigError(
+                "structure.criteria.max_tip_deflection_fraction deve estar "
+                "entre 0 e 1."
+            )
+        if self.max_tip_twist_deg <= 0:
+            raise ConfigError(
+                "structure.criteria.max_tip_twist_deg deve ser positivo."
+            )
+        if not 0 < self.thickness_ratio < 1:
+            raise ConfigError(
+                "structure.criteria.thickness_ratio deve estar entre 0 e 1."
+            )
+        if not 0 < self.usable_thickness <= 1:
+            raise ConfigError(
+                "structure.criteria.usable_thickness deve estar entre 0 e 1."
+            )
+        if self.min_margin < 0:
+            raise ConfigError("structure.criteria.min_margin não pode ser negativo.")
+
+
+@dataclass
+class MassBudgetConfig:
+    """Massas específicas para o orçamento de massa.
+
+    Os padrões correspondem a uma asa de núcleo de espuma com revestimento
+    leve. Substitua pelos números da própria equipe assim que houver: pesar um
+    pedaço de 10 × 10 cm do revestimento e uma nervura pronta melhora esta
+    estimativa mais do que qualquer refinamento de modelo.
+
+    Attributes:
+        skin_mass_per_area: Massa por m² molhado do revestimento.
+        rib_mass_per_area: Massa por m² de material de nervura.
+        ribs_per_meter: Nervuras por metro de envergadura.
+        tail_mass_per_area: Massa por m² de superfície de empenagem.
+        fuselage_mass_per_length: Massa por metro de fuselagem.
+        contingency: Fração de margem sobre a soma dos itens.
+        fixed_items: Itens pesados na balança, ``nome -> kg``.
+    """
+
+    skin_mass_per_area: float = 0.25
+    rib_mass_per_area: float = 0.9
+    ribs_per_meter: float = 6.0
+    tail_mass_per_area: float = 0.9
+    fuselage_mass_per_length: float = 0.35
+    contingency: float = 0.10
+    fixed_items: Dict[str, float] = field(
+        default_factory=lambda: {
+            "motor": 0.20,
+            "ESC": 0.06,
+            "bateria": 0.30,
+            "servos e receptor": 0.12,
+            "trem de pouso": 0.25,
+        }
+    )
+
+    def validate(self) -> None:
+        for name in (
+            "skin_mass_per_area", "rib_mass_per_area", "ribs_per_meter",
+            "tail_mass_per_area", "fuselage_mass_per_length",
+        ):
+            if getattr(self, name) < 0:
+                raise ConfigError(f"structure.mass.{name} não pode ser negativo.")
+        if not 0 <= self.contingency < 1:
+            raise ConfigError("structure.mass.contingency deve estar em [0, 1).")
+        for name, value in (self.fixed_items or {}).items():
+            if float(value) < 0:
+                raise ConfigError(
+                    f"structure.mass.fixed_items['{name}'] não pode ser negativo."
+                )
+
+
+@dataclass
+class StructureConfig:
+    """Análise estrutural: cargas, longarina e massa vazia.
+
+    Attributes:
+        enabled: Liga a análise estrutural na aba da aeronave.
+        load_factor: Fator de carga :math:`n` do caso de projeto.
+        safety_factor: Fator de segurança aplicado aos esforços.
+        design_velocity_ms: Velocidade do caso de projeto; ``0`` usa a da
+            análise 3D.
+        target_cl: Sustentação do ponto que dimensiona; ``0`` usa o de maior
+            CL utilizável.
+        elastic_axis: Posição do eixo elástico em frações da corda.
+        section_cm: Momento de perfil em torno de ``c/4``, para a torção.
+        inertial_relief: Desconta o peso da própria asa da flexão.
+        use_estimated_mass: Substitui a massa vazia informada pela estimada a
+            partir da geometria no cálculo de carga útil e na otimização.
+        spar: Catálogo de seções.
+        criteria: Limites de projeto.
+        mass: Massas específicas do orçamento.
+        custom_materials: Materiais próprios, ``chave -> propriedades``. Cada
+            um precisa declarar ``young_modulus``, ``shear_modulus``,
+            ``tensile_allowable``, ``shear_allowable`` e ``density``, em
+            unidades do SI (Pa e kg/m³). Um material com a mesma chave de um
+            do catálogo padrão o substitui — quem ensaiou o próprio material
+            quer que o número dele valha em todo lugar.
+    """
+
+    enabled: bool = False
+    load_factor: float = 2.5
+    safety_factor: float = 1.5
+    design_velocity_ms: float = 0.0
+    target_cl: float = 0.0
+    elastic_axis: float = 0.25
+    section_cm: float = -0.05
+    inertial_relief: bool = True
+    use_estimated_mass: bool = False
+    spar: SparCatalogConfig = field(default_factory=SparCatalogConfig)
+    criteria: SparCriteriaConfig = field(default_factory=SparCriteriaConfig)
+    mass: MassBudgetConfig = field(default_factory=MassBudgetConfig)
+    custom_materials: Dict[str, Dict[str, float]] = field(default_factory=dict)
+
+    def validate(self) -> None:
+        if self.load_factor <= 0:
+            raise ConfigError("structure.load_factor deve ser positivo.")
+        if self.safety_factor < 1.0:
+            raise ConfigError(
+                "structure.safety_factor menor que 1 significa dimensionar "
+                "abaixo da carga de projeto."
+            )
+        if self.design_velocity_ms < 0:
+            raise ConfigError("structure.design_velocity_ms não pode ser negativo.")
+        if not 0 <= self.elastic_axis <= 1:
+            raise ConfigError("structure.elastic_axis deve estar entre 0 e 1.")
+        self.spar.validate()
+        self.criteria.validate()
+        self.mass.validate()
+
+        # Importado aqui, e não no topo, para que o módulo de configuração não
+        # dependa do de estrutura: quem carrega a configuração nem sempre vai
+        # rodar análise estrutural.
+        from structure.materials import resolve_catalog
+
+        try:
+            catalog = resolve_catalog(self.custom_materials)
+        except ValueError as error:
+            raise ConfigError(f"structure.custom_materials: {error}") from error
+        for label, key in (
+            ("material", self.spar.material),
+            ("web_material", self.spar.web_material),
+        ):
+            if str(key).strip().lower() not in catalog:
+                raise ConfigError(
+                    f"structure.spar.{label}: '{key}' não existe. Use um do "
+                    f"catálogo ({', '.join(sorted(catalog))}) ou declare-o em "
+                    "structure.custom_materials."
+                )
+
+
+@dataclass
+class FlowConfig:
+    """Figuras de escoamento 2D no relatório da seleção.
+
+    Attributes:
+        report_mode: ``none``, ``panel`` (Cp e linhas de corrente, instantâneo)
+            ou ``panel_lbm`` (também o túnel de vento LBM-LES, segundos por
+            perfil com numba, minutos sem ele).
+        report_top_n: Quantos vencedores ganham figuras.
+        report_alpha: Ângulo das figuras [graus]; ``None`` = meio do intervalo
+            de referência.
+        lbm_reynolds: Reynolds do túnel de vento.
+        lbm_nx: Células na direção do escoamento.
+        lbm_max_flow_times: Limite de travessias da corda por perfil.
+        lbm_tolerance: Tolerância relativa da convergência da média periódica.
+    """
+
+    report_mode: str = "panel"
+    report_top_n: int = 5
+    report_alpha: Optional[float] = None
+    lbm_reynolds: float = 3000.0
+    lbm_nx: int = 240
+    lbm_max_flow_times: float = 25.0
+    lbm_tolerance: float = 0.03
+    #: ``uniforme`` (usa ``lbm_nx``) ou ``rapida``/``media``/``fina``
+    #: (malha refinada; ver :data:`flow.lbm.REFINEMENT_PRESETS`).
+    lbm_mesh: str = "uniforme"
+    #: ``auto``, ``numba``, ``numpy`` ou ``cupy`` (GPU NVIDIA).
+    lbm_backend: str = "auto"
+    lbm_collision: str = "bgk"
+    lbm_sgs: str = "auto"
+    # --- OpenFOAM (RANS com transição) ---------------------------------- #
+    openfoam_launcher: str = "auto"
+    openfoam_bashrc: Optional[str] = None
+    openfoam_workers: int = 2
+    openfoam_iterations: int = 4000
+    openfoam_model: str = "kOmegaSSTLM"
+    openfoam_turbulence: float = 0.001
+    openfoam_workdir: str = "outputs/openfoam"
+
+    def validate(self) -> None:
+        if self.lbm_mesh not in ("uniforme", "rapida", "media", "fina"):
+            raise ConfigError("flow.lbm_mesh deve ser uniforme, rapida, media ou fina.")
+        if self.lbm_backend not in ("auto", "numba", "numpy", "cupy"):
+            raise ConfigError("flow.lbm_backend deve ser auto, numba, numpy ou cupy.")
+        if self.lbm_collision not in ("bgk", "regularized"):
+            raise ConfigError("flow.lbm_collision deve ser bgk ou regularized.")
+        if self.lbm_sgs not in ("auto", "none", "smagorinsky", "vreman"):
+            raise ConfigError("flow.lbm_sgs inválido.")
+        if self.openfoam_launcher not in ("auto", "wsl", "native"):
+            raise ConfigError("flow.openfoam_launcher deve ser auto, wsl ou native.")
+        if self.openfoam_model not in ("kOmegaSSTLM", "kOmegaSST"):
+            raise ConfigError("flow.openfoam_model deve ser kOmegaSSTLM ou kOmegaSST.")
+        if self.report_mode not in ("none", "panel", "panel_lbm"):
+            raise ConfigError("flow.report_mode deve ser none, panel ou panel_lbm.")
+        if self.report_top_n < 0:
+            raise ConfigError("flow.report_top_n não pode ser negativo.")
+        if self.lbm_nx < 80:
+            raise ConfigError("flow.lbm_nx deve ser >= 80.")
+        if self.lbm_reynolds <= 0 or self.lbm_max_flow_times <= 0 or self.lbm_tolerance <= 0:
+            raise ConfigError("flow: Reynolds, travessias e tolerância devem ser positivos.")
+
+
+@dataclass
+class AppConfig:
+    """Configuração raiz da aplicação."""
+
+    xfoil: XfoilConfig = field(default_factory=XfoilConfig)
+    analysis: AnalysisConfig = field(default_factory=AnalysisConfig)
+    topsis: TopsisConfig = field(default_factory=TopsisConfig)
+    optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
+    construction: ConstructionConfig = field(default_factory=ConstructionConfig)
+    performance: PerformanceConfig = field(default_factory=PerformanceConfig)
+    structure: StructureConfig = field(default_factory=StructureConfig)
+    runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
+    flow: FlowConfig = field(default_factory=FlowConfig)
+    #: Campos da aba de pré-dimensionamento (nome do campo -> valor).
+    design: Dict[str, Any] = field(default_factory=dict)
+
+    # -- validação ---------------------------------------------------------- #
+    def validate(self) -> None:
+        """Valida todos os blocos, propagando :class:`ConfigError`."""
+        self.xfoil.validate()
+        self.analysis.validate()
+        self.topsis.validate()
+        self.construction.validate()
+        self.performance.validate()
+        self.structure.validate()
+        self.flow.validate()
+        # O otimizador só é validado quando efetivamente usado, pois um projeto
+        # de seleção pura não precisa declarar objetivos.
+
+    # -- serialização ------------------------------------------------------- #
+    def to_dict(self) -> Dict[str, Any]:
+        """Converte a configuração para dicionário puro (YAML/JSON-friendly)."""
+        return _to_plain(self)
+
+    def save(self, path: os.PathLike | str) -> Path:
+        """Salva a configuração em YAML ou JSON, conforme a extensão."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = self.to_dict()
+        if path.suffix.lower() in (".json",):
+            path.write_text(json.dumps(data, indent=2, ensure_ascii=False), "utf-8")
+        else:
+            path.write_text(
+                yaml.safe_dump(data, sort_keys=False, allow_unicode=True), "utf-8"
+            )
+        return path
+
+    def copy(self) -> "AppConfig":
+        """Cópia profunda independente."""
+        return copy.deepcopy(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "AppConfig":
+        """Reconstrói a configuração a partir de um dicionário."""
+        return _from_plain(cls, data or {})
+
+    @classmethod
+    def load(cls, path: os.PathLike | str) -> "AppConfig":
+        """Carrega YAML/JSON do disco."""
+        path = Path(path)
+        if not path.is_file():
+            raise ConfigError(f"Arquivo de configuração não encontrado: {path}")
+        text = path.read_text("utf-8")
+        data = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
+        return cls.from_dict(data or {})
+
+
+# --------------------------------------------------------------------------- #
+# Conversão genérica dataclass <-> dict
+# --------------------------------------------------------------------------- #
+
+
+def _to_plain(obj: Any) -> Any:
+    """Serializa recursivamente dataclasses, dicts e listas."""
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return {f.name: _to_plain(getattr(obj, f.name)) for f in fields(obj)}
+    if isinstance(obj, dict):
+        return {k: _to_plain(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_plain(v) for v in obj]
+    return obj
+
+
+def _from_plain(cls: Any, data: Any) -> Any:
+    """Desserializa recursivamente respeitando as anotações da dataclass.
+
+    Campos ausentes mantêm o valor padrão; campos desconhecidos são ignorados
+    silenciosamente para que arquivos de versões futuras não quebrem o carregamento.
+    """
+    if not is_dataclass(cls):
+        return data
+    if not isinstance(data, dict):
+        return cls()
+
+    kwargs: Dict[str, Any] = {}
+    type_hints = {f.name: f.type for f in fields(cls)}
+    for name, hint in type_hints.items():
+        if name not in data:
+            continue
+        value = data[name]
+        kwargs[name] = _coerce(hint, value)
+    return cls(**kwargs)
+
+
+#: Mapa nome-de-tipo -> classe, usado porque as anotações são strings
+#: (``from __future__ import annotations``).
+_DATACLASS_REGISTRY: Dict[str, Any] = {}
+
+
+def _coerce(hint: Any, value: Any) -> Any:
+    """Converte ``value`` conforme a anotação textual ``hint``."""
+    text = hint if isinstance(hint, str) else getattr(hint, "__name__", str(hint))
+
+    # Dict[str, MetricSpec] e Dict[str, float]
+    if text.startswith("Dict[str, MetricSpec]"):
+        return {k: _from_plain(MetricSpec, v) for k, v in (value or {}).items()}
+    if text.startswith("List[ObjectiveTerm]"):
+        return [_from_plain(ObjectiveTerm, v) for v in (value or [])]
+    if text.startswith("List[AeroConstraint]"):
+        return [_from_plain(AeroConstraint, v) for v in (value or [])]
+
+    for name, klass in _DATACLASS_REGISTRY.items():
+        if text == name:
+            return _from_plain(klass, value)
+    return value
+
+
+for _klass in (
+    PrefilterConfig,
+    ShapeCoherenceConfig,
+    XfoilConfig,
+    AnalysisConfig,
+    TopsisConfig,
+    MetricSpec,
+    WeightSensitivityConfig,
+    OptimizerConfig,
+    GeometryConstraints,
+    ObjectiveTerm,
+    AeroConstraint,
+    ConstructionConfig,
+    RoughnessConfig,
+    WavinessConfig,
+    LeadingEdgeConfig,
+    TrailingGapConfig,
+    MonteCarloConfig,
+    PerformanceConfig,
+    Analysis3DConfig,
+    ConfigurationOptimizerConfig,
+    AircraftConfig,
+    PropulsionConfig,
+    MissionConfig,
+    MotorConfig,
+    PropellerConfig,
+    BatteryConfig,
+    RuntimeConfig,
+    StructureConfig,
+    SparCatalogConfig,
+    SparCriteriaConfig,
+    MassBudgetConfig,
+    TrimConfig,
+    FlowConfig,
+):
+    _DATACLASS_REGISTRY[_klass.__name__] = _klass
+
+
+# --------------------------------------------------------------------------- #
+# Carregamento com defaults do pacote
+# --------------------------------------------------------------------------- #
+
+PACKAGE_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_CONFIG_PATH = PACKAGE_ROOT / "config" / "default_config.yaml"
+MISSIONS_PATH = PACKAGE_ROOT / "config" / "missions.yaml"
+
+
+def load_config(path: Optional[os.PathLike | str] = None) -> AppConfig:
+    """Carrega a configuração do caminho indicado ou o default do pacote.
+
+    Args:
+        path: Caminho opcional para YAML/JSON.
+
+    Returns:
+        Instância validada de :class:`AppConfig`.
+    """
+    target = Path(path) if path else DEFAULT_CONFIG_PATH
+    if not target.is_file():
+        cfg = AppConfig()
+        from .presets import apply_configuration_preset  # import tardio
+
+        apply_configuration_preset(cfg, CONFIG_WING)
+        return cfg
+    cfg = AppConfig.load(target)
+    if not cfg.topsis.metrics:
+        from .presets import apply_configuration_preset
+
+        apply_configuration_preset(cfg, cfg.topsis.configuration)
+    return cfg
