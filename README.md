@@ -7,8 +7,41 @@ Voltado a aeromodelos e a projetos SAE AeroDesign.
 O núcleo (TOPSIS, otimização, robustez construtiva, missão e aeronave completa)
 vem do aero_profile_tool. Do FoilGuard vieram: polares prontas na seleção,
 métricas de docilidade do estol e de eficiência trimada, o método de painéis,
-o túnel de vento LBM-LES (só a versão de CPU) e as calculadoras de
+o túnel de vento LBM-LES (agora com malha refinada e GPU) e as calculadoras de
 pré-dimensionamento. Detalhes na [seção 21](#21-módulos-herdados-do-foilguard).
+
+## Instalação rápida (Windows)
+
+```
+winget install -e --id Git.Git
+winget install -e --id Python.Python.3.13
+```
+
+Feche e abra o cmd, e então:
+
+```
+git clone https://github.com/Gbom092/FoilGuard-Studio.git
+cd FoilGuard-Studio
+py -m pip install -r requirements.txt
+py main.py
+```
+
+Sem o Git, dá para baixar o código pelo botão **Code → Download ZIP** no GitHub
+e descompactar.
+
+O XFOIL não vem no repositório: baixe o `xfoil.exe` (seção 1.1, passo 6) e
+coloque-o na pasta do programa. GPU NVIDIA e OpenFOAM são opcionais (seção 1.1,
+passos 4, 7 e 8). As pastas de `inputs/` vêm vazias: coloque nelas os seus
+arquivos `.dat` de perfis (formato Selig ou Lednicer) antes de rodar a
+seleção ou a otimização.
+
+Para atualizar para a versão mais nova:
+
+```
+cd FoilGuard-Studio
+git pull
+py -m pip install -r requirements.txt
+```
 
 ```
 ANALISAR → CLASSIFICAR → OTIMIZAR → COMPARAR → TESTAR ROBUSTEZ
