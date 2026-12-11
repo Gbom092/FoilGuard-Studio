@@ -36,6 +36,7 @@ from plots.sensitivity_plots import (
     plot_sensitivity_map,
     plot_stall_effects,
     plot_defect_schematic,
+    plot_monte_carlo,
     plot_absolute_vs_robustness,
     plot_defect_comparison,
     plot_defect_geometries,
@@ -217,6 +218,7 @@ def _export_profile_outputs(
         plot_degradation_by_defect(result, plots_dir, f"{stem}_degradacao")
         plot_defect_geometries(result, plots_dir, f"{stem}_geometrias")
         plot_defect_schematic(result, plots_dir, f"{stem}_imperfeicoes")
+        plot_monte_carlo(result, plots_dir, f"{stem}_monte_carlo")
         plot_sensitivity_map(result, plots_dir, f"{stem}_mapa")
         plot_dose_response(result, plots_dir, f"{stem}_resposta",
                            allowed_loss=context.config.construction.tolerance_loss_percent)
@@ -469,6 +471,22 @@ def build_sensitivity_report(
             }
             for d in tol_a
         ])
+        mc_png = plots_dir / f"{stem}_monte_carlo.png"
+        if mc_png.is_file():
+            from plots.sensitivity_plots import monte_carlo_table
+
+            inner.heading("Monte Carlo: dispersão entre realizações", 3)
+            inner.paragraph(
+                "Cada realização sorteia um padrão diferente do defeito (na ondulação, a "
+                "amplitude de cada vão entre nervuras). Os pontos são as realizações; a caixa "
+                "vai do 1º ao 3º quartil; o losango com a barra é a média ± 1 desvio-padrão "
+                "(σ). σ mostra o quanto o resultado varia de uma asa construída para outra "
+                "com o mesmo nível de defeito. O IC 95% da média (± 1,96·σ/√n) mostra se o "
+                "número de realizações basta: se ele for grande perto da média, aumente as "
+                "realizações. O último painel mostra a média acumulada estabilizando."
+            )
+            inner.image(mc_png, "Monte Carlo: dispersão entre realizações")
+            inner.table(monte_carlo_table(result))
         inner.image(plots_dir / f"{stem}_degradacao.png", "Efeito de cada defeito")
         inner.image(plots_dir / f"{stem}_geometrias.png", "Geometria ideal × deformada")
         report.collapsible(

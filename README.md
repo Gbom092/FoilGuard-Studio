@@ -1096,6 +1096,14 @@ outputs/sensitivity/
   intensidade de cada defeito. A tabela do relatório traz, por caso, α_estol e
   CLmax ideal e com defeito, Δα_estol [°], Δα do CLmax [°], ΔCLmax e ΔCLmax [%].
 
+* **Monte Carlo** (`<perfil>_monte_carlo.png`, só com `monte_carlo.enabled`):
+  dispersão entre realizações do defeito sorteado (a ondulação, vão a vão).
+  Curvas CL × α de todas as realizações no nível mais forte, com a média, a
+  faixa ±1σ e a faixa mín.–máx.; ΔCLmax, Δα estol, ΔCDref e ΔCL/CDref por
+  intensidade, com cada realização, quartis e média ± 1σ; e a média acumulada
+  de ΔCLmax com IC 95%, para ver se o número de realizações basta. A tabela traz
+  média, σ e IC 95% da média de cada métrica e intensidade.
+
 Todas as variações são **orientadas**: negativo = piora, também para o arrasto
 (negativo = CD maior).
 

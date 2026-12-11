@@ -115,3 +115,22 @@ def test_defect_schematic_with_real_cases(tmp_path):
         outs.append(DefectOutcome(case=c, polar=p, metrics=m, degradation=d, deltas=dl, percent=pc))
     res = ProfileSensitivity(profile="S", baseline_metrics=BASE, outcomes=outs)
     assert plot_defect_schematic(res, tmp_path).is_file()
+
+
+def test_monte_carlo_figure_and_table(tmp_path):
+    from plots.sensitivity_plots import monte_carlo_table, plot_monte_carlo
+
+    rng = np.random.default_rng(0)
+    outs = []
+    for a in (0.01, 0.02):
+        for r in range(5):
+            o = _outcome("waviness", "amplitude", a, {"CLmax": -2.0 * (1 + 0.3 * rng.standard_normal())}, r)
+            o.case.base_label = f"w{a}"
+            outs.append(o)
+    res = ProfileSensitivity(profile="M", baseline_metrics=BASE, outcomes=outs)
+    rows = monte_carlo_table(res)
+    assert len(rows) == 2 and rows[0]["realizações ok"] == "5/5"
+    assert rows[1]["ΔCLmax σ"] > 0
+    assert plot_monte_carlo(res, tmp_path).is_file()
+    single = ProfileSensitivity(profile="S", baseline_metrics=BASE, outcomes=outs[:1])
+    assert plot_monte_carlo(single, tmp_path) is None

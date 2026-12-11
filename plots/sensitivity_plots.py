@@ -774,3 +774,178 @@ def plot_defect_schematic(result: ProfileSensitivity, destination: Path | str,
                           stem: Optional[str] = None) -> Path:
     fig = build_defect_schematic(result)
     return save_figure(fig, Path(destination) / f"{stem or result.profile + '_imperfeicoes'}.png")
+
+
+# --------------------------------------------------------------------------- #
+# Monte Carlo: dispersão entre realizações
+# --------------------------------------------------------------------------- #
+
+#: (chave, rótulo, unidade): valores físicos com sinal; CD e CL/CD em %.
+MC_METRICS = (
+    ("CLmax", "ΔCLmax", "abs"),
+    ("alpha_stall", "Δα estol [°]", "abs"),
+    ("CDref", "ΔCDref [%]", "rel"),
+    ("CL_CDref", "ΔCL/CDref [%]", "rel"),
+)
+
+
+def monte_carlo_groups(result: ProfileSensitivity) -> Dict[str, list]:
+    """Casos com mais de uma realização: ``{rótulo do caso: [saídas]}``."""
+    groups: Dict[str, list] = {}
+    for o in result.outcomes:
+        if o.case.family != "baseline" and o.case.base_label:
+            groups.setdefault(o.case.base_label, []).append(o)
+    return {k: v for k, v in groups.items() if len(v) > 1}
+
+
+def _mc_values(outs, key: str, kind: str, base: Dict[str, float]) -> np.ndarray:
+    v = np.array([o.deltas.get(key, np.nan) if o.ok else np.nan for o in outs], float)
+    if kind == "rel":
+        b = base.get(key, np.nan)
+        v = 100 * v / abs(b) if np.isfinite(b) and b else np.full_like(v, np.nan)
+    return v[np.isfinite(v)]
+
+
+def monte_carlo_table(result: ProfileSensitivity) -> List[Dict[str, object]]:
+    """Média, desvio-padrão e intervalo de 95% da média por caso de Monte Carlo."""
+    from construction.simulator import defect_intensity
+
+    rows = []
+    for label, outs in sorted(monte_carlo_groups(result).items(),
+                              key=lambda kv: defect_intensity(kv[1][0].case)):
+        x = defect_intensity(outs[0].case)
+        row: Dict[str, object] = {
+            "defeito": _FAMILY_SHORT.get(outs[0].case.family, outs[0].case.family),
+            "intensidade [%c]": round(100 * x, 4) if np.isfinite(x) else "—",
+            "realizações ok": f"{sum(o.ok for o in outs)}/{len(outs)}",
+        }
+        for key, name, kind in MC_METRICS:
+            v = _mc_values(outs, key, kind, result.baseline_metrics)
+            if v.size:
+                sd = float(v.std(ddof=1)) if v.size > 1 else 0.0
+                row[f"{name} média"] = float(v.mean())
+                row[f"{name} σ"] = sd
+                row[f"{name} IC95% da média"] = f"± {1.96 * sd / np.sqrt(v.size):.3g}"
+            else:
+                row[f"{name} média"] = float("nan")
+        rows.append(row)
+    return rows
+
+
+def build_monte_carlo_figure(result: ProfileSensitivity):
+    """Dispersão entre realizações de Monte Carlo (``None`` se não houver)."""
+    from construction.simulator import defect_intensity
+
+    groups = monte_carlo_groups(result)
+    if not groups:
+        return None
+    apply_style()
+    base = result.baseline_metrics
+    ordered = sorted(groups.items(), key=lambda kv: defect_intensity(kv[1][0].case))
+    labels = [f"{100 * defect_intensity(o[0].case):.2g}%c" for _, o in ordered]
+    fam = ordered[0][1][0].case.family
+    col = _family_color(fam)
+    fig, axes = plt.subplots(2, 3, figsize=(15.5, 9.2))
+    ax_env, ax_conv = axes[0, 0], axes[1, 2]
+    metric_axes = [axes[0, 1], axes[0, 2], axes[1, 0], axes[1, 1]]
+
+    # (a) envelope das curvas CL × α no nível mais forte ----------------------- #
+    strongest = ordered[-1][1]
+    base_out = next((o for o in result.outcomes if o.case.family == "baseline" and o.ok), None)
+    grid = None
+    curves = []
+    def _curve(o):
+        try:
+            return np.asarray(o.polar.alpha, float), np.asarray(o.polar.cl, float)
+        except (KeyError, AttributeError):
+            return np.zeros(0), np.zeros(0)
+
+    for o in strongest:
+        if not o.ok:
+            continue
+        a, cl = _curve(o)
+        if a.size < 3:
+            continue
+        order = np.argsort(a)
+        ax_env.plot(a[order], cl[order], color=col, lw=0.6, alpha=0.45)
+        grid = a[order] if grid is None else grid
+        lo, hi = max(grid.min(), a.min()), min(grid.max(), a.max())
+        grid = grid[(grid >= lo) & (grid <= hi)]
+        curves.append((a[order], cl[order]))
+    if curves and grid is not None and grid.size > 2:
+        M = np.array([np.interp(grid, a, c) for a, c in curves])
+        ax_env.fill_between(grid, M.min(axis=0), M.max(axis=0), color=col, alpha=0.18,
+                            label="faixa mín.–máx.")
+        ax_env.plot(grid, M.mean(axis=0), color=col, lw=1.8, label="média das realizações")
+        ax_env.plot(grid, M.mean(axis=0) + M.std(axis=0, ddof=1), color=col, lw=0.9, ls="--",
+                    label="média ± 1σ")
+        ax_env.plot(grid, M.mean(axis=0) - M.std(axis=0, ddof=1), color=col, lw=0.9, ls="--")
+    if base_out is not None:
+        a, cl = _curve(base_out)
+        if a.size:
+            o = np.argsort(a)
+            ax_env.plot(a[o], cl[o], color="#222222", lw=1.4, label="sem defeito")
+    st = base.get("alpha_stall", np.nan)
+    if np.isfinite(st) and np.isfinite(base.get("CLmax", np.nan)):
+        ax_env.set_xlim(st - 10, st + 7)
+        ax_env.set_ylim(0.45 * base["CLmax"], 1.12 * base["CLmax"])
+    ax_env.set_xlabel("α [°]")
+    ax_env.set_ylabel("CL")
+    ax_env.set_title(f"CL × α nas {len(curves)} realizações ({_FAMILY_SHORT.get(fam, fam)} "
+                     f"{labels[-1]})", fontsize=10)
+    ax_env.legend(fontsize=7, loc="lower right")
+
+    # (b–e) dispersão por métrica e intensidade ------------------------------- #
+    rng = np.random.default_rng(0)
+    for ax, (key, name, kind) in zip(metric_axes, MC_METRICS):
+        data = [_mc_values(outs, key, kind, base) for _, outs in ordered]
+        pos = np.arange(1, len(data) + 1)
+        valid = [d if d.size else np.array([np.nan]) for d in data]
+        bp = ax.boxplot(valid, positions=pos, widths=0.45, patch_artist=True, showfliers=False,
+                        medianprops=dict(color="#222222"))
+        for patch in bp["boxes"]:
+            patch.set_facecolor(col)
+            patch.set_alpha(0.25)
+        for p, d in zip(pos, data):
+            if d.size:
+                ax.scatter(p + rng.uniform(-0.12, 0.12, d.size), d, s=14, color=col, zorder=3)
+                m, sd = d.mean(), d.std(ddof=1) if d.size > 1 else 0.0
+                ax.errorbar(p + 0.32, m, yerr=sd, fmt="D", color="#222222", ms=4, capsize=3)
+                ax.annotate(f"σ={sd:.3g}", (p + 0.36, m), fontsize=7, va="center")
+        ax.axhline(0, color="#999999", lw=0.7)
+        ax.set_xticks(pos)
+        ax.set_xticklabels(labels)
+        ax.set_xlim(0.4, len(pos) + 0.9)
+        ax.set_xlabel(f"intensidade ({_FAMILY_SHORT.get(fam, fam)})")
+        ax.set_ylabel(name)
+        ax.set_title(f"{name}: realizações, caixa (quartis) e média ± 1σ", fontsize=9)
+
+    # (f) convergência da média ---------------------------------------------- #
+    for j, ((label, outs), lab) in enumerate(zip(ordered, labels)):
+        v = np.array([o.deltas.get("CLmax", np.nan) for o in outs if o.ok], float)
+        v = v[np.isfinite(v)]
+        if v.size < 2:
+            continue
+        n = np.arange(1, v.size + 1)
+        mean = np.cumsum(v) / n
+        se = np.array([v[:k].std(ddof=1) / np.sqrt(k) if k > 1 else np.nan for k in n])
+        line, = ax_conv.plot(n, mean, marker=("o", "s", "^", "D", "v")[j % 5], ms=4,
+                             color=color(j), label=lab)
+        ax_conv.fill_between(n, mean - 1.96 * se, mean + 1.96 * se, color=line.get_color(), alpha=0.15)
+    ax_conv.set_xlabel("número de realizações")
+    ax_conv.set_ylabel("média acumulada de ΔCLmax")
+    ax_conv.set_title("Convergência da média (faixa = IC 95%)", fontsize=9)
+    ax_conv.legend(fontsize=7, title="intensidade", title_fontsize=7)
+
+    fig.suptitle(f"{result.profile}: Monte Carlo, dispersão entre realizações do defeito "
+                 "(sem defeito = 0; ΔCD > 0 = arrasto maior)", fontsize=11)
+    fig.tight_layout()
+    return fig
+
+
+def plot_monte_carlo(result: ProfileSensitivity, destination: Path | str,
+                     stem: Optional[str] = None) -> Optional[Path]:
+    fig = build_monte_carlo_figure(result)
+    if fig is None:
+        return None
+    return save_figure(fig, Path(destination) / f"{stem or result.profile + '_monte_carlo'}.png")

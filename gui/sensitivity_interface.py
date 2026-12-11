@@ -516,7 +516,7 @@ def _profile_plots_window(master: tk.Misc, result: Any, loss: float,
     from construction.simulator import tolerance_limits
     from plots.sensitivity_plots import (
         RESPONSE_METRICS, build_defect_heatmap, build_dose_response, build_sensitivity_map,
-        build_stall_figure, build_defect_schematic,
+        build_stall_figure, build_defect_schematic, build_monte_carlo_figure,
     )
     from construction.simulator import stall_table
 
@@ -525,13 +525,17 @@ def _profile_plots_window(master: tk.Misc, result: Any, loss: float,
     top.geometry("1400x820")
     nb = ttk.Notebook(top)
     nb.pack(fill="both", expand=True)
-    for title, fig in (
+    figures = [
         ("Mapa das imperfeições", build_sensitivity_map(result)),
         ("Imperfeições no perfil", build_defect_schematic(result)),
         ("Estol e perda de CL", build_stall_figure(result, stall_deg, clmax_tol)),
         ("Mapa de calor", build_defect_heatmap(result)),
         ("Resposta à intensidade", build_dose_response(result, allowed_loss=loss)),
-    ):
+    ]
+    mc = build_monte_carlo_figure(result)
+    if mc is not None:
+        figures.append(("Monte Carlo (desvio)", mc))
+    for title, fig in figures:
         frame = ttk.Frame(nb)
         nb.add(frame, text=title)
         canvas = FigureCanvasTkAgg(fig, master=frame)
