@@ -40,8 +40,12 @@ from __future__ import annotations
 
 import math
 import platform
+import os
 import shutil
+import tempfile
+import atexit
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -410,7 +414,8 @@ def write_polymesh(nodes: np.ndarray, info: Dict[str, object], case: Path, depth
     mid = 0.5 * (a2 + b2)
     nrm *= np.where(np.sum((mid - quad_c) * nrm, axis=1) < 0, -1.0, 1.0)[:, None]
     np.savez(Path(case) / "constant" / "wall_geometry.npz", cell=wi.astype(np.int64),
-             mid=mid, normal=nrm * depth, centre=quad_c, depth=depth)
+             mid=mid, normal=nrm * depth, centre=quad_c, depth=depth,
+             nodes=np.asarray(nodes, float), ni=ni, nj=nj, n_lw=n_lw, i_te_up=i_te_up)
     return {"points": len(points), "faces": len(faces), "cells": n_cells,
             "internal_faces": len(internal), "wall_faces": len(wall)}
 
@@ -430,7 +435,16 @@ class CaseSettings:
     model: str = "kOmegaSSTLM"              # ou kOmegaSST (sem transição)
     iterations: int = 4000
     average_window: int = 400               # iterações finais promediadas
-    write_interval: int = 200               # campos gravados a cada N iterações
+    write_interval: int = 100               # campos gravados a cada N iterações
+    #: Parar o ângulo quando a média de CL e CD estabilizar: compara a média
+    #: das últimas ``average_window`` iterações com a da janela anterior.
+    auto_stop: bool = True
+    min_iterations: int = 800
+    stop_tol_cl: float = 0.015              # variação relativa máx. da média de CL
+    stop_tol_cd: float = 0.03               # idem para CD
+    #: Começar do escoamento potencial (``potentialFoam``) em vez do campo
+    #: uniforme: tira o transitório inicial, que é a parte mais longa.
+    potential_init: bool = True
     #: Usar o function object ``forceCoeffs``. Desligado por padrão: algumas
     #: compilações do OpenFOAM (ex.: o pacote Debian/Ubuntu v1912) abortam ao
     #: iniciar qualquer function object. As forças são integradas pelo
@@ -530,13 +544,16 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings) -> None:
         f"stopAt          endTime;\nendTime         {n};\ndeltaT          1;\n"
         f"writeControl    timeStep;\nwriteInterval   {wi};\npurgeWrite      {keep};\n"
         "writeFormat     ascii;\nwritePrecision  8;\nwriteCompression off;\n"
-        "timeFormat      general;\ntimePrecision   6;\nrunTimeModifiable false;\n\n"
+        # runTimeModifiable: o programa troca stopAt para writeNow quando a
+        # média estabiliza (parada automática).
+        "timeFormat      general;\ntimePrecision   6;\nrunTimeModifiable true;\n\n"
         + functions)
     (case / "system" / "fvSchemes").write_text(
         _foam_header("dictionary", "fvSchemes", "system") +
         "ddtSchemes { default steadyState; }\n"
         "gradSchemes { default Gauss linear; grad(U) cellLimited Gauss linear 1; }\n"
         "divSchemes\n{\n    default none;\n    div(phi,U) bounded Gauss linearUpwind grad(U);\n"
+        "    div(div(phi,U)) Gauss linear;\n"
         "    div(phi,k) bounded Gauss upwind;\n    div(phi,omega) bounded Gauss upwind;\n"
         "    div(phi,ReThetat) bounded Gauss upwind;\n    div(phi,gammaInt) bounded Gauss upwind;\n"
         "    div((nuEff*dev2(T(grad(U))))) Gauss linear;\n}\n"
@@ -548,13 +565,21 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings) -> None:
         _foam_header("dictionary", "fvSolution", "system") +
         "solvers\n{\n    p\n    {\n        solver GAMG;\n        smoother GaussSeidel;\n"
         "        tolerance 1e-8;\n        relTol 0.05;\n    }\n"
+        "    Phi\n    {\n        solver GAMG;\n        smoother GaussSeidel;\n"
+        "        tolerance 1e-6;\n        relTol 0.01;\n    }\n"
         "    \"(U|k|omega|ReThetat|gammaInt)\"\n    {\n        solver smoothSolver;\n"
         "        smoother symGaussSeidel;\n        tolerance 1e-9;\n        relTol 0.1;\n    }\n}\n\n"
-        "SIMPLE\n{\n    nNonOrthogonalCorrectors 1;\n    consistent yes;\n"
+        "potentialFlow\n{\n    nNonOrthogonalCorrectors 3;\n}\n\n"
+        "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n    consistent yes;\n"
         "    residualControl\n    {\n        p 1e-6;\n        U 1e-7;\n"
         "        \"(k|omega|ReThetat|gammaInt)\" 1e-6;\n    }\n}\n\n"
         "relaxationFactors\n{\n    equations\n    {\n        U 0.8;\n        \".*\" 0.6;\n    }\n}\n")
 
+
+#: Resíduos-alvo do ``residualControl`` (o SIMPLE para quando todos chegam lá).
+RESIDUAL_TARGETS: Dict[str, float] = {"p": 1e-6, "U": 1e-7, "Ux": 1e-7, "Uy": 1e-7,
+                                      "k": 1e-6, "omega": 1e-6, "ReThetat": 1e-6,
+                                      "gammaInt": 1e-6}
 
 # --------------------------------------------------------------------------- #
 # Execução
@@ -568,6 +593,12 @@ def is_windows() -> bool:
 def to_wsl_path(path: Path | str) -> str:
     """``C:\\Users\\x`` → ``/mnt/c/Users/x``."""
     raw = str(path)
+    low = raw.replace("/", "\\").lower()
+    for prefix in ("\\\\wsl.localhost\\", "\\\\wsl$\\"):
+        if low.startswith(prefix):
+            rest = raw.replace("/", "\\")[len(prefix):]
+            parts = rest.split("\\")[1:]  # tira o nome da distribuição
+            return "/" + "/".join(p for p in parts if p)
     if not (len(raw) > 2 and raw[1] == ":" and raw[2] in "\\/"):
         raw = str(Path(path).resolve())
     if len(raw) > 1 and raw[1] == ":":
@@ -638,20 +669,232 @@ def check_openfoam(launcher: str = "auto", bashrc: Optional[str] = None) -> Tupl
         return False, str(exc)
 
 
+def log_status(case: Path, tail_bytes: int = 96_000) -> Dict[str, object]:
+    """Estado do ``simpleFoam`` lido do fim do ``log.simpleFoam``.
+
+    Returns:
+        ``iteration`` (último ``Time =``), ``residuals`` (resíduo inicial de
+        cada campo nessa iteração), ``exec_time`` [s], ``converged`` e
+        ``error`` (primeira linha do ``FOAM FATAL``, se houver).
+    """
+    out: Dict[str, object] = {"iteration": 0, "residuals": {}, "exec_time": float("nan"),
+                              "converged": False, "error": ""}
+    log = Path(case) / "log.simpleFoam"
+    try:
+        with open(log, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(size - tail_bytes, 0))
+            text = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return out
+    lines = text.splitlines()
+    last_time = None
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].startswith("Time = "):
+            last_time = i
+            break
+    if last_time is not None:
+        try:
+            out["iteration"] = int(float(lines[last_time].split("=")[1]))
+        except (IndexError, ValueError):
+            pass
+        res: Dict[str, float] = {}
+        # Resíduos da iteração anterior completa (a última pode estar pela metade).
+        prev = None
+        for i in range(last_time - 1, -1, -1):
+            if lines[i].startswith("Time = "):
+                prev = i
+                break
+        block = lines[(prev if prev is not None else 0):last_time] if prev is not None else lines[last_time:]
+        for line in block:
+            if "Solving for" in line and "Initial residual" in line:
+                try:
+                    field = line.split("Solving for")[1].split(",")[0].strip()
+                    r = float(line.split("Initial residual =")[1].split(",")[0])
+                    res[field] = max(res.get(field, 0.0), r)
+                except (IndexError, ValueError):
+                    continue
+        out["residuals"] = res
+    for line in reversed(lines):
+        if line.startswith("ExecutionTime"):
+            try:
+                out["exec_time"] = float(line.split("=")[1].split()[0])
+            except (IndexError, ValueError):
+                pass
+            break
+    out["converged"] = "SIMPLE solution converged" in text
+    if "FOAM FATAL" in text:
+        k = text.index("FOAM FATAL")
+        detail = [ln.strip() for ln in text[k:].splitlines()[1:6] if ln.strip()]
+        out["error"] = (detail[0] if detail else "FOAM FATAL ERROR")[:160]
+    return out
+
+
+def latest_written_cl(case: Path, alpha_deg: float, reynolds: float) -> Tuple[float, float, int]:
+    """``(CL, CD, instante)`` do último instante gravado (``nan`` se nenhum)."""
+    best = None
+    for d in Path(case).iterdir():
+        try:
+            t = float(d.name)
+        except ValueError:
+            continue
+        if t > 0 and (d / "p").is_file() and (d / "U").is_file() and (best is None or t > best[0]):
+            best = (t, d)
+    if best is None:
+        return float("nan"), float("nan"), 0
+    try:
+        cl, cd, _ = wall_coefficients(case, best[1], alpha_deg, reynolds)
+    except Exception:  # noqa: BLE001 - arquivo ainda sendo escrito
+        return float("nan"), float("nan"), int(best[0])
+    return cl, cd, int(best[0])
+
+
+#: Casos com solver rodando neste processo (pasta -> launcher), para encerrar
+#: o ``simpleFoam`` dentro do WSL quando o programa cancela ou fecha. Matar só
+#: o ``wsl.exe`` deixa o processo Linux órfão, rodando e disputando a CPU.
+_ACTIVE: Dict[str, str] = {}
+_ACTIVE_LOCK = threading.Lock()
+
+
+def _case_path(case: Path, launcher: str) -> str:
+    return to_wsl_path(case) if launcher == "wsl" else str(Path(case).resolve())
+
+
+def stop_solver(case: Path, launcher: str) -> None:
+    """Encerra o solver do caso (pid gravado em ``solver.pid``)."""
+    path = _case_path(case, launcher)
+    cmd = (f"cd '{path}' 2>/dev/null || exit 0; p=$(cat solver.pid 2>/dev/null); "
+           "[ -n \"$p\" ] || exit 0; pkill -TERM -P $p 2>/dev/null; kill -TERM $p 2>/dev/null; "
+           "sleep 2; pkill -KILL -P $p 2>/dev/null; kill -KILL $p 2>/dev/null; exit 0")
+    try:
+        _run(_shell(cmd, launcher), 30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.warning("Não foi possível encerrar o solver em %s: %s", case, exc)
+
+
+def stop_all_solvers() -> None:
+    """Encerra todos os solvers iniciados por este processo."""
+    with _ACTIVE_LOCK:
+        items = list(_ACTIVE.items())
+        _ACTIVE.clear()
+    for case, launcher in items:
+        stop_solver(Path(case), launcher)
+
+
+atexit.register(stop_all_solvers)
+
+#: Pastas de casos do programa (para achar órfãos de execuções anteriores).
+_ORPHAN_PATTERN = "*foilguard_openfoam*|*FoilGuardStudio*|*/outputs/openfoam/*"
+
+
+def stop_orphans(launcher: str = "auto", under: Optional[Path | str] = None) -> int:
+    """Encerra ``simpleFoam``/``potentialFoam`` deixados por execuções anteriores.
+
+    Com ``under``, só os que rodam dentro dessa pasta; sem, todos os que rodam
+    em pastas de casos do programa. Retorna quantos foram encerrados.
+    """
+    launcher = resolve_launcher(launcher)
+    if under is not None:
+        pattern = "'" + _case_path(Path(under), launcher).rstrip("/") + "'/*"
+    else:
+        pattern = _ORPHAN_PATTERN
+    cmd = ("for p in $(pgrep -x simpleFoam) $(pgrep -x potentialFoam); do "
+           "d=$(readlink /proc/$p/cwd 2>/dev/null); "
+           f"case \"$d\" in {pattern}) kill -KILL $p 2>/dev/null && echo $p;; esac; done; exit 0")
+    with _ACTIVE_LOCK:
+        mine = set(_ACTIVE)
+    if mine and under is None:
+        return 0  # não mexe enquanto este processo tem casos rodando
+    try:
+        out = _run(_shell(cmd, launcher), 60)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    return len([ln for ln in out.stdout.split() if ln.strip().isdigit()])
+
+
+def request_stop(case: Path) -> bool:
+    """Pede ao ``simpleFoam`` para gravar e parar (``stopAt writeNow``)."""
+    cd = Path(case) / "system" / "controlDict"
+    try:
+        text = cd.read_text()
+        if "stopAt          writeNow;" in text:
+            return True
+        cd.write_text(text.replace("stopAt          endTime;", "stopAt          writeNow;"))
+        return True
+    except OSError:
+        return False
+
+
 def run_solver(case: Path, launcher: str, bashrc: str, timeout: float = 7200.0,
-               cancelled: Callable[[], bool] = lambda: False) -> int:
-    """Roda o ``simpleFoam`` no caso (log em ``log.simpleFoam``)."""
-    path = to_wsl_path(case) if launcher == "wsl" else str(Path(case).resolve())
-    cmd = f"source '{bashrc}' >/dev/null 2>&1; cd '{path}' && simpleFoam > log.simpleFoam 2>&1"
-    proc = subprocess.Popen(_shell(cmd, launcher), stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+               cancelled: Callable[[], bool] = lambda: False,
+               on_poll: Optional[Callable[[float], None]] = None,
+               potential_init: bool = False,
+               soft_stop: Callable[[], bool] = lambda: False) -> int:
+    """Roda o ``simpleFoam`` no caso (log em ``log.simpleFoam``).
+
+    ``on_poll(segundos)`` é chamado a cada ~1 s enquanto o solver roda. Com
+    ``potential_init`` roda antes o ``potentialFoam``. ``soft_stop()`` verdadeiro
+    indica que já se pediu ``writeNow``: se o solver não parar em 3 min, é
+    encerrado. Cancelamento, tempo esgotado ou erro encerram o processo dentro
+    do WSL, não só o ``wsl.exe``.
+    """
+    path = _case_path(case, launcher)
+    pre = "potentialFoam > log.potentialFoam 2>&1 || true; rm -f 0/phi; " if potential_init else ""
+    # ``exec``: o pid gravado passa a ser o do próprio simpleFoam.
+    cmd = (f"source '{bashrc}' >/dev/null 2>&1; cd '{path}' || exit 11; "
+           f"touch log.simpleFoam || exit 12; echo $$ > solver.pid; "
+           f"{pre}exec simpleFoam > log.simpleFoam 2>&1")
+    # Saída do próprio bash/WSL (antes do simpleFoam) fica num arquivo gravado
+    # pelo Windows: se o WSL não conseguir entrar ou escrever na pasta, o
+    # motivo aparece aqui.
+    err_file = open(Path(case) / "run_stderr.txt", "w", encoding="utf-8", errors="replace")
+    key = str(case)
+    with _ACTIVE_LOCK:
+        _ACTIVE[key] = launcher
+    proc = subprocess.Popen(_shell(cmd, launcher), stdout=err_file, stderr=subprocess.STDOUT,
+                            creationflags=_NO_WINDOW)
     t0 = time.time()
-    while proc.poll() is None:
-        if cancelled() or time.time() - t0 > timeout:
-            proc.kill()
-            return -1
-        time.sleep(1.0)
-    return proc.returncode
+    soft_t: Optional[float] = None
+    finished = False
+    try:
+        while proc.poll() is None:
+            now = time.time()
+            if soft_t is None and soft_stop():
+                soft_t = now
+            if cancelled() or now - t0 > timeout or (soft_t is not None and now - soft_t > 180):
+                return -1
+            if on_poll is not None:
+                try:
+                    on_poll(now - t0)
+                except Exception:  # noqa: BLE001 - o monitor não derruba o solver
+                    pass
+            time.sleep(1.0)
+        finished = True
+        return proc.returncode
+    finally:
+        if not finished:
+            stop_solver(case, launcher)
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        err_file.close()
+        with _ACTIVE_LOCK:
+            _ACTIVE.pop(key, None)
+
+
+def launch_error(case: Path, code: int) -> str:
+    """Motivo de uma falha antes do ``simpleFoam`` começar (vazio se nenhum)."""
+    msg = {11: "o WSL não conseguiu entrar na pasta do caso",
+           12: "o WSL não conseguiu escrever na pasta do caso"}.get(code, "")
+    try:
+        extra = (Path(case) / "run_stderr.txt").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        extra = ""
+    if extra:
+        extra = " | ".join(extra.splitlines()[-3:])[:220]
+    return "; ".join(x for x in (msg, extra) if x)
 
 
 def read_force_coeffs(case: Path) -> Dict[str, np.ndarray]:
@@ -783,6 +1026,8 @@ class PolarPoint:
     cl_std: float = float("nan")
     iterations: int = 0
     status: str = "falhou"
+    #: Pasta do cenário salvo (``case.foam`` + ``campos.png``).
+    case_dir: str = ""
 
 
 def summarize(coeffs: Dict[str, np.ndarray], window: int) -> Tuple[float, float, float, float, int]:
@@ -799,14 +1044,35 @@ def run_polar(
     workers: int = 2, launcher: str = "auto", bashrc: Optional[str] = None,
     message: Callable[[str], None] = lambda _m: None,
     cancelled: Callable[[], bool] = lambda: False,
+    progress: Optional[Callable[[float, Dict[str, object]], None]] = None,
+    export_dir: Optional[Path | str] = None,
 ) -> List[PolarPoint]:
-    """Roda a polar RANS: uma malha, um caso por ângulo, ``workers`` em paralelo."""
+    """Roda a polar RANS: uma malha, um caso por ângulo, ``workers`` em paralelo.
+
+    ``progress(alpha, estado)`` recebe, por ângulo: ``state`` (``na fila``,
+    ``preparando``, ``rodando`` ou o status final), ``iteration``,
+    ``max_iterations``, ``residuals``, ``residual_targets``, ``elapsed``,
+    ``eta`` [s], ``cl``/``cd`` do último instante gravado e, no fim, ``point``.
+    """
+    def report(alpha: float, **info) -> None:
+        if progress is not None:
+            try:
+                progress(float(alpha), info)
+            except Exception:  # noqa: BLE001
+                pass
+
     cs = case_settings or CaseSettings()
     ms = mesh_settings or MeshSettings()
     launcher = resolve_launcher(launcher)
     rc = find_bashrc(launcher, bashrc)
-    root = Path(workdir) / f"{_safe(name)}_Re{int(round(cs.reynolds))}"
+    base = case_directory(workdir, launcher, message)
+    root = base / f"{_safe(name)}_Re{int(round(cs.reynolds))}"
     root.mkdir(parents=True, exist_ok=True)
+    # Solvers de uma execução anterior desta mesma polar (cancelada ou com o
+    # programa fechado à força) ainda rodando: as pastas vão ser recriadas.
+    killed = stop_orphans(launcher, under=root)
+    if killed:
+        message(f"{killed} simpleFoam de uma execução anterior desta polar encerrado(s).")
     nodes, info = c_grid(x, y, cs.reynolds, ms)
     mesh_case = root / "_malha"
     stats = write_polymesh(nodes, info, mesh_case)
@@ -817,15 +1083,86 @@ def run_polar(
         point = PolarPoint(alpha=float(alpha))
         if cancelled():
             point.status = "cancelado"
+            report(alpha, state="cancelado", point=point)
             return point
+        report(alpha, state="preparando", max_iterations=cs.iterations)
         case = root / f"a{alpha:+06.2f}"
-        if case.exists():
-            shutil.rmtree(case, ignore_errors=True)
-        shutil.copytree(mesh_case / "constant" / "polyMesh", case / "constant" / "polyMesh")
-        shutil.copy2(mesh_case / "constant" / "wall_geometry.npz", case / "constant" / "wall_geometry.npz")
-        write_case(case, alpha, cs)
+
+        def prepare() -> None:
+            if case.exists():
+                shutil.rmtree(case, ignore_errors=True)
+            shutil.copytree(mesh_case / "constant" / "polyMesh", case / "constant" / "polyMesh")
+            shutil.copy2(mesh_case / "constant" / "wall_geometry.npz",
+                         case / "constant" / "wall_geometry.npz")
+            write_case(case, alpha, cs)
+
+        prepare()
         message(f"α = {alpha:+.1f}°: simpleFoam ({cs.model}, {cs.iterations} iterações máx.)…")
-        code = run_solver(case, launcher, rc, cancelled=cancelled)
+        monitor = {"last_cl_t": -1, "cl": float("nan"), "cd": float("nan"), "last": 0.0,
+                   "hist": [], "stopped_at": 0, "diverged": False}
+        wi_m = max(min(int(cs.write_interval), int(cs.iterations)), 1)
+        n_win = max(int(math.ceil(cs.average_window / wi_m)), 3)
+
+        def stable() -> bool:
+            h = monitor["hist"]
+            if len(h) < 2 * n_win or h[-1][0] < cs.min_iterations:
+                return False
+            new = np.array([r[1:] for r in h[-n_win:]])
+            old = np.array([r[1:] for r in h[-2 * n_win:-n_win]])
+            m_new, m_old = new.mean(axis=0), old.mean(axis=0)
+            d_cl = abs(m_new[0] - m_old[0]) <= max(cs.stop_tol_cl * abs(m_new[0]), 0.005)
+            d_cd = abs(m_new[1] - m_old[1]) <= max(cs.stop_tol_cd * abs(m_new[1]), 0.0005)
+            return bool(d_cl and d_cd)
+
+        def poll(elapsed: float) -> None:
+            if elapsed - monitor["last"] < 2.0:
+                return
+            monitor["last"] = elapsed
+            st = log_status(case)
+            it = int(st["iteration"])
+            # CL do último instante gravado (a cada write_interval iterações).
+            newest = (it // max(cs.write_interval, 1)) * max(cs.write_interval, 1)
+            if newest > monitor["last_cl_t"] and newest > 0:
+                cl_w, cd_w, t_w = latest_written_cl(case, alpha, cs.reynolds)
+                if t_w > monitor["last_cl_t"] and not (abs(cl_w) < 50 and abs(cd_w) < 50):
+                    monitor["diverged"] = True
+                if t_w > monitor["last_cl_t"] and np.isfinite(cl_w) and np.isfinite(cd_w):
+                    monitor.update(cl=cl_w, cd=cd_w, last_cl_t=t_w)
+                    monitor["hist"].append((t_w, cl_w, cd_w))
+                    if (cs.auto_stop and not monitor["stopped_at"] and t_w < cs.iterations
+                            and stable() and request_stop(case)):
+                        monitor["stopped_at"] = t_w
+                        message(f"α = {alpha:+.1f}°: média de CL e CD estável em {t_w} iterações, "
+                                "parando.")
+            rate = it / elapsed if elapsed > 0 and it > 0 else 0.0
+            report(alpha, state="rodando", iteration=it, max_iterations=cs.iterations,
+                   residuals=st["residuals"], residual_targets=RESIDUAL_TARGETS,
+                   elapsed=elapsed, eta=(cs.iterations - it) / rate if rate else float("nan"),
+                   cl=monitor["cl"], cd=monitor["cd"], cl_iteration=monitor["last_cl_t"],
+                   error=st["error"], stopping=bool(monitor["stopped_at"]))
+
+        report(alpha, state="rodando", iteration=0, max_iterations=cs.iterations)
+        def solve(potential: bool) -> int:
+            return run_solver(case, launcher, rc, cancelled=lambda: cancelled() or monitor["diverged"],
+                              on_poll=poll, potential_init=potential,
+                              soft_stop=lambda: bool(monitor["stopped_at"]))
+
+        code = solve(cs.potential_init)
+        if cs.potential_init and not cancelled() and (
+                monitor["diverged"] or code != 0 or log_status(case)["error"]):
+            # Partir do escoamento potencial às vezes faz o SIMPLE divergir
+            # (malha grosseira, bordo de fuga): repete do campo uniforme.
+            message(f"α = {alpha:+.1f}°: divergiu partindo do escoamento potencial; "
+                    "repetindo do campo uniforme.")
+            monitor.update(last_cl_t=-1, cl=float("nan"), cd=float("nan"), last=0.0,
+                           hist=[], stopped_at=0, diverged=False)
+            prepare()
+            report(alpha, state="rodando", iteration=0, max_iterations=cs.iterations)
+            code = solve(False)
+        if cancelled():
+            point.status = "cancelado"
+            report(alpha, state="cancelado", point=point)
+            return point
         try:
             if cs.function_objects:
                 coeffs = read_force_coeffs(case)
@@ -841,12 +1178,24 @@ def run_polar(
                 n = int(coeffs["Time"][-1])
         except (FileNotFoundError, ValueError) as exc:
             point.status = f"falhou (código {code}): {exc}"
+            st = log_status(case)
+            if st["error"]:
+                point.status += f" [{st['error']}]"
+            else:
+                why = launch_error(case, code)
+                if why:
+                    st["error"] = why
+                    point.status += f" [{why}]"
             message(f"α = {alpha:+.1f}°: {point.status}. Veja {case / 'log.simpleFoam'}")
+            report(alpha, state="falhou", point=point, error=st["error"] or str(exc),
+                   iteration=st["iteration"], max_iterations=cs.iterations)
             return point
         point.cl, point.cd, point.cm, point.cl_std, point.iterations = cl, cd, cm, std, n
         converged_at = solver_converged(case)
         if not np.isfinite(cl):
             point.status = "falhou"
+        elif monitor["stopped_at"]:
+            point.status = "média estável"
         elif std > max(0.005, 0.02 * abs(cl)):
             point.status = "oscilante"
         elif converged_at is not None or n < cs.iterations:
@@ -854,11 +1203,112 @@ def run_polar(
         else:
             point.status = "limite de iterações"
         message(f"α = {alpha:+.1f}°: CL = {cl:.4f}, CD = {cd:.5f}, CM = {cm:.4f} ({point.status})")
+        if export_dir is not None:
+            try:
+                point.case_dir = str(export_case(case, Path(export_dir) / root.name / case.name,
+                                                 alpha, f"{name} · Re = {cs.reynolds:,.0f}"))
+            except Exception as exc:  # noqa: BLE001
+                message(f"α = {alpha:+.1f}°: não deu para salvar o cenário ({exc}).")
+                point.case_dir = str(case)
+        else:
+            point.case_dir = str(case)
+        st = log_status(case)
+        report(alpha, state=point.status, point=point, iteration=n, max_iterations=cs.iterations,
+               residuals=st["residuals"], residual_targets=RESIDUAL_TARGETS,
+               elapsed=st["exec_time"], cl=cl, cd=cd)
         return point
 
+    for a in alphas:
+        report(a, state="na fila", max_iterations=cs.iterations)
     with ThreadPoolExecutor(max_workers=max(int(workers), 1)) as pool:
         results = list(pool.map(one, list(alphas)))
     return sorted(results, key=lambda p: p.alpha)
+
+
+#: Caracteres que o OpenFOAM recusa num caminho (fileName::valid): espaços e
+#: aspas, entre outros. Acentos também são evitados por segurança.
+_FOAM_BAD = set(" \t\n\r\"';{}#$`")
+
+
+def foam_path_ok(path: Path | str) -> bool:
+    """``True`` se o caminho pode ser usado como caso do OpenFOAM."""
+    text = to_wsl_path(path) if is_windows() else str(Path(path).resolve())
+    return text.isascii() and not any(ch in _FOAM_BAD for ch in text)
+
+
+def wsl_home_unc(launcher: str = "wsl") -> Optional[Path]:
+    """Pasta pessoal do Linux do WSL vista pelo Windows (``\\\\wsl.localhost\\…``)."""
+    if launcher != "wsl":
+        return None
+    try:
+        out = _run(_shell("wslpath -w ~", launcher), 60)
+    except Exception:  # noqa: BLE001
+        return None
+    text = out.stdout.strip().splitlines()
+    return Path(text[-1].strip()) if out.returncode == 0 and text else None
+
+
+def wsl_can_write(path: Path, launcher: str) -> Tuple[bool, str]:
+    """Cria uma subpasta pelo Windows e testa, pelo WSL, se dá para escrever nela.
+
+    É exatamente o que a polar faz (pasta criada pelo Python, log escrito pelo
+    WSL); em algumas pastas do Windows, como ``AppData``, o WSL entra na pasta
+    mas não consegue criar arquivos nela.
+    """
+    probe = Path(path) / f"_teste_{os.getpid()}"
+    try:
+        probe.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return False, f"não deu para criar {probe}: {exc}"
+    if launcher != "wsl":
+        shutil.rmtree(probe, ignore_errors=True)
+        return True, ""
+    cmd = f"cd '{to_wsl_path(probe)}' && touch log.teste && echo OK"
+    try:
+        out = _run(_shell(cmd, launcher), 60)
+        ok = out.returncode == 0 and "OK" in out.stdout
+        why = (out.stdout + out.stderr).strip()[-200:]
+    except Exception as exc:  # noqa: BLE001
+        ok, why = False, str(exc)
+    shutil.rmtree(probe, ignore_errors=True)
+    return ok, "" if ok else why
+
+
+def case_directory(workdir: Path | str, launcher: str = "native",
+                   message: Callable[[str], None] = lambda _m: None) -> Path:
+    """Pasta dos casos que o OpenFOAM aceita e onde o WSL consegue escrever.
+
+    Ordem: ``workdir``; no Windows, a pasta pessoal do Linux do WSL
+    (``~/foilguard_openfoam``, que também é mais rápida para o OpenFOAM);
+    ``C:/FoilGuardStudio/openfoam``; a pasta local de dados do usuário; a
+    pasta pessoal; a pasta temporária. Cada uma é testada antes de ser usada.
+    """
+    wanted = Path(workdir)
+    candidates: List[Path] = [wanted.resolve() if not str(wanted).startswith("\\\\") else wanted]
+    if is_windows():
+        home = wsl_home_unc(launcher)
+        if home is not None:
+            candidates.append(home / "foilguard_openfoam")
+        candidates.append(Path("C:/FoilGuardStudio/openfoam"))
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(Path(local) / "FoilGuardStudio" / "openfoam")
+    candidates.append(Path.home() / "foilguard_openfoam")
+    candidates.append(Path(tempfile.gettempdir()) / "foilguard_openfoam")
+    for i, cand in enumerate(candidates):
+        if not foam_path_ok(cand):
+            if i == 0:
+                message(f"A pasta {cand} tem espaço ou caractere que o OpenFOAM não aceita "
+                        "no caminho.")
+            continue
+        ok, why = wsl_can_write(cand, launcher)
+        if ok:
+            if i > 0:
+                message(f"Casos do OpenFOAM em {cand}.")
+            return cand
+        message(f"O OpenFOAM não consegue escrever em {cand} ({why}); tentando outra pasta.")
+    raise RuntimeError("Nenhuma pasta utilizável para os casos do OpenFOAM; defina "
+                       "flow.openfoam_workdir com um caminho sem espaços (ex.: C:/openfoam_casos).")
 
 
 def _safe(name: str) -> str:
@@ -866,12 +1316,17 @@ def _safe(name: str) -> str:
 
 
 def save_polar(points: Sequence[PolarPoint], name: str, reynolds: float, folder: Path | str,
-               model: str = "kOmegaSSTLM", include_unconverged: bool = False) -> Path:
-    """Grava ``coef_<perfil>_Re<Re>.txt`` no formato que a seleção importa."""
+               model: str = "kOmegaSSTLM", include_unconverged: bool = False) -> Optional[Path]:
+    """Grava ``coef_<perfil>_Re<Re>.txt`` no formato que a seleção importa.
+
+    Devolve ``None`` (e não grava nada) se nenhum ângulo deu resultado utilizável.
+    """
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"coef_{_safe(name)}_Re{int(round(reynolds))}.txt"
-    ok = [p for p in points if np.isfinite(p.cl) and (include_unconverged or p.status in ("convergiu", "limite de iterações"))]
+    ok = [p for p in points if np.isfinite(p.cl) and (include_unconverged or p.status in ("convergiu", "média estável", "limite de iterações"))]
+    if not ok:
+        return None
     lines = [
         f"# OpenFOAM simpleFoam {model}, Re = {reynolds:.0f}, perfil {name}",
         "# status: " + "; ".join(f"{p.alpha:g}:{p.status}" for p in points),
@@ -880,3 +1335,136 @@ def save_polar(points: Sequence[PolarPoint], name: str, reynolds: float, folder:
     lines += [f"{p.alpha:.3f} {p.cl:.6f} {p.cd:.6f} nan {p.cm:.6f} {p.cl_std:.6f}" for p in ok]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+# --------------------------------------------------------------------------- #
+# Campos e exportação do cenário
+# --------------------------------------------------------------------------- #
+
+
+def latest_time_dir(case: Path) -> Optional[Path]:
+    """Último instante gravado com ``p`` e ``U``."""
+    best = None
+    for d in Path(case).iterdir():
+        try:
+            t = float(d.name)
+        except ValueError:
+            continue
+        if t > 0 and (d / "p").is_file() and (d / "U").is_file() and (best is None or t > best[0]):
+            best = (t, d)
+    return best[1] if best else None
+
+
+def rans_fields(case: Path, time_dir: Optional[Path] = None) -> Dict[str, np.ndarray]:
+    """Campos do caso na malha estruturada: nós ``X``, ``Y`` ``(nj+1, ni+1)`` e
+    ``speed`` (|U|/U∞), ``cp`` e ``vorticity`` (ω·c/U∞) por célula ``(nj, ni)``,
+    mais o contorno do perfil (``wall_x``, ``wall_y``)."""
+    case = Path(case)
+    geo = np.load(case / "constant" / "wall_geometry.npz")
+    if "nodes" not in geo.files:
+        raise ValueError("malha gerada por uma versão anterior (sem os nós); rode a polar de novo")
+    nodes = geo["nodes"]
+    ni, nj = int(geo["ni"]), int(geo["nj"])
+    time_dir = time_dir or latest_time_dir(case)
+    if time_dir is None:
+        raise FileNotFoundError(f"nenhum instante gravado em {case}")
+    U = _read_internal_field(time_dir / "U")[:, :2].reshape(nj, ni, 2)
+    p = _read_internal_field(time_dir / "p").reshape(nj, ni)
+    X, Y = nodes[..., 0].T, nodes[..., 1].T
+    xc = 0.25 * (X[:-1, :-1] + X[1:, :-1] + X[:-1, 1:] + X[1:, 1:])
+    yc = 0.25 * (Y[:-1, :-1] + Y[1:, :-1] + Y[:-1, 1:] + Y[1:, 1:])
+    # Gradiente em coordenadas curvilíneas (eixo 0 = η/j, eixo 1 = ξ/i).
+    x_e, x_x = np.gradient(xc)
+    y_e, y_x = np.gradient(yc)
+    jac = x_x * y_e - x_e * y_x
+    jac = np.where(np.abs(jac) < 1e-14, 1e-14, jac)
+
+    def ddx(f):
+        f_e, f_x = np.gradient(f)
+        return (f_x * y_e - f_e * y_x) / jac
+
+    def ddy(f):
+        f_e, f_x = np.gradient(f)
+        return (-f_x * x_e + f_e * x_x) / jac
+
+    u, v = U[..., 0], U[..., 1]
+    n_lw, i_te = int(geo["n_lw"]), int(geo["i_te_up"])
+    wall = nodes[n_lw:i_te + 1, 0]
+    return {"X": X, "Y": Y, "speed": np.hypot(u, v), "cp": 2.0 * p,
+            "vorticity": ddx(v) - ddy(u), "wall_x": wall[:, 0], "wall_y": wall[:, 1],
+            "time": float(time_dir.name)}
+
+
+def build_rans_fields_figure(case: Path, alpha: float, title: str = "",
+                             window=(-0.6, 1.9, -0.75, 0.75)):
+    """Figura com |U|/U∞, Cp e vorticidade de um ângulo (matplotlib ``Figure``)."""
+    from matplotlib.figure import Figure
+
+    f = rans_fields(case)
+    fig = Figure(figsize=(15, 4.0), dpi=100)
+    axes = fig.subplots(1, 3)
+    vort = f["vorticity"]
+    X, Y = f["X"], f["Y"]
+    inside = ((X[:-1, :-1] > window[0]) & (X[:-1, :-1] < window[1])
+              & (Y[:-1, :-1] > window[2]) & (Y[:-1, :-1] < window[3]))
+    # Escala fixa: a camada limite chega a |ω| ~ 10², e um limite por
+    # percentil escondia a esteira e a camada cisalhante.
+    vlim = 20.0
+    cp = f["cp"]
+    cplo = float(np.nanpercentile(cp[inside], 1)) if inside.any() else -3.0
+    cphi = float(np.nanmax(cp[inside])) if inside.any() else 1.0
+    panels = (
+        ("|U| / U∞", f["speed"], "cividis", 0.0, float(np.nanpercentile(f["speed"][inside], 99.5))
+         if inside.any() else 2.0),
+        ("Cp", cp, "PuOr_r", cplo, cphi),
+        ("vorticidade ω·c/U∞", vort, "BrBG", -vlim, vlim),
+    )
+    from matplotlib.colors import TwoSlopeNorm
+
+    for k, (ax, (label, data, cmap, lo, hi)) in enumerate(zip(axes, panels)):
+        if k == 1 and lo < 0 < hi:
+            norm = TwoSlopeNorm(vmin=lo, vcenter=0.0, vmax=hi)   # Cp = 0 no branco
+            im = ax.pcolormesh(X, Y, data, cmap=cmap, norm=norm, shading="flat", rasterized=True)
+        else:
+            im = ax.pcolormesh(X, Y, data, cmap=cmap, vmin=lo, vmax=hi, shading="flat",
+                               rasterized=True)
+        ax.fill(f["wall_x"], f["wall_y"], color="#444444", zorder=3)
+        ax.set_xlim(window[0], window[1])
+        ax.set_ylim(window[2], window[3])
+        ax.set_aspect("equal")
+        ax.set_title(label, fontsize=10)
+        ax.set_xlabel("x/c")
+        fig.colorbar(im, ax=ax, shrink=0.75, pad=0.02, extend="both" if k == 2 else "neither")
+    axes[0].set_ylabel("y/c")
+    fig.suptitle(f"{title}  α = {alpha:+.1f}°  (iteração {int(f['time'])}; escoamento entrando "
+                 f"a {alpha:+.1f}° em relação à corda)", fontsize=10)
+    fig.subplots_adjust(left=0.04, right=0.98, top=0.88, bottom=0.12, wspace=0.18)
+    return fig
+
+
+def export_case(case: Path, dest: Path, alpha: float, title: str = "") -> Path:
+    """Guarda o cenário de um ângulo para análise: malha, ajustes, ``0`` e o
+    último instante, o log, um ``case.foam`` (para abrir no ParaView) e
+    ``campos.png`` com velocidade, pressão e vorticidade."""
+    case, dest = Path(case), Path(dest)
+    if case.resolve() != dest.resolve():
+        if dest.exists():
+            shutil.rmtree(dest, ignore_errors=True)
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(case / "constant", dest / "constant")
+        shutil.copytree(case / "system", dest / "system")
+        if (case / "0").is_dir():
+            shutil.copytree(case / "0", dest / "0")
+        last = latest_time_dir(case)
+        if last is not None:
+            shutil.copytree(last, dest / last.name)
+        for name in ("log.simpleFoam",):
+            if (case / name).is_file():
+                shutil.copy2(case / name, dest / name)
+    (dest / "case.foam").write_text("", encoding="utf-8")
+    try:
+        fig = build_rans_fields_figure(dest, alpha, title)
+        fig.savefig(dest / "campos.png", dpi=130)
+    except Exception as exc:  # noqa: BLE001 - a figura não invalida o ponto
+        (dest / "campos_erro.txt").write_text(str(exc), encoding="utf-8")
+    return dest

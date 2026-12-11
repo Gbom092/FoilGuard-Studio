@@ -314,6 +314,8 @@ def build_parser() -> argparse.ArgumentParser:
     ofm.add_argument("--alpha", type=float, nargs=3, default=[-2.0, 14.0, 2.0],
                      metavar=("INICIO", "FIM", "PASSO"))
     ofm.add_argument("--iterations", type=int, default=None)
+    ofm.add_argument("--no-auto-stop", action="store_true",
+                     help="rodar até o máximo de iterações, sem parar quando a média estabiliza")
     ofm.add_argument("--workers", type=int, default=None, help="ângulos em paralelo")
     ofm.add_argument("--model", default=None, choices=["kOmegaSSTLM", "kOmegaSST"])
     ofm.add_argument("--tu", type=float, default=None, help="intensidade de turbulência (fração)")
@@ -942,6 +944,7 @@ def command_openfoam(args: argparse.Namespace) -> int:
         reynolds=args.re, model=args.model or fl.openfoam_model,
         turbulence_intensity=args.tu if args.tu is not None else fl.openfoam_turbulence,
         iterations=args.iterations or fl.openfoam_iterations,
+        auto_stop=fl.openfoam_auto_stop and not args.no_auto_stop,
     )
     ms = MeshSettings(n_surface=220, n_wake=80, n_normal=150) if args.fine_mesh else MeshSettings()
     workdir = Path(fl.openfoam_workdir)
@@ -949,9 +952,13 @@ def command_openfoam(args: argparse.Namespace) -> int:
           f"{args.workers or fl.openfoam_workers} em paralelo. Casos em {workdir}.")
     points = run_polar(foil.x, foil.y, foil.name, alphas, workdir, cs, ms,
                        workers=args.workers or fl.openfoam_workers,
-                       launcher=fl.openfoam_launcher, bashrc=fl.openfoam_bashrc, message=print)
+                       launcher=fl.openfoam_launcher, bashrc=fl.openfoam_bashrc, message=print,
+                       export_dir=Path(config.runtime.outputs_dir) / "openfoam")
     out = save_polar(points, foil.name, args.re, Path(config.runtime.outputs_dir) / "coefficients",
                      model=cs.model)
+    if out is None:
+        print("Nenhum ângulo deu resultado: polar não gravada. Veja os log.simpleFoam acima.")
+        return 1
     fig = plot_rans_polar(points, foil.name, args.re,
                           Path(config.runtime.outputs_dir) / "plots" / "openfoam" / f"{out.stem}.png")
     print(f"Polar: {out}\nGráfico: {fig}")

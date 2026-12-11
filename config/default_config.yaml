@@ -558,6 +558,7 @@ flow:
   openfoam_bashrc: null        # caminho do etc/bashrc; null = procurar
   openfoam_workers: 2          # ângulos rodando ao mesmo tempo
   openfoam_iterations: 4000
+  openfoam_auto_stop: true     # parar o ângulo quando a média de CL e CD estabilizar
   openfoam_model: kOmegaSSTLM  # ou kOmegaSST (sem transição)
   openfoam_turbulence: 0.001   # intensidade de turbulência (0,1%)
   openfoam_workdir: outputs/openfoam

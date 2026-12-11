@@ -116,7 +116,7 @@ def plot_rans_polar(points, name: str, reynolds: float, path: Path | str) -> Pat
     cl = np.array([p.cl for p in points])
     cd = np.array([p.cd for p in points])
     cm = np.array([p.cm for p in points])
-    ok = np.array([p.status in ("convergiu", "limite de iterações") for p in points])
+    ok = np.array([p.status in ("convergiu", "média estável", "limite de iterações") for p in points])
     fig, ax = plt.subplots(2, 2, figsize=(10, 7.5))
     for axis, (xv, yv, xl, yl) in zip(ax.ravel(), (
         (a, cl, "α [°]", "CL"), (a, cd, "α [°]", "CD"),

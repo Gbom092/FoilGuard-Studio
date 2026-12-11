@@ -1622,6 +1622,7 @@ class FlowConfig:
     openfoam_bashrc: Optional[str] = None
     openfoam_workers: int = 2
     openfoam_iterations: int = 4000
+    openfoam_auto_stop: bool = True
     openfoam_model: str = "kOmegaSSTLM"
     openfoam_turbulence: float = 0.001
     openfoam_workdir: str = "outputs/openfoam"

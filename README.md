@@ -2514,8 +2514,73 @@ na normal (curvas de Hermite) e bordo de fuga fechado no ponto médio. Aferida
 com o `checkMesh` em NACA 0012, 2421, 4412, 6409 e no EDVMOD2: nenhuma célula
 invertida, não ortogonalidade máxima ~40–47°.
 
+**Pasta dos casos.** O OpenFOAM aborta quando o caminho do caso tem espaço
+(`fileName::stripInvalid`), como em "Área de Trabalho", e em algumas pastas do
+Windows (como `AppData`) o WSL entra na pasta mas não consegue criar arquivos.
+Por isso, antes de rodar, o programa testa a pasta configurada
+(`flow.openfoam_workdir`, padrão `outputs/openfoam`) criando uma subpasta pelo
+Windows e escrevendo nela pelo WSL. Se não der, tenta, nesta ordem: a pasta
+pessoal do Linux do WSL (`~/foilguard_openfoam`, vista no Windows como
+`\\wsl.localhost\<distribuição>\home\<usuário>\foilguard_openfoam`, que
+também deixa o OpenFOAM mais rápido), `C:\FoilGuardStudio\openfoam`,
+`%LOCALAPPDATA%\FoilGuardStudio\openfoam` e a pasta temporária. O log diz qual
+foi usada. A polar continua em `outputs/coefficients`; se nenhum ângulo der
+resultado, nada é gravado.
+
 **Execução.** Um caso por ângulo (o vento gira, a malha não), vários em
-paralelo. As forças são integradas pelo programa a partir de `p` e `U` na
+paralelo. O OpenFOAM do `apt` roda só na CPU, um núcleo por ângulo: use em
+*Ângulos em paralelo* algo perto do número de núcleos físicos menos 1 ou 2.
+Para comparar com voo, use turbulência de 0,1% a 0,5%; valores muito baixos
+(0,02%) adiam a transição e aumentam as bolhas de separação laminar.
+
+**Velocidade.** Três ajustes encurtam cada ângulo:
+
+- *Parar quando a média estabilizar* (ligado por padrão; `openfoam_auto_stop`,
+  ou `--no-auto-stop` na linha de comando). A cada instante gravado (100
+  iterações) o programa compara a média de CL e CD das últimas 400 iterações
+  com a das 400 anteriores. Quando CL muda menos de 1,5% e CD menos de 3%
+  (depois de pelo menos 800 iterações), pede ao `simpleFoam` para gravar e
+  parar. O ponto sai como `média estável`. Em Re ≈ 2·10⁵ o SIMPLE quase nunca
+  zera os resíduos, porque a bolha laminar oscila; sem essa parada, todo
+  ângulo ia até o limite de iterações. *Iterações máx.* passa a ser só o teto.
+- O caso começa do escoamento potencial (`potentialFoam`) em vez do campo
+  uniforme, o que tira a maior parte do transitório inicial. Se o SIMPLE
+  divergir assim (acontece na malha fina), o ângulo é repetido sozinho a partir
+  do campo uniforme.
+- Sem o segundo passo de pressão (`nNonOrthogonalCorrectors 0`): a malha em C é
+  quase ortogonal e o resultado não muda. Cada iteração fica ~25% mais rápida.
+
+Teste (NACA 0021, Re = 2·10⁵, malha normal): α = 6° parou em 1400 iterações
+com CL = 0,51 e α = 0° em 1800, contra 4000 antes.
+
+**Processos esquecidos.** Cancelar, um erro ou fechar o programa agora encerra
+o `simpleFoam` dentro do WSL, e não só o `wsl.exe`. Antes, o processo Linux
+continuava rodando escondido e disputando a CPU com as rodadas seguintes. Ao
+começar uma polar, os `simpleFoam` que sobraram de uma rodada anterior da
+mesma polar são encerrados. O botão *Encerrar simpleFoam esquecidos no WSL*
+encerra todos os que rodam em pastas de casos do programa. Para conferir à
+mão: `wsl -e bash -lc "ps -eo pid,etime,args | grep [s]impleFoam"`.
+
+**Cenários salvos.** Ao terminar cada ângulo, o caso é guardado em
+`outputs/openfoam/<perfil>_Re<Re>/a±αα.αα/` com a malha, os ajustes, o
+instante inicial, o último instante calculado, o `log.simpleFoam`, um
+`case.foam` vazio (abra no **ParaView** para linhas de corrente, cortes,
+perfis de camada limite, y⁺ etc.) e `campos.png`, com |U|/U∞, Cp e vorticidade
+ω·c/U∞ perto do perfil. Na aba 8, a subaba **Campos** lista os casos salvos
+(também de rodadas anteriores), mostra os três campos do caso escolhido,
+*Ampliar…* abre a figura grande com zoom e *Abrir pasta do caso* abre a pasta.
+A vorticidade é calculada pelo programa a partir de U na malha (diferenças
+centradas em coordenadas curvilíneas), com escala fixa de ±20 para a esteira e
+as camadas cisalhantes ficarem visíveis.
+
+**Progresso.** A subaba *Progresso por ângulo* (ao lado do *Log*) tem uma
+barra por ângulo, com o estado (na fila, rodando, convergiu, média estável,
+limite de iterações, oscilante, falhou), a iteração atual, o tempo decorrido, o tempo
+restante no pior caso (até o limite de iterações; o SIMPLE pode parar antes
+ao atingir os resíduos), o maior resíduo inicial e o campo dele, comparado ao
+alvo do `residualControl`, e o CL do último instante gravado (a cada
+`write_interval` iterações). No fim: CL, CD, CM e o tempo de cada ângulo. Se
+um ângulo falha, aparece a mensagem de erro do OpenFOAM. As forças são integradas pelo programa a partir de `p` e `U` na
 parede (pressão da célula vizinha e atrito ν·u_t/d, válido com y⁺ ≈ 1), porque
 algumas compilações do OpenFOAM abortam ao iniciar qualquer function object
 (é o caso do pacote do Ubuntu, v1912). Se a sua instalação aceitar,
@@ -2529,8 +2594,8 @@ polar para a pasta de seleção* (ou `--to-selection`) coloca a polar em
 `inputs/profiles_selection`, e ela entra no próximo TOPSIS como qualquer
 outra, com o Reynolds lido do nome.
 
-**Custo e aferição.** ~0,1 a 0,3 s por iteração na malha normal; 3000 a 4000
-iterações por ângulo. Teste aqui (OpenFOAM v1912, 2 núcleos divididos com
+**Custo e aferição.** ~0,1 a 0,2 s por iteração na malha normal, com um núcleo
+livre por ângulo; 1000 a 2500 iterações por ângulo com a parada automática. Teste aqui (OpenFOAM v1912, 2 núcleos divididos com
 outro processo): NACA 0012 a Re = 2·10⁵ deu CL = 0,51 e CD = 0,011 em α = 4°
 após 2600 iterações. Em α = 0° o CL oscilou ±0,03 em torno de zero (bolha
 laminar instável no bordo de fuga; o ponto saiu como `oscilante`). A polar

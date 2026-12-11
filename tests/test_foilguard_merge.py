@@ -774,3 +774,39 @@ class TestFusedLayout:
             np.testing.assert_allclose(a, b, atol=1e-13)
         assert out[0][1] == pytest.approx(out[1][1], rel=1e-10)
         assert out[0][2] == pytest.approx(out[1][2], rel=1e-10)
+
+
+def test_openfoam_export_case(tmp_path):
+    """Cenário salvo: case.foam, último instante e figura dos campos."""
+    from flow import openfoam as of
+
+    ok, _ = of.check_openfoam("native")
+    if not ok:
+        pytest.skip("OpenFOAM não instalado")
+    x, y = _naca0012()
+    pts = of.run_polar(x, y, "N12", [4.0], tmp_path / "casos",
+                       of.CaseSettings(reynolds=2e5, iterations=40, write_interval=20, average_window=20),
+                       of.MeshSettings(n_surface=80, n_wake=30, n_normal=50), workers=1,
+                       export_dir=tmp_path / "salvo")
+    case = tmp_path / "salvo" / "N12_Re200000" / "a+04.00"
+    assert pts[0].case_dir == str(case)
+    assert (case / "case.foam").is_file() and (case / "campos.png").is_file()
+    f = of.rans_fields(case)
+    assert f["speed"].shape == f["cp"].shape == f["vorticity"].shape
+
+
+def test_openfoam_case_speed_settings(tmp_path):
+    of.write_case(tmp_path, 4.0, of.CaseSettings())
+    sol = (tmp_path / "system" / "fvSolution").read_text()
+    ctl = (tmp_path / "system" / "controlDict").read_text()
+    assert "nNonOrthogonalCorrectors 0" in sol and "potentialFlow" in sol and "Phi" in sol
+    assert "runTimeModifiable true" in ctl and "stopAt          endTime;" in ctl
+    assert "div(div(phi,U))" in (tmp_path / "system" / "fvSchemes").read_text()
+    assert of.request_stop(tmp_path)
+    assert "stopAt          writeNow;" in (tmp_path / "system" / "controlDict").read_text()
+
+
+def test_openfoam_stop_helpers_without_processes(tmp_path):
+    assert of.stop_orphans("native", under=tmp_path) == 0
+    of.stop_solver(tmp_path, "native")  # sem solver.pid: não faz nada
+    of.stop_all_solvers()
