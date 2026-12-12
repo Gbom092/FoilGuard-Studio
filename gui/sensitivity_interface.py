@@ -10,7 +10,7 @@ from typing import Any, Dict, List
 from core.config import AppConfig
 from core.logging_setup import get_logger
 from gui.base_tab import BaseTab
-from gui.widgets import PADDING, LabeledEntry
+from gui.widgets import PADDING, LabeledEntry, ScrollableFrame
 from pipelines.context import RunContext
 from pipelines.sensitivity import SensitivityPipelineResult, run_sensitivity
 
@@ -645,160 +645,315 @@ def _cell(value: Any) -> str:
     return str(value)
 
 
+class ZoomFigure(ttk.Frame):
+    """Figura do Matplotlib que só amplia ou reduz, sem deformar.
+
+    O tamanho da figura em polegadas fica fixo (o do projeto do gráfico); ao
+    redimensionar a janela muda só a resolução, como um zoom. Assim a razão de
+    aspecto e a disposição de títulos e legendas nunca mudam, e nada se
+    sobrepõe.
+    """
+
+    TARGET_WIDTH_IN = 12.0
+
+    def __init__(self, master: tk.Misc, fig: Any) -> None:
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+
+        super().__init__(master)
+        self.fig = fig
+        w0, h0 = (float(v) for v in fig.get_size_inches())
+        # Figuras largas encolhem para ~12 pol: o texto fica proporcionalmente
+        # maior na tela (o layout restrito reacomoda tudo nesse tamanho).
+        k = min(1.0, self.TARGET_WIDTH_IN / w0)
+        self.w_in, self.h_in = w0 * k, h0 * k
+        fig.set_size_inches(self.w_in, self.h_in, forward=False)
+        self.area = tk.Frame(self, bg="white", highlightthickness=0)
+        self.area.pack(side="top", fill="both", expand=True)
+        self.canvas = FigureCanvasTkAgg(fig, master=self.area)
+        self.widget = self.canvas.get_tk_widget()
+        self.widget.configure(highlightthickness=0)
+        bar = NavigationToolbar2Tk(self.canvas, self, pack_toolbar=False)
+        bar.update()
+        bar.pack(side="bottom", fill="x")
+        self.area.bind("<Configure>", self._fit)
+        self.widget.bind("<Map>", lambda _e: self.after_idle(self._refit), add="+")
+        self._last = (0, 0)
+
+    def _refit(self) -> None:
+        self._apply(self.area.winfo_width(), self.area.winfo_height(), force=True)
+
+    def _fit(self, event: Any) -> None:
+        self._apply(event.width, event.height)
+
+    def _apply(self, width: int, height: int, force: bool = False) -> None:
+        if width < 20 or height < 20 or (not force and (width, height) == self._last):
+            return
+        self._last = (width, height)
+        dpi = max(30.0, 0.985 * min(width / self.w_in, height / self.h_in))
+        ratio = float(getattr(self.canvas, "device_pixel_ratio", 1.0) or 1.0)
+        # Telas com escala (125%, 150%…): o Matplotlib multiplica a resolução
+        # pela razão de pixels; guardando a original assim, o tamanho em
+        # polegadas fica o mesmo em qualquer escala.
+        self.fig._original_dpi = dpi / ratio
+        self.fig._set_dpi(dpi, forward=False)
+        self.fig.set_size_inches(self.w_in, self.h_in, forward=False)
+        w, h = int(round(self.w_in * dpi)), int(round(self.h_in * dpi))
+        self.widget.place(relx=0.5, rely=0.5, anchor="center", width=w, height=h)
+        if (self.widget.winfo_width(), self.widget.winfo_height()) == (w, h):
+            # Sem evento de redimensionamento: refaz a imagem no tamanho certo.
+            self.canvas._resize_figure_for_canvas_size(w, h)
+            self.fig.set_size_inches(self.w_in, self.h_in, forward=False)
+        self.canvas.draw_idle()
+
+
+#: Grupos e páginas da janela de gráficos: (grupo, chave, título, como ler).
+_PAGES = (
+    ("Visão geral", "schematic", "Onde fica cada imperfeição",
+     "Cada imperfeição no nível mais forte simulado, desenhada ampliada sobre o perfil, com o "
+     "que ela causa em relação ao perfil sem defeito."),
+    ("Visão geral", "tornado", "Quais defeitos mais pesam",
+     "Um defeito por vez. Barra para a esquerda = piora. O de cima é onde vale mais a pena "
+     "caprichar na fabricação."),
+    ("Visão geral", "map", "Mapa das imperfeições",
+     "Cada ponto é um caso de defeito. A cruz é o perfil sem defeito; quanto mais para baixo "
+     "e para a esquerda, pior. O tamanho do ponto é a intensidade."),
+    ("Impacto no voo", "envelope", "Envoltória das polares",
+     "Preto: perfil nominal. Faixas: como as polares variam entre as amostras (escura = ±1σ, "
+     "clara = mínimo a máximo). Mostra se o estol chega antes e quanto o arrasto sobe."),
+    ("Impacto no voo", "stall", "Estol e perda de CL",
+     "Esquerda: CL × α do perfil ideal e do nível mais forte de cada defeito (▼ início do "
+     "estol, ▲ CLmax). Direita: quanto cada defeito antecipa o estol e tira de CLmax; a faixa "
+     "verde é a tolerância."),
+    ("Onde está o problema", "chordwise", "Zonas críticas ao longo da corda",
+     "Um calombo pequeno é colocado em cada posição marcada. A cor diz quanto CL (em cima) e "
+     "CD (embaixo) mudam em cada α: as regiões fortes pedem mais cuidado com a superfície."),
+    ("Onde está o problema", "response", "Resposta à intensidade",
+     "Como cada métrica piora à medida que o defeito aumenta. A linha pontilhada é a perda "
+     "admitida; onde a curva a cruza é a tolerância de fabricação."),
+    ("Onde está o problema", "normal", "Erro na superfície",
+     "Em cima, o desvio da superfície ampliado; embaixo, o desvio ao longo da corda de cada "
+     "defeito. Serve para conferir se a imperfeição gerada é realista."),
+    ("Chance de falha", "yield", "Aprovação do lote",
+     "Perfis fabricados com todos os defeitos sorteados juntos. Ajuste os requisitos acima e "
+     "clique em Recalcular: o título mostra quantos % do lote atendem."),
+    ("Chance de falha", "montecarlo", "Variação entre asas",
+     "Quanto o resultado da ondulação varia de uma asa para outra com o mesmo nível de "
+     "defeito. A última figura mostra se o número de realizações já basta."),
+    ("Tabelas", "tables", "Tolerâncias de fabricação",
+     "Até onde cada defeito pode ir antes de a perda passar do limite, em % da corda."),
+)
+
+
 def _profile_plots_window(master: tk.Misc, result: Any, loss: float,
                           stall_deg: float = 1.0, clmax_tol: float = 0.05,
                           cfg: Any = None) -> None:
-    """Janela com os gráficos de sensibilidade de um perfil."""
-    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+    """Janela com os gráficos de sensibilidade de um perfil, organizada por pergunta."""
+    from plots import sensitivity_plots as sp
 
-    from construction.simulator import tolerance_limits
-    from plots.sensitivity_plots import (
-        RESPONSE_METRICS, build_defect_heatmap, build_dose_response, build_sensitivity_map,
-        build_stall_figure, build_defect_schematic, build_monte_carlo_figure,
-    )
-    from construction.simulator import stall_table
+    available = {
+        "chordwise": bool(result.chordwise),
+        "yield": bool(result.lot),
+        "montecarlo": bool(sp.monte_carlo_groups(result)),
+    }
+    builders = {
+        "schematic": lambda: sp.build_defect_schematic(result),
+        "tornado": lambda: sp.build_tornado(result),
+        "map": lambda: sp.build_sensitivity_map(result),
+        "envelope": lambda: sp.build_polar_envelope(result),
+        "stall": lambda: sp.build_stall_figure(result, stall_deg, clmax_tol),
+        "chordwise": lambda: sp.build_chordwise_map(result),
+        "response": lambda: sp.build_dose_response(result, allowed_loss=loss),
+        "montecarlo": lambda: sp.build_monte_carlo_figure(result),
+    }
 
     top = tk.Toplevel(master)
     top.title(f"Sensibilidade construtiva: {result.profile}")
-    top.geometry("1400x820")
-    nb = ttk.Notebook(top)
-    nb.pack(fill="both", expand=True)
-    figures = [
-        ("Mapa das imperfeições", build_sensitivity_map(result)),
-        ("Imperfeições no perfil", build_defect_schematic(result)),
-        ("Estol e perda de CL", build_stall_figure(result, stall_deg, clmax_tol)),
-        ("Mapa de calor", build_defect_heatmap(result)),
-        ("Resposta à intensidade", build_dose_response(result, allowed_loss=loss)),
-    ]
-    from plots.sensitivity_plots import (
-        build_chordwise_map, build_polar_envelope, build_tornado,
-    )
+    top.geometry("1400x840")
+    top.minsize(900, 560)
+    paned = ttk.PanedWindow(top, orient="horizontal")
+    paned.pack(fill="both", expand=True)
 
-    figures[1:1] = [("Envoltória das polares", build_polar_envelope(result)),
-                    ("Tornado", build_tornado(result))]
-    if result.chordwise:
-        figures.append(("Ao longo da corda", build_chordwise_map(result)))
-    mc = build_monte_carlo_figure(result)
-    if mc is not None:
-        figures.append(("Monte Carlo (desvio)", mc))
-    for title, fig in figures:
-        frame = ttk.Frame(nb)
-        nb.add(frame, text=title)
-        _embed(frame, fig)
-    _normal_error_tab(nb, result, cfg)
-    if result.lot:
-        _yield_tab(nb, result, cfg)
+    side = ttk.Frame(paned, width=230)
+    paned.add(side, weight=0)
+    nav = ttk.Treeview(side, show="tree", selectmode="browse")
+    nav.column("#0", width=225)
+    nav.pack(fill="both", expand=True, padx=(6, 0), pady=6)
 
-    frame = ttk.Frame(nb)
-    nb.add(frame, text="Tabela do estol")
-    ttk.Label(frame, text="Δα estol < 0: estol antecipado. ΔCLmax < 0: perda de CL máximo. "
-                          "Ordenado pela perda de CLmax.").pack(anchor="w", padx=8, pady=6)
-    _table(frame, stall_table(result), 200)
-    ta = tolerance_limits(result, ["alpha_stall"], stall_deg, absolute=True)
-    tc = {r["defeito"]: r for r in tolerance_limits(result, ["CLmax"], clmax_tol, absolute=True)}
-    ttk.Label(frame, text=f"Tolerância [% da corda]: até onde o defeito antecipa o estol menos de "
-                          f"{stall_deg:g}° e tira menos de {clmax_tol:g} de CLmax.").pack(anchor="w", padx=8)
-    _table(frame, [{"defeito": r["defeito"], f"estol ≤ {stall_deg:g}°": r["alpha_stall [%c]"],
-                    f"CLmax ≤ {clmax_tol:g}": tc.get(r["defeito"], {}).get("CLmax [%c]", "—")}
-                   for r in ta], 300)
+    body = ttk.Frame(paned)
+    paned.add(body, weight=1)
+    head = ttk.Frame(body)
+    head.pack(fill="x", padx=10, pady=(8, 2))
+    title_var, help_var = tk.StringVar(), tk.StringVar()
+    ttk.Label(head, textvariable=title_var, font=("", 13, "bold")).pack(anchor="w")
+    help_lbl = ttk.Label(head, textvariable=help_var, foreground="#444444", wraplength=1050,
+                         justify="left")
+    help_lbl.pack(anchor="w", pady=(2, 0))
+    head.bind("<Configure>", lambda e: help_lbl.configure(wraplength=max(300, e.width - 10)))
+    content = ttk.Frame(body)
+    content.pack(fill="both", expand=True, padx=6, pady=(2, 6))
 
-    rows = tolerance_limits(result, RESPONSE_METRICS, loss)
-    frame = ttk.Frame(nb)
-    nb.add(frame, text=f"Tolerâncias (perda ≤ {loss:g}%)")
-    ttk.Label(frame, text=f"Maior intensidade de cada defeito [% da corda] com perda menor que "
-                          f"{loss:g}% na métrica. \"> x\": nem o nível mais forte simulado chegou lá.",
-              wraplength=1200).pack(anchor="w", padx=8, pady=6)
-    if rows:
-        cols = list(rows[0].keys())
-        tree = ttk.Treeview(frame, columns=cols, show="headings", height=8)
-        for c in cols:
-            tree.heading(c, text=c)
-            tree.column(c, width=260 if c == "defeito" else 120, anchor="w" if c == "defeito" else "center")
-        for r in rows:
-            tree.insert("", "end", values=[r[c] for c in cols])
-        tree.pack(fill="both", expand=True, padx=8, pady=4)
+    cache: Dict[str, Any] = {}
+    pages = {key: (title, text) for _, key, title, text in _PAGES}
+    groups: Dict[str, str] = {}
+    for group, key, title, _ in _PAGES:
+        if not available.get(key, True):
+            continue
+        if group not in groups:
+            groups[group] = nav.insert("", "end", text=group, open=True)
+        nav.insert(groups[group], "end", iid=key, text="   " + title)
+
+    def clear() -> None:
+        for w in content.winfo_children():
+            w.destroy()
+
+    def show(key: str) -> None:
+        title, text = pages[key]
+        title_var.set(title)
+        help_var.set(text)
+        clear()
+        if key == "normal":
+            _normal_error_view(content, result, cfg)
+        elif key == "yield":
+            _yield_view(content, result, cfg)
+        elif key == "tables":
+            _tables_view(content, result, loss, stall_deg, clmax_tol)
+        else:
+            if key not in cache:
+                top.configure(cursor="watch")
+                top.update_idletasks()
+                cache[key] = builders[key]()
+                top.configure(cursor="")
+            ZoomFigure(content, cache[key]).pack(fill="both", expand=True)
+
+    def on_select(_e=None) -> None:
+        sel = nav.selection()
+        if sel and sel[0] in pages:
+            show(sel[0])
+
+    nav.bind("<<TreeviewSelect>>", on_select)
+    nav.selection_set("schematic")
+
+    def on_close() -> None:
+        import matplotlib.pyplot as plt
+
+        for fig in cache.values():
+            plt.close(fig)
+        top.destroy()
+
+    top.protocol("WM_DELETE_WINDOW", on_close)
 
 
-def _embed(frame: ttk.Frame, fig: Any) -> Any:
-    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
-
-    holder = ttk.Frame(frame)
-    holder.pack(fill="both", expand=True)
-    canvas = FigureCanvasTkAgg(fig, master=holder)
-    NavigationToolbar2Tk(canvas, holder).update()
-    canvas.get_tk_widget().pack(fill="both", expand=True)
-    canvas.draw()
-    return holder
-
-
-def _normal_error_tab(nb: ttk.Notebook, result: Any, cfg: Any) -> None:
-    """Erro normal ampliado, com escolha do caso e do fator de ampliação."""
+def _normal_error_view(frame: ttk.Frame, result: Any, cfg: Any) -> None:
+    """Erro na superfície, com escolha do caso e do fator de ampliação."""
     from plots.sensitivity_plots import build_normal_error, normal_error_cases
 
     cases = list(normal_error_cases(result))
     if not cases:
+        ttk.Label(frame, text="Sem casos para mostrar.").pack()
         return
-    frame = ttk.Frame(nb)
-    nb.add(frame, text="Erro normal")
     bar = ttk.Frame(frame)
-    bar.pack(fill="x", padx=6, pady=4)
+    bar.pack(fill="x", padx=4, pady=(0, 4))
     ttk.Label(bar, text="Caso:").pack(side="left")
     case_var = tk.StringVar(value=cases[0])
     ttk.Combobox(bar, textvariable=case_var, values=cases, state="readonly",
-                 width=30).pack(side="left", padx=4)
-    ttk.Label(bar, text="Ampliação (0 = automática):").pack(side="left", padx=(12, 2))
+                 width=34).pack(side="left", padx=4)
+    ttk.Label(bar, text="Ampliação do desenho (0 = automática):").pack(side="left", padx=(14, 2))
     scale_var = tk.StringVar(value="0")
     ttk.Spinbox(bar, from_=0, to=500, increment=5, textvariable=scale_var,
                 width=6).pack(side="left")
     chord = float(getattr(getattr(cfg, "waviness", None), "chord_mm", 0.0) or 0.0)
-    state = {"holder": None}
+    holder = {"w": None, "fig": None}
 
     def redraw(*_a) -> None:
+        import matplotlib.pyplot as plt
+
         try:
             scale = float(scale_var.get().replace(",", "."))
         except ValueError:
             scale = 0.0
-        if state["holder"] is not None:
-            state["holder"].destroy()
-        fig = build_normal_error(result, case_var.get(), scale if scale > 0 else None, chord)
-        state["holder"] = _embed(frame, fig)
+        if holder["w"] is not None:
+            holder["w"].destroy()
+            plt.close(holder["fig"])
+        holder["fig"] = build_normal_error(result, case_var.get(), scale if scale > 0 else None, chord)
+        holder["w"] = ZoomFigure(frame, holder["fig"])
+        holder["w"].pack(fill="both", expand=True)
 
     ttk.Button(bar, text="Atualizar", command=redraw).pack(side="left", padx=8)
     case_var.trace_add("write", redraw)
     redraw()
 
 
-def _yield_tab(nb: ttk.Notebook, result: Any, cfg: Any) -> None:
+def _yield_view(frame: ttk.Frame, result: Any, cfg: Any) -> None:
     """Lote fabricado: requisitos editáveis e taxa de aprovação."""
     from plots.sensitivity_plots import YIELD_METRICS, build_yield_figure, lot_requirements
 
-    frame = ttk.Frame(nb)
-    nb.add(frame, text="Aprovação do lote")
     loss = float(getattr(cfg, "yield_loss_percent", 5.0) or 5.0)
     req0 = lot_requirements(result, loss, getattr(cfg, "requirements", None))
     bar = ttk.Frame(frame)
-    bar.pack(fill="x", padx=6, pady=4)
+    bar.pack(fill="x", padx=4, pady=(0, 4))
+    ttk.Label(bar, text="Requisitos:").pack(side="left")
     vars_: Dict[str, tk.StringVar] = {}
     for key, name, sense in YIELD_METRICS:
-        ttk.Label(bar, text=f"{name} {'≥' if sense == '>=' else '≤'}").pack(side="left", padx=(8, 2))
+        ttk.Label(bar, text=f"{name} {'≥' if sense == '>=' else '≤'}").pack(side="left", padx=(10, 2))
         v = tk.StringVar(value=f"{req0.get(key, float('nan')):.4g}")
         ttk.Entry(bar, textvariable=v, width=9).pack(side="left")
         vars_[key] = v
-    state = {"holder": None}
+    holder = {"w": None, "fig": None}
 
     def redraw() -> None:
+        import matplotlib.pyplot as plt
+
         req = {}
         for key, v in vars_.items():
             try:
                 req[key] = float(v.get().replace(",", "."))
             except ValueError:
                 continue
-        if state["holder"] is not None:
-            state["holder"].destroy()
-        state["holder"] = _embed(frame, build_yield_figure(result, req))
+        if holder["w"] is not None:
+            holder["w"].destroy()
+            plt.close(holder["fig"])
+        holder["fig"] = build_yield_figure(result, req)
+        holder["w"] = ZoomFigure(frame, holder["fig"])
+        holder["w"].pack(fill="both", expand=True)
 
-    ttk.Button(bar, text="Recalcular aprovação", command=redraw).pack(side="left", padx=10)
+    ttk.Button(bar, text="Recalcular", command=redraw).pack(side="left", padx=10)
     redraw()
+
+
+def _tables_view(frame: ttk.Frame, result: Any, loss: float, stall_deg: float,
+                 clmax_tol: float) -> None:
+    """Tolerâncias de fabricação e efeito no estol, numa página só."""
+    from construction.simulator import stall_table, tolerance_limits
+    from plots.sensitivity_plots import RESPONSE_METRICS
+
+    sf = ScrollableFrame(frame)
+    sf.pack(fill="both", expand=True)
+    inner = sf.inner
+
+    def section(title: str, note: str) -> None:
+        ttk.Label(inner, text=title, font=("", 10, "bold")).pack(anchor="w", padx=8, pady=(10, 0))
+        ttk.Label(inner, text=note, foreground="#555555", wraplength=1000,
+                  justify="left").pack(anchor="w", padx=8, pady=(0, 2))
+
+    rows = tolerance_limits(result, RESPONSE_METRICS, loss)
+    section(f"Perda de até {loss:g}% em cada métrica",
+            "Maior intensidade do defeito, em % da corda. \"> x\": nem o nível mais forte simulado "
+            "chegou a essa perda. Defeitos com sinal: \"−a / +b\" para baixo e para cima do nominal.")
+    _table(inner, rows, 260)
+
+    ta = tolerance_limits(result, ["alpha_stall"], stall_deg, absolute=True)
+    tc = {r["defeito"]: r for r in tolerance_limits(result, ["CLmax"], clmax_tol, absolute=True)}
+    section(f"Estol antecipado até {stall_deg:g}° e perda de CLmax até {clmax_tol:g}",
+            "Mesma leitura, com limite absoluto em vez de percentual.")
+    _table(inner, [{"defeito": r["defeito"], f"estol ≤ {stall_deg:g}° [%c]": r["alpha_stall [%c]"],
+                    f"CLmax ≤ {clmax_tol:g} [%c]": tc.get(r["defeito"], {}).get("CLmax [%c]", "—")}
+                   for r in ta], 300)
+
+    section("Efeito de cada caso no estol",
+            "Δα estol < 0: o estol chega antes. ΔCLmax < 0: perde CL máximo. Ordenado pela "
+            "perda de CLmax.")
+    keep = ("defeito", "intensidade [%c]", "Δα estol [°]", "ΔCLmax", "ΔCLmax [%]")
+    _table(inner, [{k: r[k] for k in keep} for r in stall_table(result)], 220)
 
 
 def _parse_list(text: str, fallback: List[float]) -> List[float]:

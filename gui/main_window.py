@@ -46,9 +46,14 @@ class MainWindow(tk.Tk):
             self.app_config.runtime.log_level,
         )
 
+        from gui import theme
+
+        self.dark_mode = tk.BooleanVar(value=theme.load_preference())
         self._build_menu()
         self._build_layout()
         self._load_tabs_from_config()
+        theme.init(self, self.dark_mode.get())
+        self.bind_all("<Control-d>", lambda _e: self._toggle_dark(flip=True))
         self.after(400, self._check_xfoil)
 
     # ------------------------------------------------------------------ #
@@ -86,6 +91,11 @@ class MainWindow(tk.Tk):
         tools_menu.add_separator()
         tools_menu.add_command(label="Limpar cache de análises", command=self._clear_cache)
         menubar.add_cascade(label="Ferramentas", menu=tools_menu)
+
+        view_menu = tk.Menu(menubar, tearoff=0)
+        view_menu.add_checkbutton(label="Modo noturno", variable=self.dark_mode,
+                                  command=self._toggle_dark, accelerator="Ctrl+D")
+        menubar.add_cascade(label="Exibir", menu=view_menu)
 
         help_menu = tk.Menu(menubar, tearoff=0)
         help_menu.add_command(label="Sobre", command=self._about)
@@ -125,6 +135,19 @@ class MainWindow(tk.Tk):
         ttk.Label(
             self, textvariable=self.status, relief="sunken", anchor="w", padding=(8, 3)
         ).grid(row=1, column=0, sticky="ew")
+
+    def _toggle_dark(self, flip: bool = False) -> None:
+        """Liga ou desliga o modo noturno (lembrado na próxima abertura)."""
+        from gui import theme
+
+        if flip:
+            self.dark_mode.set(not self.dark_mode.get())
+        self.configure(cursor="watch")
+        self.update_idletasks()
+        try:
+            theme.set_dark(self, self.dark_mode.get())
+        finally:
+            self.configure(cursor="")
 
     def _on_close(self) -> None:
         """Encerra a thread do túnel de vento antes de fechar."""

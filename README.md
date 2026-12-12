@@ -301,6 +301,12 @@ Ao final, abra `outputs/reports/relatorio_selecao.html` no navegador.
 Para usar os seus próprios perfis, copie os arquivos `.dat` para
 `inputs/profiles_selection/` e repita o passo 3.
 
+**Modo noturno.** Menu *Exibir → Modo noturno* (ou `Ctrl+D`) troca a interface
+inteira para cores escuras, inclusive os gráficos na tela e as janelas que
+estiverem abertas. A escolha fica gravada em `~/.foilguard_studio.json` e vale
+na próxima vez que o programa abrir. As figuras gravadas em arquivo e as dos
+relatórios continuam claras, para impressão.
+
 ---
 
 ## 4. Estrutura de pastas
