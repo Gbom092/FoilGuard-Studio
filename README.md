@@ -303,7 +303,9 @@ Para usar os seus próprios perfis, copie os arquivos `.dat` para
 
 **Modo noturno.** Menu *Exibir → Modo noturno* (ou `Ctrl+D`) troca a interface
 inteira para cores escuras, inclusive os gráficos na tela e as janelas que
-estiverem abertas. A escolha fica gravada em `~/.foilguard_studio.json` e vale
+estiverem abertas. No Windows 10 (1809 ou mais novo) e 11 a barra de título e
+os menus suspensos também escurecem; a barra de menus nativa, que não aceita
+cores, é trocada por uma barra própria enquanto o modo noturno está ligado. A escolha fica gravada em `~/.foilguard_studio.json` e vale
 na próxima vez que o programa abrir. As figuras gravadas em arquivo e as dos
 relatórios continuam claras, para impressão.
 
@@ -1202,6 +1204,49 @@ problema e qual a chance de falha. Todos ficam em
   ou nos campos da subaba *Aprovação do lote*, com *Recalcular aprovação*. A
   planilha `sensitivity_ranking.xlsx` ganha a aba `lote`, com os defeitos
   sorteados, as métricas e se cada amostra foi aprovada.
+
+### Confiabilidade dos números
+
+- **Rugosidade crítica.** A transição causada pela rugosidade não usa mais uma
+  constante ajustada à mão. A camada limite do perfil liso é calculada pelo
+  XFOIL (comando `DUMP`) no meio do intervalo de referência de α, e a
+  transição acontece no primeiro ponto, a partir do bordo de ataque, em que
+  `Re_k = u_k·k/ν` passa de `critical_reynolds` (padrão 600, o critério de
+  rugosidade crítica de Braslow e von Doenhoff para rugosidade distribuída).
+  `u_k` é a velocidade na altura da rugosidade, pelo perfil laminar de
+  Pohlhausen. Como a camada limite é mais fina perto do pico de sucção, a
+  rugosidade ou dispara a transição perto do bordo de ataque ou não dispara;
+  quando não dispara, só a forma geométrica dela age. O relatório traz a
+  transição de cada nível. O modelo antigo continua disponível
+  (`roughness.transition_model: empirical`). É o critério clássico para
+  rugosidade distribuída; para um resultado absoluto, compare com ensaio de
+  túnel do seu perfil liso e rugoso.
+- **Ruído numérico.** O perfil ideal é rodado de novo com ±30 painéis e com a
+  razão de densidade BF/BA diferente. A maior variação de cada métrica só por
+  isso é o ruído do XFOIL: aparece como faixa cinza no tornado e numa tabela.
+  Um efeito dentro da faixa não se distingue do ruído (`noise_check`).
+- **Carga útil.** Cada caso de defeito e cada amostra do lote passam pelo
+  módulo 4 (aeronave e missão configuradas lá), e a carga útil máxima vira uma
+  métrica como as outras: entra no tornado, nos Reynolds extras, no Sobol e na
+  aprovação do lote (requisito de carga mínima) (`payload_metric`).
+- **Sensibilidade global (Sobol).** Com o lote, a variação de CLmax,
+  (CL/CD)max e carga útil é repartida entre os defeitos: quanto vem de cada um
+  sozinho (S1) e com as interações (ST). Os índices vêm de um modelo substituto
+  quadrático ajustado ao lote por regressão ridge, com a regularização escolhida
+  por validação cruzada; Q² mede a qualidade dele. Abaixo de 0,5 o gráfico
+  aparece hachurado e marcado "pouco confiável": aumente as amostras do lote
+  (40 a 60). Transições bruscas, como a rugosidade que dispara ou não, são
+  difíceis para qualquer substituto. O tornado continua: ele mostra um defeito
+  por vez; o Sobol mostra o lote inteiro.
+- **Distribuições medidas.** Se você medir as asas construídas, coloque média
+  e desvio de cada defeito em `monte_carlo.distributions`, por exemplo
+  `{waviness_amplitude: {mean: 0.006, std: 0.002}, step_height: {mean: 0, std: 0.0004}}`.
+  O lote passa a sortear essas normais (pelo hipercubo latino) em vez da faixa
+  uniforme.
+- **Outros Reynolds.** Em `extra_reynolds` (ou no campo da aba 3), cada
+  Reynolds extra recalcula o perfil ideal, o maior nível de cada defeito e o
+  combinado, com a transição da rugosidade recalculada também. A página
+  "Outros Reynolds" mostra o efeito de cada defeito em cada Reynolds.
 
 ### Relatório em PDF
 

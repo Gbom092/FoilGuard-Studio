@@ -53,6 +53,7 @@ class MainWindow(tk.Tk):
         self._build_layout()
         self._load_tabs_from_config()
         theme.init(self, self.dark_mode.get())
+        self._apply_menubar(self.dark_mode.get())
         self.bind_all("<Control-d>", lambda _e: self._toggle_dark(flip=True))
         self.after(400, self._check_xfoil)
 
@@ -74,43 +75,79 @@ class MainWindow(tk.Tk):
             apply_configuration_preset(config, "wing")
             return config
 
+    def _menu_spec(self):
+        """Menus: ``[(rótulo, [(tipo, rótulo, comando, atalho, variável)…])…]``."""
+        return [
+            ("Arquivo", [
+                ("command", "Carregar configuração…", self.load_configuration, None, None),
+                ("command", "Salvar configuração como…", self.save_configuration, None, None),
+                ("separator",),
+                ("command", "Sair", self._on_close, None, None),
+            ]),
+            ("Ferramentas", [
+                ("command", "Verificar instalação do XFOIL", self._check_xfoil_dialog, None, None),
+                ("command", "Definir caminho do XFOIL…", self._set_xfoil_path, None, None),
+                ("separator",),
+                ("command", "Limpar cache de análises", self._clear_cache, None, None),
+            ]),
+            ("Exibir", [
+                ("check", "Modo noturno", self._toggle_dark, "Ctrl+D", self.dark_mode),
+            ]),
+            ("Ajuda", [
+                ("command", "Sobre", self._about, None, None),
+            ]),
+        ]
+
+    @staticmethod
+    def _fill_menu(menu: tk.Menu, items) -> None:
+        for item in items:
+            if item[0] == "separator":
+                menu.add_separator()
+            elif item[0] == "check":
+                menu.add_checkbutton(label=item[1], command=item[2], accelerator=item[3] or "",
+                                     variable=item[4])
+            else:
+                menu.add_command(label=item[1], command=item[2], accelerator=item[3] or "")
+
     def _build_menu(self) -> None:
-        """Monta a barra de menus."""
+        """Monta a barra de menus nativa e a barra própria do modo noturno.
+
+        A barra nativa do Windows não aceita cores; no modo noturno ela é
+        trocada por uma barra feita de botões, que segue o tema.
+        """
         menubar = tk.Menu(self)
+        for label, items in self._menu_spec():
+            sub = tk.Menu(menubar, tearoff=0)
+            self._fill_menu(sub, items)
+            menubar.add_cascade(label=label, menu=sub)
+        self.native_menubar = menubar
 
-        file_menu = tk.Menu(menubar, tearoff=0)
-        file_menu.add_command(label="Carregar configuração…", command=self.load_configuration)
-        file_menu.add_command(label="Salvar configuração como…", command=self.save_configuration)
-        file_menu.add_separator()
-        file_menu.add_command(label="Sair", command=self._on_close)
-        menubar.add_cascade(label="Arquivo", menu=file_menu)
-
-        tools_menu = tk.Menu(menubar, tearoff=0)
-        tools_menu.add_command(label="Verificar instalação do XFOIL", command=self._check_xfoil_dialog)
-        tools_menu.add_command(label="Definir caminho do XFOIL…", command=self._set_xfoil_path)
-        tools_menu.add_separator()
-        tools_menu.add_command(label="Limpar cache de análises", command=self._clear_cache)
-        menubar.add_cascade(label="Ferramentas", menu=tools_menu)
-
-        view_menu = tk.Menu(menubar, tearoff=0)
-        view_menu.add_checkbutton(label="Modo noturno", variable=self.dark_mode,
-                                  command=self._toggle_dark, accelerator="Ctrl+D")
-        menubar.add_cascade(label="Exibir", menu=view_menu)
-
-        help_menu = tk.Menu(menubar, tearoff=0)
-        help_menu.add_command(label="Sobre", command=self._about)
-        menubar.add_cascade(label="Ajuda", menu=help_menu)
-
+        bar = ttk.Frame(self, style="Menubar.TFrame")
+        for label, items in self._menu_spec():
+            button = ttk.Menubutton(bar, text=label, style="Menubar.TMenubutton", width=len(label))
+            sub = tk.Menu(button, tearoff=0)
+            self._fill_menu(sub, items)
+            button.configure(menu=sub)
+            button.pack(side="left")
+        self.custom_menubar = bar
         self.configure(menu=menubar)
+
+    def _apply_menubar(self, dark: bool) -> None:
+        if dark:
+            self.configure(menu="")
+            self.custom_menubar.grid(row=0, column=0, sticky="ew")
+        else:
+            self.custom_menubar.grid_remove()
+            self.configure(menu=self.native_menubar)
 
     def _build_layout(self) -> None:
         """Monta o notebook com as abas e a barra de status."""
-        self.rowconfigure(0, weight=1)
+        self.rowconfigure(1, weight=1)
         self.columnconfigure(0, weight=1)
 
         notebook = ttk.Notebook(self)
         self.notebook = notebook
-        notebook.grid(row=0, column=0, sticky="nsew")
+        notebook.grid(row=1, column=0, sticky="nsew")
 
         self.selection_tab = SelectionTab(notebook, self)
         self.optimization_tab = OptimizationTab(notebook, self)
@@ -134,7 +171,7 @@ class MainWindow(tk.Tk):
         self.status = tk.StringVar(value="Pronto.")
         ttk.Label(
             self, textvariable=self.status, relief="sunken", anchor="w", padding=(8, 3)
-        ).grid(row=1, column=0, sticky="ew")
+        ).grid(row=2, column=0, sticky="ew")
 
     def _toggle_dark(self, flip: bool = False) -> None:
         """Liga ou desliga o modo noturno (lembrado na próxima abertura)."""
@@ -146,6 +183,7 @@ class MainWindow(tk.Tk):
         self.update_idletasks()
         try:
             theme.set_dark(self, self.dark_mode.get())
+            self._apply_menubar(self.dark_mode.get())
         finally:
             self.configure(cursor="")
 

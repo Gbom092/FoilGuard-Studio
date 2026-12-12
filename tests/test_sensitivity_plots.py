@@ -284,3 +284,71 @@ def test_failed_lot_sample_is_described(full_result):
     y = sp.lot_yield(full_result, sp.lot_requirements(full_result, 5.0))
     assert y["n_total"] == 9 and y["n"] == 8
     assert "lote: amostra 4 (não convergiu)" in sp.normal_error_cases(full_result)
+
+
+# --------------------------------------------------------------------------- #
+# Rugosidade crítica, Sobol, carga útil, ruído, Reynolds
+# --------------------------------------------------------------------------- #
+
+def _fake_bl(dstar_scale=1.0):
+    # DUMP sintético: BF superior -> BA -> BF inferior -> esteira.
+    xs = np.linspace(1.0, 0.0, 60)
+    xu = xs
+    xl = xs[::-1][1:]
+    xw = np.linspace(1.01, 1.3, 8)
+    x = np.r_[xu, xl, xw]
+    ue = np.r_[1.0 + 0.6 * np.exp(-xu / 0.05), 1.0 + 0.0 * xl, np.ones(8)]
+    ds = dstar_scale * np.r_[0.0004 + 0.004 * xu, 0.0004 + 0.004 * xl, np.full(8, 0.01)]
+    return {"x": x, "ue": ue, "dstar": ds, "s": np.arange(len(x)), "y": 0 * x,
+            "theta": ds / 2.5, "cf": 0 * x}
+
+
+def test_critical_roughness_transition():
+    from construction.roughness import critical_transition, roughness_velocity_ratio
+
+    assert roughness_velocity_ratio(0.0, np.array([1e-3]))[0] == 0.0
+    assert roughness_velocity_ratio(1.0, np.array([1e-3]))[0] == pytest.approx(1.0)
+    bl = _fake_bl()
+    # Rugosidade baixa: não dispara; alta: dispara perto do bordo de ataque.
+    xt, xb, _ = critical_transition(bl, 1e-5, 3e5, 600)
+    assert xt == 1.0 and xb == 1.0
+    xt, xb, _ = critical_transition(bl, 2e-3, 3e5, 600)
+    assert xt < 0.2
+    # Reynolds maior dispara com rugosidade menor.
+    k = 6e-4
+    assert critical_transition(bl, k, 1e6, 600)[0] <= critical_transition(bl, k, 3e5, 600)[0]
+
+
+def test_sobol_recovers_known_function():
+    from construction.global_sensitivity import sobol_indices
+    from types import SimpleNamespace
+
+    rng = np.random.default_rng(0)
+    lot = []
+    for i in range(60):
+        p = {"a": rng.random(), "b": rng.random(), "c": rng.random()}
+        y = 4.0 * p["a"] + 1.0 * p["b"] ** 2 + 0.0 * p["c"]
+        lot.append(SimpleNamespace(ok=True, metrics={"m": y},
+                                   case=SimpleNamespace(parameters=p)))
+    d = sobol_indices(SimpleNamespace(lot=lot), "m")
+    st = dict(zip(d["names"], d["ST"]))
+    assert d["q2"] > 0.95
+    assert st["a"] > 0.8 and st["c"] < 0.05
+    assert np.all(d["S1"] <= d["ST"] + 1e-9)
+
+
+def test_tornado_and_reynolds_with_noise_and_payload(full_result, tmp_path):
+    from plots import sensitivity_plots as sp
+
+    full_result.noise_percent = {"CLmax": 0.5, "CDmin": 0.2}
+    full_result.baseline_metrics["payload_kg"] = 6.0
+    for o in full_result.outcomes:
+        o.metrics["payload_kg"] = 6.0 - 0.1
+        o.percent["payload_kg"] = -1.7
+    assert sp.plot_tornado(full_result, tmp_path).is_file()
+    full_result.by_reynolds = {1.5e5: {"baseline": {"CLmax": 1.0},
+                                       "thickness": {"CLmax": -3.0}}}
+    fams, cols, M = sp.reynolds_matrix(full_result, "CLmax")
+    assert "thickness" in fams and 1.5e5 in cols
+    assert sp.plot_reynolds(full_result, tmp_path).is_file()
+    assert sp.plot_sobol(full_result, tmp_path).is_file()

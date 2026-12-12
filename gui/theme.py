@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import colorsys
 import json
+import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
@@ -177,6 +178,15 @@ def _style_ttk(root: tk.Misc, dark: bool) -> None:
     style.configure("Sash", sashthickness=6, gripcount=0, background=c["panel"])
     style.configure("TSeparator", background=c["border"])
     style.configure("TScale", background=c["panel"], troughcolor=c["field"])
+    # Barra de menus própria (a nativa do Windows não aceita cores).
+    style.configure("Menubar.TFrame", background=c["panel"])
+    style.layout("Menubar.TMenubutton", [
+        ("Menubutton.border", {"sticky": "nswe", "children": [
+            ("Menubutton.padding", {"sticky": "nswe", "children": [
+                ("Menubutton.label", {"sticky": "nswe"})]})]})])
+    style.configure("Menubar.TMenubutton", background=c["panel"], foreground=c["fg"],
+                    padding=(9, 3), borderwidth=0, relief="flat")
+    style.map("Menubar.TMenubutton", background=[("active", "#3A3D43"), ("pressed", c["select"])])
 
     # Listas suspensas dos Combobox e menus são widgets tk: opções padrão.
     root.option_add("*TCombobox*Listbox.background", c["field"])
@@ -277,10 +287,12 @@ def recolor_tree(widget: tk.Misc, dark: bool) -> None:
 
 
 def _on_map(event: Any) -> None:
-    if not _state["dark"]:
-        return
     widget = event.widget
     if isinstance(widget, str):
+        return
+    if isinstance(widget, (tk.Tk, tk.Toplevel)):
+        windows_titlebar(widget, _state["dark"])
+    if not _state["dark"]:
         return
     try:
         _recolor(widget, True)
@@ -290,6 +302,55 @@ def _on_map(event: Any) -> None:
                 _recolor(child, True)
     except tk.TclError:
         pass
+
+
+# --------------------------------------------------------------------------- #
+# Windows: barra de título e menus nativos
+# --------------------------------------------------------------------------- #
+
+def windows_titlebar(window: tk.Misc, dark: bool) -> None:
+    """Barra de título escura no Windows 10 (1809+) e 11, via DWM."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        window.update_idletasks()
+        hwnd = int(window.wm_frame(), 16) or ctypes.windll.user32.GetParent(window.winfo_id())
+        value = ctypes.c_int(1 if dark else 0)
+        dwm = ctypes.windll.dwmapi
+        # 20 = DWMWA_USE_IMMERSIVE_DARK_MODE; 19 nas versões do Windows 10 antes da 20H1.
+        for attr in (20, 19):
+            if dwm.DwmSetWindowAttribute(wintypes.HWND(hwnd), ctypes.c_uint(attr),
+                                         ctypes.byref(value), ctypes.sizeof(value)) == 0:
+                break
+        # Força o redesenho da moldura (sem isso o Windows 10 só troca a cor
+        # quando a janela perde e ganha o foco).
+        flags = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
+        ctypes.windll.user32.SetWindowPos(wintypes.HWND(hwnd), None, 0, 0, 0, 0, flags)
+        if window.winfo_viewable():
+            alpha = window.wm_attributes("-alpha")
+            window.wm_attributes("-alpha", 0.99)
+            window.wm_attributes("-alpha", alpha)
+    except Exception as exc:  # noqa: BLE001 - versão antiga do Windows: fica clara
+        logger.debug("Barra de título escura indisponível: %s", exc)
+
+
+def windows_menus(dark: bool) -> None:
+    """Menus suspensos nativos escuros (Windows 10 1903+ e 11)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        uxtheme = ctypes.windll.uxtheme
+        set_mode = uxtheme[135]      # SetPreferredAppMode: 2 = escuro, 3 = claro
+        set_mode.argtypes = [ctypes.c_int]
+        set_mode(2 if dark else 3)
+        uxtheme[136]()               # FlushMenuThemes
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Menus escuros indisponíveis: %s", exc)
 
 
 # --------------------------------------------------------------------------- #
@@ -452,8 +513,10 @@ def set_dark(root: tk.Misc, dark: bool, save: bool = True) -> None:
     """Liga ou desliga o modo noturno na janela e em todas as abertas."""
     _state["dark"] = bool(dark)
     _style_ttk(root, dark)
+    windows_menus(dark)
     for top in [root] + [w for w in _all_toplevels(root)]:
         recolor_tree(top, dark)
+        windows_titlebar(top, dark)
     if dark:
         root.configure(background=DARK["bg"])
     _redraw_all_canvases(root)

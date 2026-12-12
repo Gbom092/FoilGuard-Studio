@@ -622,6 +622,12 @@ class RoughnessConfig:
     transition_sensitivity: float = 400.0
     xtr_min: float = 0.02
     random_seed: int = 2024
+    #: ``critical``: transição onde Re_k = u_k·k/ν passa de ``critical_reynolds``,
+    #: com u_k tirado da camada limite calculada pelo XFOIL (critério de
+    #: rugosidade crítica, Braslow & Knox / von Doenhoff & Horton).
+    #: ``empirical``: modelo exponencial antigo, ``transition_sensitivity``.
+    transition_model: str = "critical"
+    critical_reynolds: float = 600.0
 
 
 @dataclass
@@ -782,6 +788,11 @@ class MonteCarloConfig:
     #: mesmo tempo, dentro das faixas configuradas (LHS). Alimenta a envoltória
     #: das polares e a taxa de aprovação. 0 desliga.
     lot_samples: int = 30
+    #: Distribuição medida de cada defeito no lote, no lugar da faixa uniforme:
+    #: ``{parâmetro: {mean: ..., std: ...}}`` em fração da corda. Parâmetros:
+    #: roughness_k, waviness_amplitude, le_amplitude, trailing_gap,
+    #: thickness_delta, camber_delta, step_height.
+    distributions: Dict[str, Dict[str, float]] = field(default_factory=dict)
 
     def validate(self) -> None:
         if self.n_realizations < 1:
@@ -828,6 +839,15 @@ class ConstructionConfig:
     tolerance_clmax: float = 0.05
     #: Requisito padrão da taxa de aprovação do lote: cada métrica pode piorar
     #: até esta porcentagem em relação ao perfil ideal.
+    #: Calcula a carga útil máxima (módulo 4) de cada caso e de cada amostra
+    #: do lote, com a aeronave e a missão configuradas.
+    payload_metric: bool = True
+    #: Roda o perfil ideal com painelamentos diferentes para medir o ruído
+    #: numérico do XFOIL; efeitos menores que ele são marcados.
+    noise_check: bool = True
+    #: Reynolds adicionais: perfil ideal, maior nível de cada defeito e o caso
+    #: combinado são recalculados em cada um (ex.: decolagem e cruzeiro).
+    extra_reynolds: List[float] = field(default_factory=list)
     yield_loss_percent: float = 5.0
     #: Requisitos absolutos (substituem o padrão): ``CLmax`` e ``CL_CDmax``
     #: mínimos, ``CDmin`` máximo. Vazio = usar ``yield_loss_percent``.

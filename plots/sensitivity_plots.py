@@ -387,10 +387,18 @@ def build_sensitivity_map(result: ProfileSensitivity, pairs=MAP_PAIRS):
         if not pts:
             ax.text(0.5, 0.5, f"sem {mx}/{my}", ha="center", va="center", transform=ax.transAxes)
             continue
-        X = np.array([p["values"][mx] for p in pts])
-        Y = np.array([p["values"][my] for p in pts])
+        # Escala pelos defeitos isolados: o caso combinado costuma estar muito
+        # longe e espremeria todos os outros num canto. Se ficar fora, ele é
+        # desenhado na borda, com o valor escrito.
+        core = [p for p in pts if p["family"] != "combined"] or pts
+        X = np.array([p["values"][mx] for p in core])
+        Y = np.array([p["values"][my] for p in core])
         lo = (min(X.min(), 0.0), min(Y.min(), 0.0))
         span = np.array([max(max(X.max(), 0.0) - lo[0], 1e-9), max(max(Y.max(), 0.0) - lo[1], 1e-9)])
+        pad_x = 0.12 * span[0] + 0.2
+        pad_y = 0.12 * span[1] + 0.2
+        xlim = (lo[0] - pad_x, max(X.max(), 0.0) + pad_x)
+        ylim = (lo[1] - pad_y, max(Y.max(), 0.0) + pad_y)
 
         # Trajetória de cada família: do ideal ao defeito mais intenso.
         for fam, ps in by_family.items():
@@ -407,6 +415,17 @@ def build_sensitivity_map(result: ProfileSensitivity, pairs=MAP_PAIRS):
             ps = [q for q in by_family.get(fam, []) if q in pts]
             if not ps:
                 continue
+            if fam == "combined":
+                for q in ps:
+                    vx, vy = q["values"][mx], q["values"][my]
+                    cx = float(np.clip(vx, xlim[0] + 0.04 * (xlim[1] - xlim[0]), xlim[1]))
+                    cy = float(np.clip(vy, ylim[0] + 0.04 * (ylim[1] - ylim[0]), ylim[1]))
+                    ax.scatter([cx], [cy], s=150, color=_family_color(fam), marker="X",
+                               edgecolor="white", lw=0.8, zorder=4, label=_FAMILY_SHORT[fam])
+                    if (cx, cy) != (vx, vy):
+                        ax.annotate(f"fora da escala\n({vx:+.0f}%, {vy:+.0f}%)", (cx, cy),
+                                    xytext=(8, 6), textcoords="offset points", fontsize=7)
+                continue
             ax.scatter([q["values"][mx] for q in ps], [q["values"][my] for q in ps],
                        s=[q["size"] for q in ps], color=_family_color(fam),
                        marker="X" if fam == "combined" else "o", edgecolor="white", lw=0.8,
@@ -421,10 +440,8 @@ def build_sensitivity_map(result: ProfileSensitivity, pairs=MAP_PAIRS):
                 label="_sem defeito")
         ax.set_title(f"{METRIC_LABELS.get(mx, mx)} × {METRIC_LABELS.get(my, my)}", fontsize=10)
 
-        pad_x = 0.10 * span[0] + 0.2
-        pad_y = 0.10 * span[1] + 0.2
-        ax.set_xlim(lo[0] - pad_x, max(X.max(), 0.0) + pad_x + 0.06 * span[0])
-        ax.set_ylim(lo[1] - pad_y, max(Y.max(), 0.0) + pad_y + 0.06 * span[1])
+        ax.set_xlim(*xlim)
+        ax.set_ylim(*ylim)
         ax.axhline(0, color="#999999", lw=0.6)
         ax.axvline(0, color="#999999", lw=0.6)
         ax.set_xlabel(f"Δ {METRIC_LABELS.get(mx, mx)} [%]   (← piora)")
@@ -993,7 +1010,9 @@ def polar_envelope(result: ProfileSensitivity) -> Optional[Dict[str, np.ndarray]
     for key, rows in stack.items():
         M = np.array(rows)
         count = np.sum(np.isfinite(M), axis=0)
-        enough = count >= 3
+        # Só onde ao menos metade das amostras convergiu: nas bordas da
+        # varredura sobram poucas polares e a faixa vira ruído.
+        enough = count >= max(3, int(np.ceil(0.5 * M.shape[0])))
         with np.errstate(all="ignore"):
             import warnings
             with warnings.catch_warnings():
@@ -1035,9 +1054,23 @@ def build_polar_envelope(result: ProfileSensitivity):
     if np.isfinite(st):
         for ax in axes:
             ax.axvline(st, color="#777777", lw=0.8, ls=":")
-    cd_top = np.nanmax(env["CD_max"][np.isfinite(env["CD_max"])]) if np.any(np.isfinite(env["CD_max"])) else None
-    if cd_top:
-        axes[1].set_ylim(0, min(cd_top * 1.05, 6 * np.nanmin(env["CD_nom"]) + 0.02))
+    # Janela útil: do início da varredura até alguns graus depois do estol.
+    a_hi = float(a.max())
+    if np.isfinite(st):
+        a_hi = min(a_hi, st + 6.0)
+    win = (a >= a.min()) & (a <= a_hi)
+    for ax, (key, _, _) in zip(axes, spec):
+        vals = np.concatenate([env[f"{key}_nom"][win], env[f"{key}_min"][win],
+                               env[f"{key}_max"][win]])
+        vals = vals[np.isfinite(vals)]
+        if vals.size:
+            lo, hi = float(np.percentile(vals, 1)), float(np.percentile(vals, 99))
+            if key == "CD":
+                lo = 0.0
+                hi = min(hi, 4.0 * float(np.nanmax(env["CD_nom"][win])))
+            pad = 0.06 * (hi - lo or 1.0)
+            ax.set_ylim(lo - (0 if key == "CD" else pad), hi + pad)
+        ax.set_xlim(float(a.min()) - 0.5, a_hi + 0.5)
     handles, labels = axes[0].get_legend_handles_labels()
     handles.append(plt.Line2D([], [], color="#777777", lw=0.8, ls=":"))
     labels.append("estol nominal")
@@ -1099,52 +1132,70 @@ def tornado_rows(result: ProfileSensitivity, metric: str) -> List[Dict[str, obje
 
 
 def build_tornado(result: ProfileSensitivity, metrics=TORNADO_METRICS):
-    """Ranking de sensibilidade (one-at-a-time) em barras horizontais duplas."""
+    """Ranking de sensibilidade (um defeito por vez).
+
+    Cada defeito tem até duas barras: o nível abaixo do nominal e o nível acima
+    (ou só o maior nível, nas famílias sem nível negativo). A cor diz o efeito:
+    laranja = piora, azul = melhora; o nível vai escrito ao lado da barra. A
+    faixa cinza em torno do zero é o ruído numérico do XFOIL.
+    """
+    from matplotlib.patches import Patch
+
     apply_style()
-    fig, axes = plt.subplots(1, len(metrics), figsize=(4.3 * len(metrics), 6.8))
-    axes = np.atleast_1d(axes)
-    c_low, c_high = color(0), color(1)
+    if np.isfinite(result.baseline_metrics.get("payload_kg", np.nan)):
+        metrics = tuple(metrics) + (("payload_kg", "carga útil"),)
+    n = len(metrics)
+    cols = 2 if n > 3 else n
+    nrows = int(np.ceil(n / cols))
+    fig, axes = plt.subplots(nrows, cols, figsize=(6.4 * cols, 4.3 * nrows + 0.8), squeeze=False)
+    for ax in axes.ravel()[n:]:
+        ax.set_visible(False)
+    axes = axes.ravel()
+    c_bad, c_good = "#D55E00", "#0072B2"
     for ax, (key, name) in zip(axes, metrics):
         rows = tornado_rows(result, key)
         if not rows:
             ax.text(0.5, 0.5, "sem dados", ha="center", va="center", transform=ax.transAxes)
             continue
         rows = rows[::-1]  # maior barra no topo
-        y = np.arange(len(rows))
+        span = max(r["span"] for r in rows) or 1.0
         for i, r in enumerate(rows):
-            if np.isfinite(r["low"]):
-                ax.barh(i, r["low"], height=0.38, align="edge", color=c_low)
-            if np.isfinite(r["high"]):
-                ax.barh(i - 0.38, r["high"], height=0.38, align="edge", color=c_high)
-            for v, off in ((r["low"], 0.19), (r["high"], -0.19)):
-                if np.isfinite(v):
-                    ax.annotate(f"{v:+.1f}%", (v, i + off), xytext=(3 if v >= 0 else -3, 0),
-                                textcoords="offset points", va="center",
-                                ha="left" if v >= 0 else "right", fontsize=7)
-        labels = []
-        for r in rows:
-            fam = _FAMILY_SHORT.get(r["family"], r["family"])
-            parts = []
-            if r["low_x"] is not None:
-                parts.append(f"{100 * r['low_x']:+.2g}")
-            if r["high_x"] is not None:
-                parts.append(f"{100 * r['high_x']:+.2g}" if r["family"] in _SIGNED
-                             else f"{100 * r['high_x']:.2g}")
-            labels.append(f"{fam}\n({' / '.join(parts)} %c)")
-        ax.set_yticks(y)
-        ax.set_yticklabels(labels, fontsize=8)
-        ax.axvline(0, color="#333333", lw=0.9)
-        lim = max(1.0, max(r["span"] for r in rows) * 1.7)
+            bars = [(r["low"], r["low_x"]), (r["high"], r["high_x"])]
+            bars = [(v, x) for v, x in bars if x is not None and np.isfinite(v)]
+            h = 0.34 if len(bars) == 2 else 0.5
+            for k, (v, x) in enumerate(bars):
+                yc = i + (h / 2 + 0.02 if k == 0 and len(bars) == 2 else
+                          -(h / 2 + 0.02) if len(bars) == 2 else 0.0)
+                ax.barh(yc, v, height=h, color=c_bad if v < 0 else c_good,
+                        edgecolor="none", zorder=3)
+                lvl = (f"{100 * x:+.2g}" if r["family"] in _SIGNED else f"{100 * x:.2g}")
+                ax.annotate(f"{v:+.1f}% ({lvl}%c)", (v, yc), xytext=(3 if v >= 0 else -3, 0),
+                            textcoords="offset points", va="center",
+                            ha="left" if v >= 0 else "right", fontsize=7)
+        ax.set_yticks(np.arange(len(rows)))
+        ax.set_yticklabels([_FAMILY_SHORT.get(r["family"], r["family"]) for r in rows], fontsize=9)
+        ax.axvline(0, color="#333333", lw=0.9, zorder=4)
+        lim = max(1.0, span * 2.6)
+        noise = float(getattr(result, "noise_percent", {}).get(key, 0.0) or 0.0)
+        if noise > 0:
+            ax.axvspan(-noise, noise, color="#888888", alpha=0.25, lw=0, zorder=1)
+            lim = max(lim, 1.4 * noise)
         ax.set_xlim(-lim, lim)
-        ax.set_xlabel(f"Δ {name} [%]  (negativo = piora)")
+        ax.set_ylim(-0.6, len(rows) - 0.4)
+        ax.set_xlabel(f"Δ {name} [%]")
         ax.set_title(name, fontsize=10)
         ax.grid(axis="x", alpha=0.25)
-    from matplotlib.patches import Patch
-    fig.legend(handles=[Patch(color=c_low, label="nível − (abaixo do nominal)"),
-                        Patch(color=c_high, label="nível + / maior nível simulado")],
-               loc="outside lower center", ncol=2, fontsize=8, frameon=False)
-    fig.suptitle(f"{result.profile}: tornado, um defeito por vez, do mais ao menos influente "
-                 "(média das realizações)", fontsize=10)
+        ax.grid(axis="y", visible=False)
+        ax.text(0.01, 0.01, "← piora", transform=ax.transAxes, fontsize=8, color=c_bad,
+                va="bottom")
+        ax.text(0.99, 0.01, "melhora →", transform=ax.transAxes, fontsize=8, color=c_good,
+                va="bottom", ha="right")
+    handles = [Patch(color=c_bad, label="piora"), Patch(color=c_good, label="melhora")]
+    if getattr(result, "noise_percent", None):
+        handles.append(Patch(color="#888888", alpha=0.35, label="ruído numérico do XFOIL"))
+    fig.legend(handles=handles, loc="outside lower center", ncol=3, fontsize=8, frameon=False)
+    fig.suptitle(f"{result.profile}: um defeito por vez, do mais ao menos influente "
+                 "(entre parênteses, o nível do defeito)", fontsize=11)
     _finish(fig)
     return fig
 
@@ -1400,6 +1451,7 @@ def plot_normal_error(result: ProfileSensitivity, destination: Path | str,
 
 #: Métricas com requisito: (chave, rótulo, sentido) — ``>=`` mínimo, ``<=`` máximo.
 YIELD_METRICS = (("CLmax", "CLmax", ">="), ("CL_CDmax", "(CL/CD)max", ">="),
+                 ("payload_kg", "carga útil [kg]", ">="),
                  ("CDmin", "CDmin", "<="))
 
 
@@ -1458,10 +1510,13 @@ def build_yield_figure(result: ProfileSensitivity, requirements: Dict[str, float
     y = lot_yield(result, requirements)
     passed = y["passed"]
     base = result.baseline_metrics
-    fig = plt.figure(figsize=(13, 7.2))
-    outer = fig.add_gridspec(1, 2, wspace=0.28)
+    pairs = [("CLmax", "CLmax"), ("CL_CDmax", "(CL/CD)max")]
+    if np.isfinite(base.get("payload_kg", np.nan)):
+        pairs.append(("payload_kg", "carga útil [kg]"))
+    fig = plt.figure(figsize=(13 if len(pairs) == 2 else 15, 7.2))
+    outer = fig.add_gridspec(1, len(pairs), wspace=0.28)
     c_ok, c_bad, c_req = color(0), color(1), "#CC3311"
-    for k, (ykey, yname) in enumerate((("CLmax", "CLmax"), ("CL_CDmax", "(CL/CD)max"))):
+    for k, (ykey, yname) in enumerate(pairs):
         g = outer[k].subgridspec(2, 2, width_ratios=[4, 1], height_ratios=[1, 4],
                                  wspace=0.05, hspace=0.05)
         ax = fig.add_subplot(g[1, 0])
@@ -1509,3 +1564,147 @@ def plot_yield(result: ProfileSensitivity, requirements: Dict[str, float],
         return None
     fig = build_yield_figure(result, requirements)
     return save_figure(fig, Path(destination) / f"{stem or result.profile + '_aprovacao'}.png")
+
+
+
+# --------------------------------------------------------------------------- #
+# Sobol (sensibilidade global no lote)
+# --------------------------------------------------------------------------- #
+
+SOBOL_METRICS = (("CLmax", "CLmax"), ("CL_CDmax", "(CL/CD)max"), ("payload_kg", "carga útil"))
+
+
+def build_sobol_figure(result: ProfileSensitivity, metrics=SOBOL_METRICS):
+    """Quanto da variação de cada métrica no lote vem de cada defeito."""
+    from construction.global_sensitivity import sobol_indices
+    from construction.simulator import LOT_PARAM_LABELS
+
+    apply_style()
+    data = [(k, n, sobol_indices(result, k)) for k, n in metrics]
+    data = [t for t in data if t[2] is not None]
+    if not data:
+        fig, ax = plt.subplots(figsize=(10, 4))
+        ax.text(0.5, 0.5, "Sobol precisa do lote (Monte Carlo ligado, 20 ou mais amostras).",
+                ha="center", va="center", transform=ax.transAxes)
+        ax.axis("off")
+        return fig
+    fig, axes = plt.subplots(1, len(data), figsize=(4.3 * len(data), 6.4), sharey=False)
+    axes = np.atleast_1d(axes)
+    for ax, (key, name, d) in zip(axes, data):
+        order = np.argsort(d["ST"])
+        labels = [LOT_PARAM_LABELS.get(d["names"][i], d["names"][i]) for i in order]
+        y = np.arange(len(order))
+        weak = d["q2"] < 0.5
+        s1 = np.minimum(d["S1"], d["ST"])  # S1 > ST só aparece por erro de estimativa
+        ax.barh(y, 100 * d["ST"][order], color=color(5), height=0.7, label="total (com interações)",
+                alpha=0.45 if weak else 1.0, hatch="//" if weak else None)
+        ax.barh(y, 100 * s1[order], color=color(0), height=0.42, label="sozinho",
+                alpha=0.45 if weak else 1.0)
+        for yi, i in zip(y, order):
+            ax.annotate(f"{100 * d['ST'][i]:.0f}%", (100 * d["ST"][i], yi), xytext=(3, 0),
+                        textcoords="offset points", va="center", fontsize=7)
+        ax.set_yticks(y)
+        ax.set_yticklabels(labels, fontsize=8)
+        ax.set_xlim(0, 110)
+        ax.set_xlabel("parcela da variação [%]")
+        q2 = d["q2"]
+        warn = "" if q2 >= 0.5 else "  ⚠ pouco confiável"
+        ax.set_title(f"{name}  (Q² = {q2:.2f}, n = {d['n']}){warn}", fontsize=10,
+                     **({"color": "#B00000"} if q2 < 0.5 else {}))
+        ax.grid(axis="x", alpha=0.25)
+    h, l = axes[0].get_legend_handles_labels()
+    fig.legend(h, l, loc="outside lower center", ncol=2, fontsize=8, frameon=False)
+    fig.suptitle(f"{result.profile}: de onde vem a variação no lote (índices de Sobol; "
+                 "todos os defeitos variando juntos)", fontsize=11)
+    _finish(fig)
+    return fig
+
+
+def plot_sobol(result: ProfileSensitivity, destination: Path | str,
+               stem: Optional[str] = None) -> Optional[Path]:
+    if not result.lot:
+        return None
+    fig = build_sobol_figure(result)
+    return save_figure(fig, Path(destination) / f"{stem or result.profile + '_sobol'}.png")
+
+
+# --------------------------------------------------------------------------- #
+# Vários Reynolds
+# --------------------------------------------------------------------------- #
+
+REYNOLDS_METRICS = (("CLmax", "CLmax"), ("CL_CDmax", "(CL/CD)max"), ("payload_kg", "carga útil"))
+
+
+def reynolds_matrix(result: ProfileSensitivity, metric: str):
+    """``(famílias, reynolds, matriz % orientada)`` incluindo o Reynolds nominal."""
+    from construction.simulator import defect_intensity
+
+    nominal = float(result.outcomes[0].polar.metadata.get("reynolds", np.nan)) if result.outcomes else np.nan
+    best: Dict[str, object] = {}
+    for o in result.outcomes:
+        if not o.ok or o.case.realization or o.case.family == "baseline":
+            continue
+        fam = o.case.family
+        cur = best.get(fam)
+        if fam == "combined" or cur is None or defect_intensity(o.case) > defect_intensity(cur.case):
+            best[fam] = o
+    res = sorted(result.by_reynolds)
+    cols = sorted(set([nominal] + res)) if np.isfinite(nominal) else res
+    fams = [f for f in list(_FAMILY_ORDER) + ["combined"]
+            if f in best or any(f in result.by_reynolds[r] for r in res)]
+    M = np.full((len(fams), len(cols)), np.nan)
+    for i, f in enumerate(fams):
+        for j, re in enumerate(cols):
+            if np.isfinite(nominal) and abs(re - nominal) < 1:
+                if f in best:
+                    M[i, j] = best[f].percent.get(metric, np.nan)
+            else:
+                M[i, j] = (result.by_reynolds.get(re, {}).get(f) or {}).get(metric, np.nan)
+    return fams, cols, M
+
+
+def build_reynolds_figure(result: ProfileSensitivity, metrics=REYNOLDS_METRICS):
+    """Efeito do maior nível de cada defeito em cada Reynolds (mapa de calor)."""
+    from matplotlib.colors import TwoSlopeNorm
+
+    apply_style()
+    if not result.by_reynolds:
+        fig, ax = plt.subplots(figsize=(10, 4))
+        ax.text(0.5, 0.5, "Sem Reynolds extras (construction.extra_reynolds).", ha="center",
+                va="center", transform=ax.transAxes)
+        ax.axis("off")
+        return fig
+    use = [(k, n) for k, n in metrics if np.any(np.isfinite(reynolds_matrix(result, k)[2]))]
+    fig, axes = plt.subplots(1, len(use), figsize=(4.4 * len(use), 6.2))
+    axes = np.atleast_1d(axes)
+    for ax, (key, name) in zip(axes, use):
+        fams, cols, M = reynolds_matrix(result, key)
+        lim = float(np.nanmax(np.abs(M))) if np.any(np.isfinite(M)) else 1.0
+        lim = max(lim, 1.0)
+        ax.imshow(np.ma.masked_invalid(M), cmap="PuOr", norm=TwoSlopeNorm(0, -lim, lim),
+                  aspect="auto")
+        for i in range(M.shape[0]):
+            for j in range(M.shape[1]):
+                v = M[i, j]
+                ax.text(j, i, "—" if not np.isfinite(v) else f"{v:+.1f}", ha="center",
+                        va="center", fontsize=8,
+                        color="white" if np.isfinite(v) and abs(v) > 0.6 * lim else "#111111")
+        ax.set_xticks(range(len(cols)))
+        ax.set_xticklabels([f"{c / 1e3:.0f} mil" for c in cols], fontsize=8)
+        ax.set_yticks(range(len(fams)))
+        ax.set_yticklabels([_FAMILY_SHORT.get(f, f) for f in fams], fontsize=8)
+        ax.set_xlabel("Reynolds")
+        ax.set_title(f"Δ {name} [%]", fontsize=10)
+        ax.grid(False)
+    fig.suptitle(f"{result.profile}: o mesmo defeito em cada Reynolds (maior nível simulado; "
+                 "negativo = piora)", fontsize=11)
+    _finish(fig)
+    return fig
+
+
+def plot_reynolds(result: ProfileSensitivity, destination: Path | str,
+                  stem: Optional[str] = None) -> Optional[Path]:
+    if not result.by_reynolds:
+        return None
+    fig = build_reynolds_figure(result)
+    return save_figure(fig, Path(destination) / f"{stem or result.profile + '_reynolds'}.png")

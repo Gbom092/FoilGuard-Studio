@@ -49,6 +49,8 @@ from plots.sensitivity_plots import (
     plot_chordwise_map,
     plot_normal_error,
     plot_yield,
+    plot_sobol,
+    plot_reynolds,
     lot_requirements,
     lot_yield,
     tornado_rows,
@@ -61,7 +63,7 @@ logger = get_logger(__name__)
 
 #: Métricas exibidas nas tabelas de degradação.
 REPORT_METRICS = (
-    "CLmax", "CLref", "CDref", "CDmax", "CMref", "CMmin", "alpha_stall", "CL_CDref",
+    "CLmax", "CLref", "CDref", "CDmax", "CMref", "CMmin", "alpha_stall", "CL_CDref", "payload_kg",
 )
 
 
@@ -135,7 +137,8 @@ def run_sensitivity(
     )
 
     simulator = ConstructionSensitivitySimulator(
-        config, context.runner, progress=reporter.progress
+        config, context.runner, progress=reporter.progress,
+        payload_fn=_payload_function(context),
     )
 
     for position, airfoil in enumerate(airfoils, start=1):
@@ -209,6 +212,28 @@ def run_sensitivity(
     return outcome
 
 
+def _payload_function(context: RunContext):
+    """``(polar, métricas) -> carga útil [kg]`` com a aeronave e a missão do módulo 4."""
+    if not context.config.construction.payload_metric:
+        return None
+    try:
+        from performance.atmosphere import isa_conditions
+        from performance.propulsion import build_thrust_model
+        from pipelines.mission import _evaluate_profile
+
+        perf = context.config.performance
+        _, _, density = isa_conditions(perf.mission.altitude_m, perf.mission.temperature_offset_c)
+        thrust = build_thrust_model(perf.propulsion, base_dir=context.workspace.root, density=density)
+    except Exception as exc:  # noqa: BLE001 - sem aeronave configurada: segue sem a métrica
+        context.reporter.message(f"Carga útil desligada na sensibilidade: {exc}")
+        return None
+
+    def payload(polar, metrics) -> float:
+        return float(_evaluate_profile(polar, metrics, perf, thrust, density).payload_kg)
+
+    return payload
+
+
 def _export_profile_outputs(
     context: RunContext,
     result: ProfileSensitivity,
@@ -249,6 +274,8 @@ def _export_profile_outputs(
                           stem=f"{stem}_erro_normal")
         plot_yield(result, lot_requirements(result, cfg.yield_loss_percent, cfg.requirements),
                    plots_dir, f"{stem}_aprovacao")
+        plot_sobol(result, plots_dir, f"{stem}_sobol")
+        plot_reynolds(result, plots_dir, f"{stem}_reynolds")
 
 
 def _lot_rows(results: Sequence[ProfileSensitivity], cfg) -> List[Dict[str, object]]:
@@ -381,6 +408,16 @@ def build_sensitivity_report(
             "Amostras do lote": (
                 construction.monte_carlo.lot_samples if construction.monte_carlo.enabled else 0
             ),
+            "Transição pela rugosidade": (
+                f"crítica, Re_k > {construction.roughness.critical_reynolds:g}"
+                if construction.roughness.transition_model == "critical" else "empírica"
+            ),
+            "Carga útil (módulo 4) em cada caso": construction.payload_metric,
+            "Ruído numérico do XFOIL medido": construction.noise_check,
+            "Reynolds extras": (", ".join(f"{r:g}" for r in construction.extra_reynolds)
+                                or "nenhum"),
+            "Distribuições medidas no lote": (", ".join(construction.monte_carlo.distributions)
+                                              or "nenhuma (faixa uniforme)"),
             "Inclui caso combinado": construction.include_combined,
             "Agregação": "pior caso" if construction.aggregate_worst_case else "média",
         },
@@ -596,6 +633,26 @@ def build_sensitivity_report(
 def _report_new_sections(inner: ReportBuilder, result: ProfileSensitivity, plots_dir: Path,
                          stem: str, cfg) -> None:
     """Envoltória, tornado, mapa ao longo da corda, erro normal e aprovação."""
+    rough = [o for o in result.outcomes if o.case.family == "roughness"]
+    if rough:
+        inner.heading("Transição causada pela rugosidade", 3)
+        if result.roughness_model == "critical":
+            inner.paragraph(
+                "Modelo de rugosidade crítica: a camada limite do perfil liso é calculada pelo "
+                "XFOIL no meio do intervalo de referência de α, e a transição ocorre no primeiro "
+                f"ponto em que Re_k = u_k·k/ν passa de {cfg.roughness.critical_reynolds:g} "
+                "(u_k: velocidade na altura da rugosidade, perfil laminar de Pohlhausen). "
+                "\"1.0\": a rugosidade não antecipa a transição e só a forma geométrica "
+                "da rugosidade age.")
+        else:
+            inner.paragraph("Modelo empírico de transição (exponencial em k/c).")
+        chord = float(cfg.waviness.chord_mm or 0.0)
+        inner.table([{
+            "k [%c]": round(100 * float(o.case.parameters.get("k", float("nan"))), 4),
+            **({"k [mm]": round(chord * float(o.case.parameters.get("k", 0)), 3)} if chord > 0 else {}),
+            "transição extradorso [x/c]": o.case.parameters.get("xtr_top"),
+            "transição intradorso [x/c]": o.case.parameters.get("xtr_bottom"),
+        } for o in rough])
     if (plots_dir / f"{stem}_envoltoria.png").is_file():
         inner.heading("Impacto no voo: envoltória das polares", 3)
         inner.paragraph(
@@ -623,6 +680,34 @@ def _report_new_sections(inner: ReportBuilder, result: ProfileSensitivity, plots
                              "nível + [%c]": 100 * r["high_x"] if r["high_x"] is not None else None,
                              "Δ no nível + [%]": r["high"]})
         inner.table(rows)
+        if result.noise_percent:
+            inner.paragraph(
+                "Faixa cinza no tornado: ruído numérico do XFOIL, a maior variação de cada "
+                "métrica do perfil sem defeito só por mudar o painelamento (±30 painéis e a "
+                "razão de densidade BF/BA). Efeitos dentro dela não se distinguem do ruído.")
+            inner.table([{"métrica": k, "ruído numérico [%]": round(v, 3)}
+                         for k, v in sorted(result.noise_percent.items())
+                         if k in ("CLmax", "CLref", "CDmin", "CDref", "CL_CDmax", "CL_CDref",
+                                  "alpha_stall", "CMref", "payload_kg")])
+    if (plots_dir / f"{stem}_sobol.png").is_file():
+        from construction.global_sensitivity import sobol_table
+
+        inner.heading("Sensibilidade global no lote (Sobol)", 3)
+        inner.paragraph(
+            "Com todos os defeitos variando juntos, quanto da variação de cada métrica vem de "
+            "cada defeito. Barra escura: o defeito sozinho (S1); clara: incluindo as interações "
+            "com os outros (ST). ST bem maior que S1 indica que o defeito pesa em combinação. "
+            "Os índices vêm de um modelo substituto quadrático ajustado ao lote; Q² é a "
+            "qualidade dele na validação cruzada (abaixo de 0,5, aumente as amostras do lote).")
+        inner.image(plots_dir / f"{stem}_sobol.png", "Índices de Sobol")
+        inner.table(sobol_table(result, ["CLmax", "CL_CDmax", "payload_kg"]))
+    if (plots_dir / f"{stem}_reynolds.png").is_file():
+        inner.heading("O mesmo defeito em outros Reynolds", 3)
+        inner.paragraph(
+            "Maior nível de cada defeito recalculado em cada Reynolds (a transição da "
+            "rugosidade é recalculada também). Um defeito inofensivo em cruzeiro pode pesar "
+            "na decolagem, em Reynolds mais baixo.")
+        inner.image(plots_dir / f"{stem}_reynolds.png", "Efeito por Reynolds")
     if (plots_dir / f"{stem}_mapa_corda.png").is_file():
         inner.heading("Zonas críticas ao longo da corda", 3)
         inner.paragraph(

@@ -110,6 +110,7 @@ METRIC_SENSE: Dict[str, int] = {
     "CMref": +1,
     "CMmin": +1,
     "CMmean": +1,
+    "payload_kg": +1,
 }
 
 #: Piso do denominador da variação relativa. Métricas que podem estar perto de
@@ -122,6 +123,7 @@ METRIC_FLOOR: Dict[str, float] = {
     "CMmean": 0.05,
     "CLref": 0.10,
     "CLmean": 0.10,
+    "payload_kg": 1.0,
 }
 
 #: Parâmetro que mede a intensidade de cada família de defeito (fração da corda).
@@ -252,6 +254,13 @@ class ProfileSensitivity:
     lot: List["DefectOutcome"] = field(default_factory=list)
     #: Calombo varrido ao longo da corda (mapa de zonas críticas).
     chordwise: List["DefectOutcome"] = field(default_factory=list)
+    #: Modelo de transição da rugosidade usado (``critical`` ou ``empirical``).
+    roughness_model: str = ""
+    #: Ruído numérico: maior variação [%] de cada métrica do perfil ideal só
+    #: por mudar o painelamento do XFOIL.
+    noise_percent: Dict[str, float] = field(default_factory=dict)
+    #: Reynolds adicionais: ``{Re: {"baseline": métricas, "<família>": % por métrica}}``.
+    by_reynolds: Dict[float, Dict[str, Dict[str, float]]] = field(default_factory=dict)
 
     @property
     def robustness(self) -> float:
@@ -289,6 +298,7 @@ def generate_defect_cases(
     airfoil: Airfoil,
     config: ConstructionConfig,
     baseline_xtr: Tuple[float, float] = (1.0, 1.0),
+    transition=None,
 ) -> List[DefectCase]:
     """Gera todos os casos de defeito para um perfil.
 
@@ -310,7 +320,7 @@ def generate_defect_cases(
     ]
 
     rough_levels: List[RoughnessLevel] = roughness_levels(
-        config.roughness, baseline_xtr[0], baseline_xtr[1]
+        config.roughness, baseline_xtr[0], baseline_xtr[1], transition
     )
     for level in rough_levels:
         cases.append(
@@ -322,7 +332,8 @@ def generate_defect_cases(
                 ),
                 xtr_top=level.xtr_top,
                 xtr_bottom=level.xtr_bottom,
-                parameters={"k": level.k, "xtr_top": level.xtr_top},
+                parameters={"k": level.k, "xtr_top": level.xtr_top,
+                            "xtr_bottom": level.xtr_bottom},
             )
         )
 
@@ -600,6 +611,7 @@ def generate_lot_cases(
     airfoil: Airfoil,
     config: ConstructionConfig,
     baseline_xtr: Tuple[float, float] = (1.0, 1.0),
+    transition=None,
 ) -> List[DefectCase]:
     """Amostras de um lote fabricado: todos os defeitos ao mesmo tempo.
 
@@ -621,7 +633,19 @@ def generate_lot_cases(
             if mc.sampling == "lhs" else [None] * n)
     cases: List[DefectCase] = []
     for i in range(n):
-        p = {k: ranges[k][0] + u[i, j] * (ranges[k][1] - ranges[k][0]) for j, k in enumerate(keys)}
+        p: Dict[str, float] = {}
+        for j, k in enumerate(keys):
+            dist = (mc.distributions or {}).get(k)
+            if dist and float(dist.get("std", 0)) > 0:
+                from scipy.stats import norm
+
+                v = float(dist.get("mean", 0.0)) + float(dist["std"]) * float(
+                    norm.ppf(min(max(u[i, j], 1e-6), 1 - 1e-6)))
+                if ranges[k][0] >= 0:
+                    v = max(v, 0.0)  # defeitos sem sinal não ficam negativos
+                p[k] = v
+            else:
+                p[k] = ranges[k][0] + u[i, j] * (ranges[k][1] - ranges[k][0])
         cur = airfoil
         if p.get("thickness_delta"):
             cur = apply_thickness_error(cur, p["thickness_delta"])
@@ -645,8 +669,11 @@ def generate_lot_cases(
         if p.get("roughness_k"):
             cur = apply_roughness(cur, p["roughness_k"], config.roughness, "")
             if config.roughness.force_transition:
-                xtr_top = transition_position(p["roughness_k"], config.roughness, baseline_xtr[0])
-                xtr_bottom = transition_position(p["roughness_k"], config.roughness, baseline_xtr[1])
+                if transition is not None:
+                    xtr_top, xtr_bottom = transition(p["roughness_k"])
+                else:
+                    xtr_top = transition_position(p["roughness_k"], config.roughness, baseline_xtr[0])
+                    xtr_bottom = transition_position(p["roughness_k"], config.roughness, baseline_xtr[1])
         label = f"lot_s{i:03d}"
         cases.append(DefectCase(
             label=label, family="lot", realization=i,
@@ -838,10 +865,13 @@ class ConstructionSensitivitySimulator:
         config: AppConfig,
         runner: XfoilRunner,
         progress: Optional[Callable[[int, int, str, str], None]] = None,
+        payload_fn: Optional[Callable[[Polar, Dict[str, float]], float]] = None,
     ) -> None:
         self.config = config
         self.runner = runner
         self.progress = progress
+        #: ``(polar, métricas) -> carga útil [kg]``; ``None`` desliga a métrica.
+        self.payload_fn = payload_fn
 
     def analyze_profile(self, airfoil: Airfoil) -> ProfileSensitivity:
         """Analisa um perfil com todos os casos de defeito configurados.
@@ -855,8 +885,9 @@ class ConstructionSensitivitySimulator:
         """
         construction = self.config.construction
         baseline_xtr = (self.config.xfoil.xtr_top, self.config.xfoil.xtr_bottom)
-        cases = generate_defect_cases(airfoil, construction, baseline_xtr)
-        lot_cases = generate_lot_cases(airfoil, construction, baseline_xtr)
+        transition = self._transition_model(airfoil, baseline_xtr)
+        cases = generate_defect_cases(airfoil, construction, baseline_xtr, transition)
+        lot_cases = generate_lot_cases(airfoil, construction, baseline_xtr, transition)
         chord_cases = generate_chordwise_cases(airfoil, construction)
         all_cases = cases + lot_cases + chord_cases
 
@@ -872,6 +903,23 @@ class ConstructionSensitivitySimulator:
             )
             for case in all_cases
         ]
+        noise_labels = []
+        if construction.noise_check:
+            from dataclasses import replace as _replace
+
+            xf = self.config.xfoil
+            for tag, cfg in (
+                ("noise_pmenos", _replace(xf, panels=max(int(xf.panels) - 30, 60))),
+                ("noise_pmais", _replace(xf, panels=int(xf.panels) + 30)),
+                ("noise_razao", _replace(xf, te_le_density_ratio=float(xf.te_le_density_ratio) * 0.85)),
+            ):
+                label = f"{airfoil.name}__{tag}"
+                noise_labels.append(label)
+                requests.append(AnalysisRequest(airfoil=airfoil, xfoil=cfg,
+                                                analysis=self.config.analysis,
+                                                label=label, tag="sensitivity:noise"))
+        re_cases = self._reynolds_requests(airfoil, cases, baseline_xtr)
+        requests += [r for _, _, r in re_cases]
 
         polars = self.runner.run_batch(
             requests,
@@ -892,9 +940,11 @@ class ConstructionSensitivitySimulator:
             )
 
         baseline_metrics = compute_metrics(baseline_polar, self.config.analysis)
+        self._add_payload(baseline_polar, baseline_metrics)
         result = ProfileSensitivity(
             profile=airfoil.name, baseline_metrics=baseline_metrics
         )
+        result.roughness_model = getattr(transition, "model", "")
 
         for case in cases:
             polar = polars.get(f"{airfoil.name}__{case.label}")
@@ -908,6 +958,7 @@ class ConstructionSensitivitySimulator:
                 continue
 
             metrics = compute_metrics(polar, self.config.analysis)
+            self._add_payload(polar, metrics)
             degradation, deltas, percent = compute_degradation(
                 baseline_metrics, metrics
             )
@@ -938,10 +989,15 @@ class ConstructionSensitivitySimulator:
                     result.failed_cases.append(case.label)
                     target.append(DefectOutcome(case=case, polar=failed_polar))
                     continue
+                if case.family == "lot":
+                    self._add_payload(polar, metrics)
                 degradation, deltas, percent = compute_degradation(baseline_metrics, metrics)
                 target.append(DefectOutcome(case=case, polar=polar, metrics=metrics,
                                             degradation=degradation, deltas=deltas,
                                             percent=percent))
+
+        result.noise_percent = self._noise(polars, noise_labels, baseline_metrics)
+        result.by_reynolds = self._reynolds_results(polars, re_cases)
 
         index, by_family, per_metric, dispersion = aggregate_sensitivity(
             result.outcomes,
@@ -965,6 +1021,127 @@ class ConstructionSensitivitySimulator:
             len(result.failed_cases),
         )
         return result
+
+    def _add_payload(self, polar: Polar, metrics: Dict[str, float]) -> None:
+        if self.payload_fn is None or not self.config.construction.payload_metric:
+            return
+        try:
+            metrics["payload_kg"] = float(self.payload_fn(polar, metrics))
+        except Exception as exc:  # noqa: BLE001 - desempenho é complemento
+            logger.debug("Carga útil não calculada para %s: %s", polar.name, exc)
+
+    def _noise(self, polars, labels, baseline_metrics) -> Dict[str, float]:
+        """Maior variação [%] de cada métrica só por mudar o painelamento."""
+        spread: Dict[str, float] = {}
+        for label in labels:
+            polar = polars.get(label)
+            if polar is None or polar.status == "failed":
+                continue
+            try:
+                m = compute_metrics(polar, self.config.analysis)
+            except Exception:  # noqa: BLE001
+                continue
+            self._add_payload(polar, m)
+            _, _, pc = compute_degradation(baseline_metrics, m)
+            for k, v in pc.items():
+                if math.isfinite(v):
+                    spread[k] = max(spread.get(k, 0.0), abs(v))
+        return spread
+
+    def _reynolds_requests(self, airfoil: Airfoil, cases, baseline_xtr):
+        """Pedidos dos Reynolds extras: ideal, maior nível de cada família, combinado."""
+        from dataclasses import replace as _replace
+
+        from construction.roughness import make_transition_fn
+
+        extra = [float(r) for r in (self.config.construction.extra_reynolds or [])
+                 if float(r) > 0 and abs(float(r) - self.config.xfoil.reynolds) > 1]
+        if not extra:
+            return []
+        chosen: Dict[str, DefectCase] = {}
+        for c in cases:
+            if c.realization:
+                continue
+            if c.family in ("baseline", "combined"):
+                chosen[c.family] = c
+            elif c.family in INTENSITY_KEY:
+                cur = chosen.get(c.family)
+                if cur is None or defect_intensity(c) > defect_intensity(cur):
+                    chosen[c.family] = c
+        out = []
+        rc = self.config.construction.roughness
+        for re in extra:
+            xf = _replace(self.config.xfoil, reynolds=re)
+            # A transição da rugosidade depende do Reynolds: recalculada.
+            bl = None
+            if rc.enabled and rc.transition_model == "critical" and hasattr(self.runner, "boundary_layer"):
+                an = self.config.analysis
+                bl = self.runner.boundary_layer(airfoil, xf, 0.5 * (an.alpha_ref_min + an.alpha_ref_max))
+            tfn = make_transition_fn(rc, bl, re, baseline_xtr)
+            for fam, c in chosen.items():
+                xt, xb = c.xtr_top, c.xtr_bottom
+                k = c.parameters.get("k", c.parameters.get("roughness_k"))
+                if k and xt is not None:
+                    xt, xb = tfn(float(k))
+                out.append((re, fam, AnalysisRequest(
+                    airfoil=c.airfoil, xfoil=xf, analysis=self.config.analysis,
+                    xtr_top=xt, xtr_bottom=xb,
+                    label=f"{airfoil.name}__Re{int(re)}__{c.label}", tag="sensitivity:reynolds")))
+        return out
+
+    def _reynolds_results(self, polars, re_cases):
+        out: Dict[float, Dict[str, Dict[str, float]]] = {}
+        base: Dict[float, Dict[str, float]] = {}
+        for re, fam, req in re_cases:
+            if fam != "baseline":
+                continue
+            polar = polars.get(req.label)
+            if polar is not None and polar.status != "failed":
+                try:
+                    base[re] = compute_metrics(polar, self.config.analysis)
+                    self._add_payload(polar, base[re])
+                except Exception:  # noqa: BLE001
+                    pass
+        for re, fam, req in re_cases:
+            if re not in base:
+                continue
+            out.setdefault(re, {"baseline": base[re]})
+            if fam == "baseline":
+                continue
+            polar = polars.get(req.label)
+            if polar is None or polar.status == "failed":
+                out[re][fam] = {}
+                continue
+            try:
+                m = compute_metrics(polar, self.config.analysis)
+            except Exception:  # noqa: BLE001
+                out[re][fam] = {}
+                continue
+            self._add_payload(polar, m)
+            out[re][fam] = compute_degradation(base[re], m)[2]
+        return out
+
+    def _transition_model(self, airfoil: Airfoil, baseline_xtr):
+        """Modelo de transição da rugosidade para este perfil.
+
+        No modelo crítico, a camada limite do perfil liso é calculada uma vez,
+        no meio do intervalo de referência de α, e a transição de cada altura
+        de rugosidade sai do critério de Re_k.
+        """
+        from construction.roughness import make_transition_fn
+
+        rc = self.config.construction.roughness
+        bl = None
+        self.last_bl = None
+        if rc.enabled and rc.transition_model == "critical" and hasattr(self.runner, "boundary_layer"):
+            an = self.config.analysis
+            alpha = 0.5 * (an.alpha_ref_min + an.alpha_ref_max)
+            bl = self.runner.boundary_layer(airfoil, self.config.xfoil, alpha)
+            if bl is None:
+                logger.warning("%s: camada limite não convergiu em α = %.1f°; rugosidade "
+                               "pelo modelo empírico.", airfoil.name, alpha)
+            self.last_bl = (bl, alpha)
+        return make_transition_fn(rc, bl, self.config.xfoil.reynolds, baseline_xtr)
 
     def analyze_batch(self, airfoils: Sequence[Airfoil]) -> List[ProfileSensitivity]:
         """Analisa vários perfis, isolando falhas individuais."""

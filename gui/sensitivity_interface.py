@@ -54,11 +54,20 @@ class SensitivityTab(BaseTab):
             text="Antecipar a transição laminar-turbulenta (efeito dominante)",
             variable=self.force_transition,
         ).grid(row=3, column=0, columnspan=2, sticky="w", **PADDING)
+        self.rough_model = tk.StringVar(value="crítico (Re_k)")
+        ttk.Combobox(rough_box, textvariable=self.rough_model,
+                     values=["crítico (Re_k)", "empírico"], state="readonly",
+                     width=16).grid(row=5, column=0, sticky="w", **PADDING)
+        self.rek_crit = LabeledEntry(
+            rough_box, "Re_k crítico", 600.0, "float", width=10,
+            tooltip="Transição quando u_k·k/ν passa deste valor (rugosidade distribuída: ~600).")
+        self.rek_crit.grid(row=5, column=1, sticky="ew")
         ttk.Label(
             rough_box,
             text="A rugosidade é modelada de duas formas: ruído geométrico na superfície "
-                 "e deslocamento da transição para montante. Em baixo Reynolds o segundo "
-                 "mecanismo domina o aumento de arrasto.",
+                 "e deslocamento da transição. No modelo crítico, a transição sai da camada "
+                 "limite calculada pelo XFOIL: ocorre onde Re_k = u_k·k/ν passa do valor "
+                 "crítico. Em baixo Reynolds esse mecanismo domina o aumento de arrasto.",
             foreground="#666666", font=("", 8), wraplength=520, justify="left",
         ).grid(row=4, column=0, columnspan=2, sticky="w", padx=6)
         rough_box.columnconfigure(0, weight=1)
@@ -310,6 +319,31 @@ class SensitivityTab(BaseTab):
         cw_box.columnconfigure(0, weight=1)
         cw_box.columnconfigure(1, weight=1)
 
+        # --- confiabilidade e voo ---------------------------------------------- #
+        rel_box = ttk.LabelFrame(parent, text="Confiabilidade e efeito no voo")
+        rel_box.pack(fill="x", padx=6, pady=6)
+        self.payload_on = tk.BooleanVar(value=True)
+        ttk.Checkbutton(rel_box, text="Calcular a carga útil (módulo 4) de cada caso e do lote",
+                        variable=self.payload_on).grid(row=0, column=0, columnspan=2,
+                                                       sticky="w", **PADDING)
+        self.noise_on = tk.BooleanVar(value=True)
+        ttk.Checkbutton(rel_box, text="Medir o ruído numérico do XFOIL (3 polares a mais)",
+                        variable=self.noise_on).grid(row=1, column=0, columnspan=2,
+                                                     sticky="w", **PADDING)
+        ttk.Label(rel_box, text="Reynolds extras (ex.: decolagem), separados por vírgula:").grid(
+            row=2, column=0, columnspan=2, sticky="w", **PADDING)
+        self.extra_re = tk.StringVar(value="")
+        ttk.Entry(rel_box, textvariable=self.extra_re).grid(row=3, column=0, columnspan=2,
+                                                            sticky="ew", **PADDING)
+        ttk.Label(rel_box,
+                  text="A carga útil usa a aeronave e a missão da aba 4. Cada Reynolds extra "
+                       "recalcula o perfil ideal, o maior nível de cada defeito e o combinado. "
+                       "Distribuições medidas dos defeitos vão em "
+                       "construction.monte_carlo.distributions no arquivo de configuração.",
+                  foreground="#666666", font=("", 8), wraplength=520, justify="left").grid(
+            row=4, column=0, columnspan=2, sticky="w", padx=6)
+        rel_box.columnconfigure(0, weight=1)
+
         # --- índice de sensibilidade ------------------------------------------- #
         index_box = ttk.LabelFrame(parent, text="Índice de sensibilidade")
         index_box.pack(fill="x", padx=6, pady=6)
@@ -416,6 +450,12 @@ class SensitivityTab(BaseTab):
         self.gap_values.set(", ".join(f"{g:g}" for g in construction.trailing_gap.gaps))
         self.gap_ramp.set(construction.trailing_gap.ramp_length)
 
+        self.rough_model.set("crítico (Re_k)" if construction.roughness.transition_model == "critical"
+                             else "empírico")
+        self.rek_crit.set(construction.roughness.critical_reynolds)
+        self.payload_on.set(construction.payload_metric)
+        self.noise_on.set(construction.noise_check)
+        self.extra_re.set(", ".join(f"{r:g}" for r in construction.extra_reynolds))
         self.mc_enabled.set(construction.monte_carlo.enabled)
         self.mc_n.set(construction.monte_carlo.n_realizations)
         self.mc_lot.set(construction.monte_carlo.lot_samples)
@@ -502,6 +542,13 @@ class SensitivityTab(BaseTab):
         construction.monte_carlo.n_realizations = max(
             1, self.mc_n.get(construction.monte_carlo.n_realizations)
         )
+        construction.roughness.transition_model = (
+            "critical" if self.rough_model.get().startswith("crítico") else "empirical")
+        construction.roughness.critical_reynolds = self.rek_crit.get(
+            construction.roughness.critical_reynolds)
+        construction.payload_metric = bool(self.payload_on.get())
+        construction.noise_check = bool(self.noise_on.get())
+        construction.extra_reynolds = [r for r in _parse_list(self.extra_re.get(), []) if r > 0]
         construction.monte_carlo.lot_samples = max(
             0, self.mc_lot.get(construction.monte_carlo.lot_samples)
         )
@@ -714,6 +761,10 @@ _PAGES = (
     ("Visão geral", "tornado", "Quais defeitos mais pesam",
      "Um defeito por vez. Barra para a esquerda = piora. O de cima é onde vale mais a pena "
      "caprichar na fabricação."),
+    ("Visão geral", "sobol", "Peso de cada defeito no lote (Sobol)",
+     "Com todos os defeitos variando juntos, quanto da variação de cada métrica vem de cada "
+     "defeito (escuro: sozinho; claro: com as interações). Q² abaixo de 0,5 = pouco confiável: "
+     "aumente as amostras do lote."),
     ("Visão geral", "map", "Mapa das imperfeições",
      "Cada ponto é um caso de defeito. A cruz é o perfil sem defeito; quanto mais para baixo "
      "e para a esquerda, pior. O tamanho do ponto é a intensidade."),
@@ -724,6 +775,9 @@ _PAGES = (
      "Esquerda: CL × α do perfil ideal e do nível mais forte de cada defeito (▼ início do "
      "estol, ▲ CLmax). Direita: quanto cada defeito antecipa o estol e tira de CLmax; a faixa "
      "verde é a tolerância."),
+    ("Impacto no voo", "reynolds", "Outros Reynolds",
+     "O maior nível de cada defeito recalculado em cada Reynolds. Um defeito inofensivo em "
+     "cruzeiro pode pesar na decolagem."),
     ("Onde está o problema", "chordwise", "Zonas críticas ao longo da corda",
      "Um calombo pequeno é colocado em cada posição marcada. A cor diz quanto CL (em cima) e "
      "CD (embaixo) mudam em cada α: as regiões fortes pedem mais cuidado com a superfície."),
@@ -754,6 +808,8 @@ def _profile_plots_window(master: tk.Misc, result: Any, loss: float,
         "chordwise": bool(result.chordwise),
         "yield": bool(result.lot),
         "montecarlo": bool(sp.monte_carlo_groups(result)),
+        "sobol": len([o for o in result.lot if o.ok]) >= 8,
+        "reynolds": bool(getattr(result, "by_reynolds", None)),
     }
     builders = {
         "schematic": lambda: sp.build_defect_schematic(result),
@@ -764,6 +820,8 @@ def _profile_plots_window(master: tk.Misc, result: Any, loss: float,
         "chordwise": lambda: sp.build_chordwise_map(result),
         "response": lambda: sp.build_dose_response(result, allowed_loss=loss),
         "montecarlo": lambda: sp.build_monte_carlo_figure(result),
+        "sobol": lambda: sp.build_sobol_figure(result),
+        "reynolds": lambda: sp.build_reynolds_figure(result),
     }
 
     top = tk.Toplevel(master)
@@ -954,6 +1012,24 @@ def _tables_view(frame: ttk.Frame, result: Any, loss: float, stall_deg: float,
             "perda de CLmax.")
     keep = ("defeito", "intensidade [%c]", "Δα estol [°]", "ΔCLmax", "ΔCLmax [%]")
     _table(inner, [{k: r[k] for k in keep} for r in stall_table(result)], 220)
+
+    rough = [o for o in result.outcomes if o.case.family == "roughness"]
+    if rough:
+        section("Transição causada pela rugosidade",
+                "Modelo crítico (Re_k): 1.0 = a rugosidade não antecipa a transição."
+                if getattr(result, "roughness_model", "") == "critical" else "Modelo empírico.")
+        _table(inner, [{"k [%c]": round(100 * float(o.case.parameters.get("k", 0)), 4),
+                        "transição extradorso [x/c]": o.case.parameters.get("xtr_top"),
+                        "transição intradorso [x/c]": o.case.parameters.get("xtr_bottom")}
+                       for o in rough], 160)
+    noise = getattr(result, "noise_percent", {}) or {}
+    if noise:
+        section("Ruído numérico do XFOIL",
+                "Maior variação de cada métrica do perfil ideal só por mudar o painelamento. "
+                "Efeitos menores que isso não se distinguem do ruído (faixa cinza no tornado).")
+        _table(inner, [{"métrica": k, "ruído [%]": round(v, 3)} for k, v in sorted(noise.items())
+                       if k in ("CLmax", "CDmin", "CDref", "CL_CDmax", "CL_CDref", "alpha_stall",
+                                "CMref", "payload_kg")], 160)
 
 
 def _parse_list(text: str, fallback: List[float]) -> List[float]:

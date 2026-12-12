@@ -682,6 +682,57 @@ class XfoilRunner:
         return collector.get("out", ""), False
 
     # ------------------------------------------------------------------ #
+    def boundary_layer(self, airfoil, xfoil_cfg: XfoilConfig, alpha: float,
+                       iterations: int = 300) -> Optional[Dict[str, np.ndarray]]:
+        """Camada limite do perfil num ângulo (comando ``DUMP`` do XFOIL).
+
+        Transição livre (e^N). Chega ao ângulo em passos de 1° a partir de 0°
+        para convergir melhor.
+
+        Returns:
+            ``{"s", "x", "y", "ue", "dstar", "theta", "cf"}`` (sem a esteira),
+            ou ``None`` se não convergiu.
+        """
+        workdir = Path(tempfile.mkdtemp(prefix="xfoil_bl_"))
+        try:
+            airfoil.to_dat(workdir / "airfoil.dat", header=airfoil.name[:60])
+            lines = build_geometry_setup(xfoil_cfg, "airfoil.dat")
+            lines.append("OPER")
+            lines += build_solver_setup(xfoil_cfg, 1.0, 1.0)
+            lines += [f"VISC {xfoil_cfg.reynolds:.1f}", f"MACH {xfoil_cfg.mach:.4f}",
+                      f"ITER {int(iterations)}"]
+            steps = np.arange(0.0, float(alpha), 1.0 if alpha >= 0 else -1.0).tolist() + [float(alpha)]
+            lines += [f"ALFA {a:.3f}" for a in steps]
+            lines += ["DUMP bl.txt", "", "QUIT"]
+            self._run_process("\n".join(lines) + "\n", workdir)
+            path = workdir / "bl.txt"
+            if not path.is_file():
+                return None
+            rows = []
+            for line in path.read_text(errors="replace").splitlines():
+                parts = line.split()
+                if not parts or parts[0].startswith("#") or len(parts) < 7:
+                    continue
+                try:
+                    rows.append([float(v) for v in parts[:7]])
+                except ValueError:
+                    continue
+            if len(rows) < 20:
+                return None
+            arr = np.array(rows)
+            if not np.all(np.isfinite(arr)):
+                return None
+            keys = ("s", "x", "y", "ue", "dstar", "theta", "cf")
+            return {k: arr[:, i] for i, k in enumerate(keys)}
+        except XfoilCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - modelo físico é opcional
+            logger.debug("DUMP da camada limite falhou: %s", exc)
+            return None
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    # ------------------------------------------------------------------ #
     def _execute_once(
         self, request: AnalysisRequest, iterations: int, attempt: int
     ) -> Tuple[Optional[Polar], List[str]]:

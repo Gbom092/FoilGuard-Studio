@@ -435,7 +435,15 @@ def _construction_robustness(context: RunContext, result: SelectionResult) -> Di
         f"Robustez construtiva: {len(candidates)} perfil(is) com defeitos simulados "
         f"(agregação {'pelo pior caso' if config.construction.aggregate_worst_case else 'pela média'}).")
 
-    simulator = ConstructionSensitivitySimulator(config, context.runner, progress=reporter.progress)
+    # Só o índice interessa aqui: lote, mapa na corda, ruído e Reynolds extras
+    # ficam para a análise de sensibilidade completa (aba 3).
+    light = copy.deepcopy(config)
+    light.construction.chordwise.enabled = False
+    light.construction.monte_carlo.lot_samples = 0
+    light.construction.noise_check = False
+    light.construction.extra_reynolds = []
+    light.construction.payload_metric = False
+    simulator = ConstructionSensitivitySimulator(light, context.runner, progress=reporter.progress)
     for pos, name in enumerate(candidates, start=1):
         if reporter.cancelled():
             raise PipelineCancelled("cancelado durante a análise de robustez")
