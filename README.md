@@ -969,12 +969,36 @@ com sinal positivo (protuberância) ou negativo (amassado):
 A gaussiana é `C^∞`: não introduz descontinuidade de curvatura em nenhuma ordem,
 evitando picos de pressão numéricos que seriam artefato do modelo.
 
+### Defeitos 5 a 7: espessura, arqueamento e degrau/junta
+
+Erros de molde, fresa, impressão 3D e montagem, com nível **com sinal** (para
+mais e para menos do nominal):
+
+- **Espessura máxima** (`thickness.deltas`, padrão ±0,4% c). O perfil é
+  separado em linha média e semiespessura; só a semiespessura é escalada, então
+  a forma da distribuição e o arqueamento ficam iguais.
+- **Arqueamento máximo** (`camber.deltas`, padrão ±0,4% c). A linha média é
+  escalada; num perfil simétrico, que não tem arqueamento para escalar, entra
+  uma parábola `4x(1−x)·Δ` (empenamento).
+- **Degrau/junta** (`step`, padrão ±0,08% c no extradorso, de 15% a 20% da
+  corda). Uma faixa da superfície deslocada para fora ou para dentro, como a
+  emenda do chapeamento, uma fita ou a borda de uma peça colada. As bordas são
+  rampas *smoothstep* de 1% c, em vez de uma parede vertical, que o método de
+  painéis não representaria.
+
+Nos gráficos de resposta e nas tolerâncias, essas famílias aparecem dos dois
+lados do zero; a tolerância sai como `−a / +b` (ou `> ±x` quando nenhum dos
+lados chegou ao limite).
+
 ### Casos simulados
 
 Perfil ideal · perfil + rugosidade (n níveis) · perfil + abaulamento (n
 amplitudes × N realizações) · perfil + protuberância (n amplitudes) · perfil +
-folga no bordo de fuga (n aberturas) · perfil + **todos os defeitos
-combinados**.
+folga no bordo de fuga (n aberturas) · perfil + espessura, arqueamento e degrau
+(cada nível) · perfil + **todos os defeitos combinados**.
+
+Fora do índice, e só para os gráficos: o **lote** (com Monte Carlo ligado) e o
+**mapa ao longo da corda** (seções abaixo).
 
 ### Número de bolhas: da geometria real, não de um palpite
 
@@ -1106,6 +1130,74 @@ outputs/sensitivity/
 
 Todas as variações são **orientadas**: negativo = piora, também para o arrasto
 (negativo = CD maior).
+
+### Hipercubo latino e o lote fabricado
+
+Com o Monte Carlo ligado, as realizações da ondulação usam por padrão o
+**hipercubo latino** (`monte_carlo.sampling: lhs`): cada vão (e cada lado, com
+`waviness.independent_surfaces`) é dividido em `n` faixas de igual
+probabilidade e cada faixa recebe exatamente uma amostra. A faixa de variação é
+coberta por igual com muito menos rodadas do XFOIL do que o sorteio puro
+(`random`). Extradorso e intradorso agora são sorteados separadamente, como
+peças entelhadas ou moldadas em duas metades.
+
+O **lote** (`monte_carlo.lot_samples`, padrão 30) simula perfis fabricados de
+verdade: cada amostra sorteia **todos os defeitos ao mesmo tempo**, por
+hipercubo latino, entre 0 e o maior nível de cada família (ou entre o menor e o
+maior nível, nas famílias com sinal). O lote não entra no índice; ele alimenta
+a envoltória das polares e a taxa de aprovação. Custa `lot_samples` polares por
+perfil. Na aba 3 o campo *Amostras do lote* fica no quadro do Monte Carlo, e o
+texto ao lado estima quantas polares cada perfil vai custar.
+
+### Gráficos para decidir
+
+Os gráficos respondem a três perguntas: qual o impacto no voo, onde está o
+problema e qual a chance de falha. Todos ficam em
+`outputs/sensitivity/plots/` e na janela *Gráficos do perfil selecionado*.
+
+- **Envoltória das polares** (`<perfil>_envoltoria.png`). CL, CD e CL/CD × α:
+  a curva nominal em preto, a faixa média ± 1σ e a faixa mín.–máx. das amostras
+  (o lote, ou todos os casos de defeito quando não há lote). Cada polar é
+  interpolada na grade de α do nominal só onde convergiu, e um α só tem faixa
+  com pelo menos 3 amostras, porque amostras diferentes falham ou estolam em
+  ângulos diferentes. Mostra se o estol antecipa e se o "balde" de baixo
+  arrasto some.
+- **Tornado** (`_tornado.png`). Um defeito por vez: barras com a variação de
+  CLmax, CDmin e (CL/CD)max no nível mais negativo e no mais positivo de cada
+  família (só o maior nas famílias sem nível negativo), da maior barra para a
+  menor. Diz onde apertar o controle de qualidade.
+- **Mapa ao longo da corda** (`_mapa_corda.png`, `construction.chordwise`). Um
+  calombo de Hicks-Henne de 0,2% c é colocado em 12 posições entre 2% e 95% da
+  corda; para cada posição a polar é recalculada. Os mapas mostram ΔCL e ΔCD
+  (%) por posição e por α: as zonas críticas do perfil, em geral perto da
+  transição e do pico de sucção. Custa `n_positions` polares por perfil;
+  desligue em *Mapa ao longo da corda* na aba 3.
+- **Erro normal ampliado** (`_erro_normal.png`). Em cima, o perfil com o
+  desvio normal do caso combinado ampliado; embaixo, Δn × x/c de cada defeito
+  no maior nível (contínua: extradorso; tracejada: intradorso), com o eixo em
+  milímetros quando a corda real é informada. Na janela da aba 3 dá para
+  escolher o caso (inclusive cada amostra do lote) e o fator de ampliação.
+  Serve para conferir se as imperfeições geradas são coerentes com o processo
+  de fabricação.
+- **Aprovação do lote** (`_aprovacao.png`). Dispersão das amostras do lote em
+  CDmin × CLmax e CDmin × (CL/CD)max, com histogramas nas margens, o nominal
+  (estrela) e os requisitos tracejados. O título traz a **taxa de aprovação**:
+  a fração do lote que atende a todos os requisitos (amostra que não convergiu
+  conta como reprovada). Requisito padrão: piora de até `yield_loss_percent`
+  (5%) em relação ao nominal; requisitos absolutos vão em
+  `construction.requirements` (ex.: `{CLmax: 1.3, CL_CDmax: 70, CDmin: 0.010}`)
+  ou nos campos da subaba *Aprovação do lote*, com *Recalcular aprovação*. A
+  planilha `sensitivity_ranking.xlsx` ganha a aba `lote`, com os defeitos
+  sorteados, as métricas e se cada amostra foi aprovada.
+
+### Relatório em PDF
+
+Além do `relatorio_sensibilidade.html`, a análise grava
+`outputs/sensitivity/reports/relatorio_sensibilidade.pdf`, em A4, com as mesmas
+seções, tabelas e figuras (tabelas largas são divididas em partes). Usa o
+ReportLab, que já está no `requirements.txt`; numa instalação antiga, rode
+`py -m pip install reportlab`. Sem ele, o HTML sai normalmente e o log avisa
+que o PDF não foi gerado.
 
 ### Tolerâncias de fabricação
 

@@ -134,3 +134,135 @@ def test_monte_carlo_figure_and_table(tmp_path):
     assert plot_monte_carlo(res, tmp_path).is_file()
     single = ProfileSensitivity(profile="S", baseline_metrics=BASE, outcomes=outs[:1])
     assert plot_monte_carlo(single, tmp_path) is None
+
+
+# --------------------------------------------------------------------------- #
+# Novas imperfeições, lote (LHS), mapa na corda, envoltória, tornado, aprovação
+# --------------------------------------------------------------------------- #
+
+from construction import shape_errors as se  # noqa: E402
+from construction.simulator import (  # noqa: E402
+    generate_chordwise_cases,
+    generate_lot_cases,
+    lot_ranges,
+)
+from core.config import ConstructionConfig  # noqa: E402
+
+
+def _polar_outcome(family, params, shift=0.0, label=None, rep=0):
+    a = np.arange(-4.0, 14.0, 1.0)
+    cl = 0.1 * a + 0.4 - shift
+    cd = 0.010 + 0.0004 * a ** 2 + shift * 0.01
+    case = DefectCase(label=label or f"{family}_{rep}", family=family, airfoil=_airfoil(),
+                      parameters=params, realization=rep)
+    polar = Polar(name=case.label, data={"alpha": a, "CL": cl, "CD": cd}, metadata={}, status="ok")
+    m = {"CLmax": float(cl.max()), "CDmin": float(cd.min()), "CL_CDmax": float((cl / cd).max())}
+    d, dl, pc = compute_degradation(m if family == "baseline" else BASE_P, m)
+    return DefectOutcome(case=case, polar=polar, metrics=m, degradation=d, deltas=dl, percent=pc)
+
+
+_a = np.arange(-4.0, 14.0, 1.0)
+BASE_P = {"CLmax": float((0.1 * _a + 0.4).max()), "CDmin": 0.010,
+          "CL_CDmax": float(((0.1 * _a + 0.4) / (0.010 + 0.0004 * _a ** 2)).max())}
+
+
+@pytest.fixture
+def full_result():
+    base = _polar_outcome("baseline", {}, 0.0, "baseline")
+    outs = [base,
+            _polar_outcome("thickness", {"delta": -0.004}, 0.05, "t-"),
+            _polar_outcome("thickness", {"delta": 0.004}, -0.02, "t+"),
+            _polar_outcome("roughness", {"k": 0.001}, 0.1, "r1")]
+    lot = [_polar_outcome("lot", {"roughness_k": 0.0005}, 0.02 * i, f"lot{i}", i) for i in range(8)]
+    cw = [_polar_outcome("chordwise", {"x": x, "amplitude": 0.002}, 0.01 * k, f"cw{k}")
+          for k, x in enumerate((0.1, 0.4, 0.8))]
+    return ProfileSensitivity(profile="P", baseline_metrics=BASE_P, outcomes=outs, lot=lot,
+                              chordwise=cw)
+
+
+def test_shape_errors_change_only_target():
+    f = Airfoil.naca4("2412")
+    t0, c0 = se.max_thickness(f), se.max_camber(f)
+    assert se.max_thickness(se.apply_thickness_error(f, 0.004)) == pytest.approx(t0 + 0.004, abs=2e-4)
+    assert se.max_camber(se.apply_thickness_error(f, 0.004)) == pytest.approx(c0, abs=2e-4)
+    assert se.max_camber(se.apply_camber_error(f, 0.003)) == pytest.approx(c0 + 0.003, abs=2e-4)
+    sym = Airfoil.naca4("0012")
+    assert se.max_camber(se.apply_camber_error(sym, 0.004)) == pytest.approx(0.004, abs=2e-4)
+    st = se.apply_step(f, 0.001, 0.15, 0.05, 0.01)
+    xu, du, xl, dl = se.normal_deviation(f, st)
+    assert du.max() == pytest.approx(0.001, rel=0.05) and np.allclose(dl, 0)
+    assert np.allclose(se.apply_thickness_error(f, 0.0).coords, f.coords)
+
+
+def test_latin_hypercube_strata():
+    u = se.latin_hypercube(10, 3, np.random.default_rng(1))
+    for j in range(3):
+        assert sorted(np.floor(u[:, j] * 10).astype(int)) == list(range(10))
+
+
+def test_lot_and_chordwise_cases():
+    cfg = ConstructionConfig()
+    cfg.monte_carlo.enabled = True
+    cfg.monte_carlo.lot_samples = 12
+    f = Airfoil.naca4("2412")
+    lot = generate_lot_cases(f, cfg)
+    assert len(lot) == 12
+    rng = lot_ranges(cfg)
+    for c in lot:
+        for k, v in c.parameters.items():
+            assert rng[k][0] - 1e-12 <= v <= rng[k][1] + 1e-12
+        assert c.airfoil.validate(repair=True).valid
+    # Espessura cobre o lado negativo e o positivo.
+    th = [c.parameters["thickness_delta"] for c in lot]
+    assert min(th) < 0 < max(th)
+    cw = generate_chordwise_cases(f, cfg)
+    assert len(cw) == cfg.chordwise.n_positions
+    cfg.monte_carlo.enabled = False
+    assert generate_lot_cases(f, cfg) == []
+
+
+def test_signed_family_tolerance_and_response(full_result):
+    data = family_response(full_result, ["CLmax"])
+    x = data["thickness"]["intensity"]
+    assert list(np.round(x, 4)) == [-0.004, 0.0, 0.004]
+    row = next(r for r in tolerance_limits(full_result, ["CLmax"], 2.0)
+               if r["defeito"].startswith("Espessura"))
+    assert "/" in str(row["CLmax [%c]"]) or str(row["CLmax [%c]"]).startswith(">")
+
+
+def test_new_figures(full_result, tmp_path):
+    from plots import sensitivity_plots as sp
+
+    env = sp.polar_envelope(full_result)
+    assert env["CL_mean"].shape == env["alpha"].shape
+    assert np.nanmax(env["CL_max"] - env["CL_min"]) > 0
+    rows = sp.tornado_rows(full_result, "CLmax")
+    th = next(r for r in rows if r["family"] == "thickness")
+    assert th["low_x"] < 0 < th["high_x"]
+    m = sp.chordwise_matrix(full_result)
+    assert m["dCL"].shape == (3, env["alpha"].size)
+    req = sp.lot_requirements(full_result, 5.0)
+    y = sp.lot_yield(full_result, req)
+    assert 0.0 <= y["yield"] <= 1.0 and y["n"] == 8
+    req2 = sp.lot_requirements(full_result, 5.0, {"CLmax": 99.0})
+    assert sp.lot_yield(full_result, req2)["yield"] == 0.0
+    for fn in (sp.plot_polar_envelope, sp.plot_tornado, sp.plot_chordwise_map):
+        assert fn(full_result, tmp_path).is_file()
+    assert sp.plot_normal_error(full_result, tmp_path, chord_mm=300).is_file()
+    assert sp.plot_yield(full_result, req, tmp_path).is_file()
+
+
+def test_report_pdf(tmp_path):
+    pytest.importorskip("reportlab")
+    from iolayer.report import ReportBuilder
+
+    rb = ReportBuilder("Teste α", "sub")
+    rb.cards({"a": 1, "b": "x"})
+    rb.heading("1. Seção Δ")
+    rb.paragraph("<strong>forte</strong> e <code>código</code> &gt; 2")
+    rb.table([{f"c{i}": i * 0.5 for i in range(14)} for _ in range(5)])
+    inner = ReportBuilder("")
+    inner.note("aviso", "fail")
+    rb.collapsible("perfil", inner)
+    out = rb.save_pdf(tmp_path / "r.pdf")
+    assert out is not None and out.stat().st_size > 1000

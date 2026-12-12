@@ -7,6 +7,8 @@ pandas>=2.0
 matplotlib>=3.7
 openpyxl>=3.1
 PyYAML>=6.0
+# Relatórios em PDF (o HTML sai sem ele).
+reportlab>=4.0
 
 # Recomendado — acelera ~10x o túnel de vento LBM-LES (aba 6). Sem ele o
 # túnel roda em NumPy, com o mesmo resultado.

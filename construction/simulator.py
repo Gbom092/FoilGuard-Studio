@@ -65,8 +65,22 @@ from construction.roughness import (
     apply_roughness,
     roughness_levels,
 )
+from construction.roughness import transition_position
+from construction.shape_errors import (
+    apply_bump,
+    apply_camber_error,
+    apply_step,
+    apply_thickness_error,
+    latin_hypercube,
+    signed_levels,
+)
 from construction.trailing_edge import apply_trailing_gap, trailing_gap_levels
-from construction.waviness import apply_waviness, bay_count, waviness_levels
+from construction.waviness import (
+    apply_waviness,
+    bay_count,
+    lhs_bay_amplitudes,
+    waviness_levels,
+)
 from xfoil.geometry import Airfoil
 from xfoil.polar import Polar, compute_metrics
 from xfoil.runner import AnalysisRequest, XfoilRunner
@@ -116,7 +130,13 @@ INTENSITY_KEY: Dict[str, str] = {
     "waviness": "amplitude",
     "leading_edge": "amplitude",
     "trailing_gap": "gap",
+    "thickness": "delta",
+    "camber": "delta",
+    "step": "height",
 }
+
+#: Famílias com nível de sinal (para mais e para menos do nominal).
+SIGNED_FAMILIES = ("thickness", "camber", "step")
 
 #: Nome legível e grandeza da intensidade de cada família.
 FAMILY_LABELS: Dict[str, str] = {
@@ -124,6 +144,9 @@ FAMILY_LABELS: Dict[str, str] = {
     "waviness": "Ondulação entre nervuras (amplitude/c)",
     "leading_edge": "Defeito no bordo de ataque (amplitude/c)",
     "trailing_gap": "Folga no bordo de fuga (gap/c)",
+    "thickness": "Espessura máxima (Δt/c)",
+    "camber": "Arqueamento máximo (Δf/c)",
+    "step": "Degrau/junta (altura/c)",
     "combined": "Todos combinados (severidade máxima)",
 }
 
@@ -134,6 +157,13 @@ def defect_intensity(case: "DefectCase") -> float:
     if key is None:
         return float("nan")
     return abs(float(case.parameters.get(key, float("nan"))))
+
+
+def signed_intensity(case: "DefectCase") -> float:
+    """Intensidade com sinal nas famílias de nível ±; módulo nas demais."""
+    if case.family in SIGNED_FAMILIES:
+        return float(case.parameters.get(INTENSITY_KEY[case.family], float("nan")))
+    return defect_intensity(case)
 
 
 @dataclass
@@ -217,6 +247,11 @@ class ProfileSensitivity:
     by_family: Dict[str, float] = field(default_factory=dict)
     per_metric: Dict[str, float] = field(default_factory=dict)
     failed_cases: List[str] = field(default_factory=list)
+    #: Amostras de lote (todos os defeitos sorteados juntos, LHS). Não entram
+    #: no índice: servem à envoltória das polares e à taxa de aprovação.
+    lot: List["DefectOutcome"] = field(default_factory=list)
+    #: Calombo varrido ao longo da corda (mapa de zonas críticas).
+    chordwise: List["DefectOutcome"] = field(default_factory=list)
 
     @property
     def robustness(self) -> float:
@@ -295,10 +330,18 @@ def generate_defect_cases(
     n_realizations = (
         max(1, monte_carlo.n_realizations) if monte_carlo.enabled else 1
     )
-    n_bays = bay_count(config.waviness)
+    n_bays = bay_count(config.waviness, config.waviness.chord_mm or None)
+    use_lhs = n_realizations > 1 and monte_carlo.sampling == "lhs"
 
     for amplitude in waviness_levels(config.waviness):
         base_label = f"waviness_a{amplitude:+.4f}"
+        lhs = (
+            lhs_bay_amplitudes(
+                n_realizations, n_bays, config.waviness,
+                np.random.default_rng(monte_carlo.random_seed + int(amplitude * 1e6)),
+            )
+            if use_lhs else None
+        )
         for realization in range(n_realizations):
             # A semente combina caso e realização: reprodutível, mas distinta
             # entre amplitudes — do contrário todos os níveis compartilhariam
@@ -321,6 +364,7 @@ def generate_defect_cases(
                         airfoil, amplitude, config.waviness, f"__{label}",
                         chord_mm=config.waviness.chord_mm or None,
                         seed=seed,
+                        bay_values=lhs[realization] if lhs is not None else None,
                     ),
                     parameters={"amplitude": amplitude, "n_bays": float(n_bays)},
                 )
@@ -356,6 +400,32 @@ def generate_defect_cases(
                 parameters={"gap": gap, "ramp": config.trailing_gap.ramp_length},
             )
         )
+
+    for delta in signed_levels(config.thickness.deltas, config.thickness.enabled):
+        label = f"thickness_d{delta:+.4f}"
+        cases.append(DefectCase(
+            label=label, family="thickness",
+            airfoil=apply_thickness_error(airfoil, delta, f"__{label}"),
+            parameters={"delta": delta},
+        ))
+
+    for delta in signed_levels(config.camber.deltas, config.camber.enabled):
+        label = f"camber_d{delta:+.4f}"
+        cases.append(DefectCase(
+            label=label, family="camber",
+            airfoil=apply_camber_error(airfoil, delta, f"__{label}"),
+            parameters={"delta": delta},
+        ))
+
+    st = config.step
+    for height in signed_levels(st.heights, st.enabled):
+        label = f"step_h{height:+.5f}"
+        cases.append(DefectCase(
+            label=label, family="step",
+            airfoil=apply_step(airfoil, height, st.position, st.length, st.ramp,
+                               st.surface, f"__{label}"),
+            parameters={"height": height, "position": st.position, "length": st.length},
+        ))
 
     if config.include_combined:
         combined = _build_combined_case(airfoil, config, rough_levels)
@@ -400,6 +470,26 @@ def _build_combined_case(
         parameters["trailing_gap"] = gap
         applied = True
 
+    def largest(values):
+        return max(values, key=abs) if values else None
+
+    d = largest(signed_levels(config.thickness.deltas, config.thickness.enabled))
+    if d is not None:
+        current = apply_thickness_error(current, d)
+        parameters["thickness_delta"] = d
+        applied = True
+    d = largest(signed_levels(config.camber.deltas, config.camber.enabled))
+    if d is not None:
+        current = apply_camber_error(current, d)
+        parameters["camber_delta"] = d
+        applied = True
+    st = config.step
+    h = largest(signed_levels(st.heights, st.enabled))
+    if h is not None:
+        current = apply_step(current, h, st.position, st.length, st.ramp, st.surface)
+        parameters["step_height"] = h
+        applied = True
+
     if rough_levels:
         level = rough_levels[-1]
         current = apply_roughness(current, level.k, config.roughness, "")
@@ -418,6 +508,113 @@ def _build_combined_case(
         xtr_bottom=xtr_bottom,
         parameters=parameters,
     )
+
+
+def lot_ranges(config: ConstructionConfig) -> Dict[str, Tuple[float, float]]:
+    """Faixa de cada defeito habilitado no lote: ``{parâmetro: (mín, máx)}``.
+
+    Famílias de nível positivo vão de 0 ao maior nível; as de nível ± vão do
+    menor ao maior nível configurado.
+    """
+    out: Dict[str, Tuple[float, float]] = {}
+    r = config.roughness
+    if r.enabled:
+        out["roughness_k"] = (0.0, float(r.k_max))
+    w = waviness_levels(config.waviness)
+    if w:
+        out["waviness_amplitude"] = (0.0, float(w[-1]))
+    le = leading_edge_levels(config.leading_edge)
+    if le:
+        out["le_amplitude"] = (0.0, float(le[-1]))
+    g = trailing_gap_levels(config.trailing_gap)
+    if g:
+        out["trailing_gap"] = (0.0, float(g[-1]))
+    for key, values, on in (
+        ("thickness_delta", config.thickness.deltas, config.thickness.enabled),
+        ("camber_delta", config.camber.deltas, config.camber.enabled),
+        ("step_height", config.step.heights, config.step.enabled),
+    ):
+        lv = signed_levels(values, on)
+        if lv:
+            lo, hi = min(lv), max(lv)
+            out[key] = (min(lo, 0.0), max(hi, 0.0))
+    return out
+
+
+def generate_lot_cases(
+    airfoil: Airfoil,
+    config: ConstructionConfig,
+    baseline_xtr: Tuple[float, float] = (1.0, 1.0),
+) -> List[DefectCase]:
+    """Amostras de um lote fabricado: todos os defeitos ao mesmo tempo.
+
+    Cada amostra sorteia, por hipercubo latino (ou sorteio puro, conforme
+    ``monte_carlo.sampling``), um valor de cada defeito dentro da sua faixa
+    (:func:`lot_ranges`), mais a variação entre vãos da ondulação.
+    """
+    mc = config.monte_carlo
+    n = int(mc.lot_samples) if mc.enabled else 0
+    ranges = lot_ranges(config)
+    if n <= 0 or not ranges:
+        return []
+    rng = np.random.default_rng(mc.random_seed + 7919)
+    keys = list(ranges)
+    u = (latin_hypercube(n, len(keys), rng) if mc.sampling == "lhs"
+         else rng.random((n, len(keys))))
+    n_bays = bay_count(config.waviness, config.waviness.chord_mm or None)
+    bays = (lhs_bay_amplitudes(n, n_bays, config.waviness, rng)
+            if mc.sampling == "lhs" else [None] * n)
+    cases: List[DefectCase] = []
+    for i in range(n):
+        p = {k: ranges[k][0] + u[i, j] * (ranges[k][1] - ranges[k][0]) for j, k in enumerate(keys)}
+        cur = airfoil
+        if p.get("thickness_delta"):
+            cur = apply_thickness_error(cur, p["thickness_delta"])
+        if p.get("camber_delta"):
+            cur = apply_camber_error(cur, p["camber_delta"])
+        if p.get("waviness_amplitude"):
+            cur = apply_waviness(
+                cur, p["waviness_amplitude"], config.waviness, "",
+                chord_mm=config.waviness.chord_mm or None,
+                seed=None if bays[i] is not None else mc.random_seed + 31 * i + 1,
+                bay_values=bays[i],
+            )
+        if p.get("le_amplitude"):
+            cur = apply_leading_edge_defect(cur, p["le_amplitude"], config.leading_edge, "")
+        if p.get("step_height"):
+            st = config.step
+            cur = apply_step(cur, p["step_height"], st.position, st.length, st.ramp, st.surface)
+        if p.get("trailing_gap"):
+            cur = apply_trailing_gap(cur, p["trailing_gap"], config.trailing_gap, "")
+        xtr_top = xtr_bottom = None
+        if p.get("roughness_k"):
+            cur = apply_roughness(cur, p["roughness_k"], config.roughness, "")
+            if config.roughness.force_transition:
+                xtr_top = transition_position(p["roughness_k"], config.roughness, baseline_xtr[0])
+                xtr_bottom = transition_position(p["roughness_k"], config.roughness, baseline_xtr[1])
+        label = f"lot_s{i:03d}"
+        cases.append(DefectCase(
+            label=label, family="lot", realization=i,
+            airfoil=Airfoil(f"{airfoil.name}__{label}", cur.coords, airfoil.source),
+            xtr_top=xtr_top, xtr_bottom=xtr_bottom, parameters={k: float(v) for k, v in p.items()},
+        ))
+    return cases
+
+
+def generate_chordwise_cases(airfoil: Airfoil, config: ConstructionConfig) -> List[DefectCase]:
+    """Calombo de Hicks-Henne em ``n_positions`` posições ao longo da corda."""
+    cw = config.chordwise
+    if not cw.enabled or cw.n_positions < 1 or abs(cw.amplitude) <= 0:
+        return []
+    cases = []
+    for xp in np.linspace(cw.x_min, cw.x_max, int(cw.n_positions)):
+        label = f"chordwise_x{xp:.3f}"
+        cases.append(DefectCase(
+            label=label, family="chordwise",
+            airfoil=apply_bump(airfoil, cw.amplitude, float(xp), cw.width, cw.surface, f"__{label}"),
+            parameters={"x": float(xp), "amplitude": float(cw.amplitude)},
+        ))
+    return cases
 
 
 # --------------------------------------------------------------------------- #
@@ -604,6 +801,9 @@ class ConstructionSensitivitySimulator:
         construction = self.config.construction
         baseline_xtr = (self.config.xfoil.xtr_top, self.config.xfoil.xtr_bottom)
         cases = generate_defect_cases(airfoil, construction, baseline_xtr)
+        lot_cases = generate_lot_cases(airfoil, construction, baseline_xtr)
+        chord_cases = generate_chordwise_cases(airfoil, construction)
+        all_cases = cases + lot_cases + chord_cases
 
         requests = [
             AnalysisRequest(
@@ -615,7 +815,7 @@ class ConstructionSensitivitySimulator:
                 label=f"{airfoil.name}__{case.label}",
                 tag=f"sensitivity:{case.family}",
             )
-            for case in cases
+            for case in all_cases
         ]
 
         polars = self.runner.run_batch(
@@ -666,6 +866,22 @@ class ConstructionSensitivitySimulator:
                     percent=percent,
                 )
             )
+
+        for extra, target in ((lot_cases, result.lot), (chord_cases, result.chordwise)):
+            for case in extra:
+                polar = polars.get(f"{airfoil.name}__{case.label}")
+                if polar is None or polar.status == "failed":
+                    result.failed_cases.append(case.label)
+                    continue
+                try:
+                    metrics = compute_metrics(polar, self.config.analysis)
+                except Exception:  # noqa: BLE001 - polar curta demais
+                    result.failed_cases.append(case.label)
+                    continue
+                degradation, deltas, percent = compute_degradation(baseline_metrics, metrics)
+                target.append(DefectOutcome(case=case, polar=polar, metrics=metrics,
+                                            degradation=degradation, deltas=deltas,
+                                            percent=percent))
 
         index, by_family, per_metric, dispersion = aggregate_sensitivity(
             result.outcomes,
@@ -798,16 +1014,21 @@ def family_response(
     for o in result.outcomes:
         if not o.ok or o.case.family not in INTENSITY_KEY:
             continue
-        x = defect_intensity(o.case)
+        x = signed_intensity(o.case)
         if not math.isfinite(x):
             continue
         groups.setdefault(o.case.family, {}).setdefault(round(x, 10), []).append(o)
     for family, by_x in groups.items():
-        xs = sorted(by_x)
-        entry: Dict[str, np.ndarray] = {"intensity": np.array([0.0] + xs)}
+        # Famílias de nível ±: o ideal (0) fica no meio da curva.
+        xs = sorted(set(by_x) | {0.0})
+        entry: Dict[str, np.ndarray] = {"intensity": np.array(xs)}
         for m in metrics:
-            mean, std = [0.0], [0.0]
+            mean, std = [], []
             for x in xs:
+                if x == 0.0:
+                    mean.append(0.0)
+                    std.append(0.0)
+                    continue
                 v = [(o.deltas if absolute else o.percent).get(m, np.nan) for o in by_x[x]]
                 v = np.array([a for a in v if np.isfinite(a)])
                 mean.append(float(v.mean()) if v.size else np.nan)
@@ -816,6 +1037,22 @@ def family_response(
             entry[f"{m}_std"] = np.array(std)
         out[family] = entry
     return out
+
+
+def _lim_text(v: object) -> str:
+    return f"{v:g}" if isinstance(v, float) else f"({v})"
+
+
+def _branch_limit(x: np.ndarray, y: np.ndarray, allowed_loss: float) -> object:
+    """Tolerância num ramo crescente em módulo, que começa no ideal (x = 0)."""
+    if len(x) < 2:
+        return "—"
+    for i in range(1, len(x)):
+        if np.isfinite(y[i]) and y[i] <= -allowed_loss:
+            y0 = y[i - 1] if np.isfinite(y[i - 1]) else 0.0
+            frac = (-allowed_loss - y0) / (y[i] - y0) if y[i] != y0 else 1.0
+            return round(float(100 * (x[i - 1] + frac * (x[i] - x[i - 1]))), 4)
+    return f"> {100 * x[-1]:.3g}"
 
 
 def tolerance_limits(
@@ -842,15 +1079,24 @@ def tolerance_limits(
     for family, data in family_response(result, metrics, absolute).items():
         x = data["intensity"]
         row: Dict[str, object] = {"defeito": FAMILY_LABELS.get(family, family)}
+        pos = x >= 0
+        neg = x <= 0
         for m in metrics:
             y = data[m]
-            limit: object = f"> {100 * x[-1]:.3g}"
-            for i in range(1, len(x)):
-                if np.isfinite(y[i]) and y[i] <= -allowed_loss:
-                    y0 = y[i - 1] if np.isfinite(y[i - 1]) else 0.0
-                    frac = (-allowed_loss - y0) / (y[i] - y0) if y[i] != y0 else 1.0
-                    limit = round(float(100 * (x[i - 1] + frac * (x[i] - x[i - 1]))), 4)
-                    break
+            lim_p = _branch_limit(x[pos], y[pos], allowed_loss)
+            if family in SIGNED_FAMILIES and np.count_nonzero(neg) > 1:
+                xn, yn = -x[neg][::-1], y[neg][::-1]
+                lim_n = _branch_limit(xn, yn, allowed_loss)
+                both = np.count_nonzero(pos) > 1
+                if (both and isinstance(lim_n, str) and isinstance(lim_p, str)
+                        and lim_n.startswith(">") and lim_n == lim_p):
+                    limit: object = f"> ±{lim_n[2:]}"
+                elif both:
+                    limit = f"−{_lim_text(lim_n)} / +{_lim_text(lim_p)}"
+                else:
+                    limit = f"−{_lim_text(lim_n)}"
+            else:
+                limit = lim_p
             row[f"{m}{suffix} [%c]"] = limit
         rows.append(row)
     return rows
@@ -872,7 +1118,7 @@ def stall_table(result: ProfileSensitivity) -> List[Dict[str, object]]:
     rows = []
     for label, outs in groups.items():
         case = outs[0].case
-        x = defect_intensity(case)
+        x = signed_intensity(case)
         rows.append({
             "defeito": FAMILY_LABELS.get(case.family, case.family).split(" (")[0],
             "intensidade [%c]": round(100 * x, 4) if math.isfinite(x) else "máx. de todos",

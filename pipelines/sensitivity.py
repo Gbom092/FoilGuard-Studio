@@ -43,6 +43,16 @@ from plots.sensitivity_plots import (
     plot_degradation_by_defect,
     plot_index_with_uncertainty,
     plot_robustness_ranking,
+    plot_polar_envelope,
+    plot_tornado,
+    plot_chordwise_map,
+    plot_normal_error,
+    plot_yield,
+    lot_requirements,
+    lot_yield,
+    tornado_rows,
+    TORNADO_METRICS,
+    YIELD_METRICS,
 )
 from xfoil.geometry import load_airfoil_folder
 
@@ -155,6 +165,7 @@ def run_sensitivity(
         extra_sheets={
             "mais_sensiveis": sensitive,
             "detalhe_por_caso": _case_detail_rows(outcome.results),
+            "lote": _lot_rows(outcome.results, context.config.construction),
         },
     )
 
@@ -226,6 +237,32 @@ def _export_profile_outputs(
         cfg = context.config.construction
         plot_stall_effects(result, plots_dir, f"{stem}_estol",
                            stall_tol_deg=cfg.tolerance_stall_deg, clmax_tol=cfg.tolerance_clmax)
+        plot_polar_envelope(result, plots_dir, f"{stem}_envoltoria")
+        plot_tornado(result, plots_dir, f"{stem}_tornado")
+        plot_chordwise_map(result, plots_dir, f"{stem}_mapa_corda")
+        plot_normal_error(result, plots_dir, chord_mm=cfg.waviness.chord_mm or 0.0,
+                          stem=f"{stem}_erro_normal")
+        plot_yield(result, lot_requirements(result, cfg.yield_loss_percent, cfg.requirements),
+                   plots_dir, f"{stem}_aprovacao")
+
+
+def _lot_rows(results: Sequence[ProfileSensitivity], cfg) -> List[Dict[str, object]]:
+    """Uma linha por amostra do lote: defeitos sorteados, métricas e aprovação."""
+    rows: List[Dict[str, object]] = []
+    for result in results:
+        if not result.lot:
+            continue
+        req = lot_requirements(result, cfg.yield_loss_percent, cfg.requirements)
+        y = lot_yield(result, req)
+        passed = list(y.get("passed", []))
+        for i, o in enumerate(o for o in result.lot if o.ok):
+            row: Dict[str, object] = {"perfil": result.profile, "amostra": o.case.realization + 1}
+            row.update({f"{k} [c]": v for k, v in o.case.parameters.items()})
+            for key, _, _ in YIELD_METRICS:
+                row[key] = o.metrics.get(key, float("nan"))
+            row["aprovado"] = bool(passed[i]) if i < len(passed) else False
+            rows.append(row)
+    return rows
 
 
 def _case_detail_rows(results: Sequence[ProfileSensitivity]) -> List[Dict[str, object]]:
@@ -312,6 +349,31 @@ def build_sensitivity_report(
             "Realizações por caso": (
                 construction.monte_carlo.n_realizations
                 if construction.monte_carlo.enabled else 1
+            ),
+            "Espessura máx. Δt [c]": (
+                ", ".join(f"{d:+g}" for d in construction.thickness.deltas)
+                if construction.thickness.enabled else "desativado"
+            ),
+            "Arqueamento máx. Δf [c]": (
+                ", ".join(f"{d:+g}" for d in construction.camber.deltas)
+                if construction.camber.enabled else "desativado"
+            ),
+            "Degrau/junta: alturas [c]; início, largura, rampa [c]": (
+                ", ".join(f"{h:+g}" for h in construction.step.heights)
+                + f"; {construction.step.position:g}, {construction.step.length:g}, "
+                f"{construction.step.ramp:g} ({construction.step.surface})"
+                if construction.step.enabled else "desativado"
+            ),
+            "Mapa ao longo da corda": (
+                f"{construction.chordwise.n_positions} posições, calombo de "
+                f"{construction.chordwise.amplitude:g} c ({construction.chordwise.surface})"
+                if construction.chordwise.enabled else "desativado"
+            ),
+            "Amostragem": (
+                "hipercubo latino" if construction.monte_carlo.sampling == "lhs" else "sorteio puro"
+            ),
+            "Amostras do lote": (
+                construction.monte_carlo.lot_samples if construction.monte_carlo.enabled else 0
             ),
             "Inclui caso combinado": construction.include_combined,
             "Agregação": "pior caso" if construction.aggregate_worst_case else "média",
@@ -426,6 +488,7 @@ def build_sensitivity_report(
             "superfície, com a posição da transição forçada."
         )
         inner.image(plots_dir / f"{stem}_imperfeicoes.png", "Imperfeições no perfil")
+        _report_new_sections(inner, result, plots_dir, stem, config.construction)
         inner.heading("Mapa das imperfeições e o efeito de cada uma", 3)
         inner.paragraph(
             "Cada ponto é um caso de defeito, na variação em relação ao perfil sem defeito "
@@ -510,7 +573,86 @@ def build_sensitivity_report(
     report.heading("7. Conclusões")
     report.paragraph(_sensitivity_conclusions(outcome))
 
-    return report.save(root / "reports" / "relatorio_sensibilidade.html")
+    html_path = report.save(root / "reports" / "relatorio_sensibilidade.html")
+    pdf_path = report.save_pdf(root / "reports" / "relatorio_sensibilidade.pdf")
+    if pdf_path is not None:
+        outcome.outputs.setdefault("report_pdf", []).append(pdf_path)
+    else:
+        context.reporter.message(
+            "PDF do relatório não gerado: instale o ReportLab (pip install reportlab).")
+    return html_path
+
+
+def _report_new_sections(inner: ReportBuilder, result: ProfileSensitivity, plots_dir: Path,
+                         stem: str, cfg) -> None:
+    """Envoltória, tornado, mapa ao longo da corda, erro normal e aprovação."""
+    if (plots_dir / f"{stem}_envoltoria.png").is_file():
+        inner.heading("Impacto no voo: envoltória das polares", 3)
+        inner.paragraph(
+            "Linha preta: perfil nominal. Faixa escura: média ± 1 desvio-padrão das amostras; "
+            "faixa clara: mínimo e máximo. Com o lote ligado, as amostras são perfis "
+            "fabricados com todos os defeitos sorteados ao mesmo tempo; sem ele, são os "
+            "casos de defeito simulados. Cada polar é interpolada na grade de α do nominal "
+            "só onde convergiu, e um α só tem faixa com pelo menos 3 amostras."
+        )
+        inner.image(plots_dir / f"{stem}_envoltoria.png", "Envoltória de incerteza das polares")
+    if (plots_dir / f"{stem}_tornado.png").is_file():
+        inner.heading("Onde apertar o controle de qualidade: tornado", 3)
+        inner.paragraph(
+            "Um defeito por vez, no nível mais negativo e no mais positivo simulados (só o "
+            "maior nas famílias que não têm nível negativo). Barras ordenadas do defeito "
+            "mais influente para o menos influente. Variação orientada: negativo = piora."
+        )
+        inner.image(plots_dir / f"{stem}_tornado.png", "Tornado")
+        rows = []
+        for key, name in TORNADO_METRICS:
+            for r in tornado_rows(result, key):
+                rows.append({"métrica": name, "defeito": r["family"],
+                             "nível − [%c]": 100 * r["low_x"] if r["low_x"] is not None else None,
+                             "Δ no nível − [%]": r["low"],
+                             "nível + [%c]": 100 * r["high_x"] if r["high_x"] is not None else None,
+                             "Δ no nível + [%]": r["high"]})
+        inner.table(rows)
+    if (plots_dir / f"{stem}_mapa_corda.png").is_file():
+        inner.heading("Zonas críticas ao longo da corda", 3)
+        inner.paragraph(
+            f"Um calombo de Hicks-Henne de {100 * cfg.chordwise.amplitude:.2g}% da corda é "
+            "colocado em cada posição marcada e a polar é recalculada. Cada célula é a "
+            "variação de CL (em cima) e de CD em % (embaixo) naquele α com o calombo naquela "
+            "posição. Regiões fortes mostram onde a superfície precisa de mais cuidado "
+            "(em geral, perto da transição e do pico de sucção)."
+        )
+        inner.image(plots_dir / f"{stem}_mapa_corda.png", "Mapa ao longo da corda")
+    if (plots_dir / f"{stem}_erro_normal.png").is_file():
+        inner.heading("Erro normal à superfície", 3)
+        inner.paragraph(
+            "Em cima, o perfil com o desvio normal do caso combinado ampliado (fator no "
+            "título), para conferir se as imperfeições geradas são coerentes com o processo "
+            "de fabricação. Embaixo, o desvio Δn ao longo da corda de cada defeito no maior "
+            "nível (contínua: extradorso; tracejada: intradorso; + = para fora)."
+        )
+        inner.image(plots_dir / f"{stem}_erro_normal.png", "Erro normal ampliado")
+    if result.lot:
+        req = lot_requirements(result, cfg.yield_loss_percent, cfg.requirements)
+        y = lot_yield(result, req)
+        inner.heading("Chance de falha: lote fabricado e taxa de aprovação", 3)
+        inner.paragraph(
+            f"{y['n_total']} perfis fabricados, cada um com todos os defeitos sorteados ao "
+            "mesmo tempo dentro das faixas configuradas ("
+            + ("hipercubo latino" if cfg.monte_carlo.sampling == "lhs" else "sorteio puro")
+            + "). Um perfil é aprovado quando atende a todos os requisitos; amostra que não "
+            "convergiu conta como reprovada. "
+            + ("Requisitos definidos na configuração." if cfg.requirements else
+               f"Requisito padrão: piora de até {cfg.yield_loss_percent:g}% em relação ao nominal.")
+        )
+        inner.image(plots_dir / f"{stem}_aprovacao.png", "Lote, requisitos e aprovação")
+        rows = [{"requisito": f"{name} {'≥' if sense == '>=' else '≤'} {req[key]:.4g}",
+                 "nominal": result.baseline_metrics.get(key, float("nan")),
+                 "aprovação [%]": 100 * y["per_metric"].get(key, float("nan"))}
+                for key, name, sense in YIELD_METRICS if key in req]
+        rows.append({"requisito": "todos ao mesmo tempo", "nominal": None,
+                     "aprovação [%]": 100 * y["yield"]})
+        inner.table(rows)
 
 
 def _uncertainty_reading(outcome: SensitivityPipelineResult) -> str:

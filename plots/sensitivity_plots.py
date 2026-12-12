@@ -290,30 +290,44 @@ METRIC_LABELS = {
     "alpha_stall": "α estol", "CMref": "CMref", "CDmin": "CDmin",
 }
 
-_FAMILY_ORDER = ("roughness", "waviness", "leading_edge", "trailing_gap")
+_FAMILY_ORDER = ("roughness", "waviness", "leading_edge", "trailing_gap",
+                 "thickness", "camber", "step")
 _FAMILY_SHORT = {
     "roughness": "rugosidade", "waviness": "ondulação", "leading_edge": "bordo de ataque",
-    "trailing_gap": "folga no bordo de fuga", "combined": "todos combinados",
+    "trailing_gap": "folga no bordo de fuga", "thickness": "espessura",
+    "camber": "arqueamento", "step": "degrau/junta", "combined": "todos combinados",
+}
+
+
+_FAMILY_COLORS = {
+    "roughness": "#0072B2", "waviness": "#D55E00", "leading_edge": "#009E73",
+    "trailing_gap": "#CC79A7", "thickness": "#E69F00", "camber": "#56B4E9",
+    "step": "#882255", "combined": "#000000",
+}
+_FAMILY_MARKERS = {
+    "roughness": "o", "waviness": "s", "leading_edge": "^", "trailing_gap": "v",
+    "thickness": "D", "camber": "P", "step": "X", "combined": "*",
 }
 
 
 def _family_color(family: str) -> str:
-    if family == "combined":
-        return "#000000"
-    order = list(_FAMILY_ORDER)
-    return color(order.index(family) if family in order else len(order))
+    return _FAMILY_COLORS.get(family, "#777777")
 
 
 def _case_name(p) -> str:
     fam = _FAMILY_SHORT.get(p["family"], p["family"])
-    if np.isfinite(p.get("intensity", np.nan)):
-        return f"{fam} {100 * p['intensity']:.2g}%c"
+    x = p.get("signed", p.get("intensity", np.nan))
+    if np.isfinite(x):
+        return f"{fam} {100 * x:+.2g}%c" if p["family"] in _SIGNED else f"{fam} {100 * x:.2g}%c"
     return fam
+
+
+_SIGNED = ("thickness", "camber", "step")
 
 
 def _case_points(result: ProfileSensitivity, metrics: Sequence[str]):
     """Um ponto por caso (média das realizações), com a intensidade."""
-    from construction.simulator import defect_intensity
+    from construction.simulator import defect_intensity, signed_intensity
 
     groups: Dict[str, list] = {}
     for o in result.outcomes:
@@ -331,6 +345,7 @@ def _case_points(result: ProfileSensitivity, metrics: Sequence[str]):
         points.append({
             "label": label, "family": outs[0].case.family,
             "intensity": defect_intensity(outs[0].case), "values": values, "spread": spread,
+            "signed": signed_intensity(outs[0].case),
         })
     return points
 
@@ -558,8 +573,11 @@ def build_stall_figure(result: ProfileSensitivity, stall_tol_deg: float = 1.0,
     for fam in list(_FAMILY_ORDER) + ["combined"]:
         o = strongest.get(fam)
         if o is not None:
-            x = defect_intensity(o.case)
-            lab = _FAMILY_SHORT.get(fam, fam) + (f" {100 * x:.2g}%c" if np.isfinite(x) else "")
+            from construction.simulator import signed_intensity
+
+            x = signed_intensity(o.case)
+            fmt = "+.2g" if fam in _SIGNED else ".2g"
+            lab = _FAMILY_SHORT.get(fam, fam) + (f" {100 * x:{fmt}}%c" if np.isfinite(x) else "")
             draw(o, _family_color(fam), "--" if fam != "combined" else ":", 1.6, lab)
     ax_curve.set_xlabel("α [°]")
     ax_curve.set_ylabel("CL")
@@ -631,13 +649,23 @@ def build_stall_figure(result: ProfileSensitivity, stall_tol_deg: float = 1.0,
             if fam not in data:
                 continue
             d = data[fam]
-            ax.errorbar(100 * d["intensity"], d[m], yerr=d[f"{m}_std"], color=_family_color(fam),
-                        marker="o", ms=5, capsize=2, label=FAMILY_LABELS.get(fam, fam).split(" (")[0])
+            x = np.asarray(d["intensity"], float)
+            name = FAMILY_LABELS.get(fam, fam).split(" (")[0]
+            mk = _FAMILY_MARKERS.get(fam, "o")
+            # Famílias de nível ±: o lado negativo vai em módulo, tracejado.
+            for side, sel, ls, suffix in ((+1, x >= 0, "-", ""), (-1, x <= 0, "--", " (−)")):
+                if np.count_nonzero(sel) < 2:
+                    continue
+                order = np.argsort(np.abs(x[sel]))
+                ax.errorbar(100 * np.abs(x[sel])[order], d[m][sel][order],
+                            yerr=d[f"{m}_std"][sel][order], color=_family_color(fam), marker=mk,
+                            ms=5, capsize=2, ls=ls,
+                            label=name + (suffix if fam in _SIGNED else ""))
         ax.axhline(0, color="#999999", lw=0.7)
         ax.axhline(-tol, color="#555555", lw=0.9, ls=":")
         ax.set_xscale("symlog", linthresh=0.01)
         ax.set_xlim(left=0)
-        ax.set_xlabel("intensidade do defeito [% da corda] (escala log)")
+        ax.set_xlabel("intensidade do defeito [% da corda] (escala log; tracejado: nível negativo)")
         ax.set_ylabel(ylab)
         ax.legend(fontsize=7)
     ax_da.set_title(f"antecipação do estol (pontilhado: {stall_tol_deg:g}°)", fontsize=10)
@@ -692,7 +720,7 @@ def build_defect_schematic(result: ProfileSensitivity):
 
     apply_style()
     base_out = next((o for o in result.outcomes if o.case.family == "baseline"), None)
-    fig, ax = plt.subplots(figsize=(13, 7.2))
+    fig, ax = plt.subplots(figsize=(14, 8.2))
     if base_out is None:
         ax.text(0.5, 0.5, "sem perfil ideal", ha="center", va="center", transform=ax.transAxes)
         return fig
@@ -707,8 +735,9 @@ def build_defect_schematic(result: ProfileSensitivity):
             groups.setdefault(o.case.family, {}).setdefault(o.case.base_label or o.case.label, []).append(o)
 
     # Posição da caixa de texto (fração do eixo) e ponto de ancoragem.
-    boxes = {"leading_edge": (0.02, 0.97), "waviness": (0.33, 0.97),
-             "trailing_gap": (0.70, 0.97), "roughness": (0.30, 0.20)}
+    boxes = {"leading_edge": (0.0, 0.985), "step": (0.25, 0.985), "waviness": (0.51, 0.985),
+             "trailing_gap": (0.77, 0.985), "roughness": (0.0, 0.25), "thickness": (0.36, 0.25),
+             "camber": (0.72, 0.25)}
     for fam in _FAMILY_ORDER:
         cases = groups.get(fam)
         if not cases:
@@ -723,7 +752,13 @@ def build_defect_schematic(result: ProfileSensitivity):
         peak = float(np.max(np.abs(dy)))
         anchor = None
         factor = 1.0
-        if fam != "roughness" and peak > 1e-9:
+        if fam in ("thickness", "camber") and peak > 1e-9:
+            # Erro global: em vez de redesenhar o perfil inteiro, aponta para
+            # onde o desvio é máximo.
+            k = int(np.argmax(np.abs(dy)))
+            anchor = (xy0[k, 0], xy0[k, 1])
+            ax.plot([xy0[k, 0]], [xy0[k, 1]], marker="o", ms=6, color=col, zorder=5)
+        elif fam != "roughness" and peak > 1e-9:
             factor = float(np.clip(0.035 / peak, 1.0, 400.0))
             shown = np.abs(dy) > 0.02 * peak
             y_exag = xy0[:, 1] + factor * dy
@@ -748,19 +783,23 @@ def build_defect_schematic(result: ProfileSensitivity):
             anchor = (0.5, float(np.interp(0.5, np.sort(lower[:, 0]),
                                            lower[np.argsort(lower[:, 0]), 1])))
         x_int = defect_intensity(o.case)
-        title = _FAMILY_SHORT.get(fam, fam).capitalize() + f" {100 * x_int:.2g}% c"
+        if fam in _SIGNED:
+            x_int = float(o.case.parameters.get({"step": "height"}.get(fam, "delta"), x_int))
+            title = _FAMILY_SHORT.get(fam, fam).capitalize() + f" {100 * x_int:+.2g}% c"
+        else:
+            title = _FAMILY_SHORT.get(fam, fam).capitalize() + f" {100 * x_int:.2g}% c"
         if factor > 1.0:
-            title += f"  (desenho ×{factor:.0f})"
+            title += f"\n(desenho ×{factor:.0f})"
         text = title + "\n" + "\n".join(_effect_lines(outs, result.baseline_metrics))
         bx, by = boxes[fam]
         ax.annotate(text, xy=anchor if anchor else (0.5, 0.0), xycoords="data",
-                    xytext=(bx, by), textcoords="axes fraction", va="top", fontsize=8.5,
+                    xytext=(bx, by), textcoords="axes fraction", va="top", fontsize=8,
                     bbox=dict(boxstyle="round,pad=0.4", fc="white", ec=col, lw=1.6),
                     arrowprops=dict(arrowstyle="->", color=col, lw=1.3), zorder=6)
 
     ax.set_aspect("equal")
     ax.set_xlim(-0.08, 1.08)
-    ax.set_ylim(-0.36, 0.48)
+    ax.set_ylim(-0.46, 0.50)
     ax.set_xlabel("x/c")
     ax.set_ylabel("y/c")
     ax.grid(False)
@@ -949,3 +988,582 @@ def plot_monte_carlo(result: ProfileSensitivity, destination: Path | str,
     if fig is None:
         return None
     return save_figure(fig, Path(destination) / f"{stem or result.profile + '_monte_carlo'}.png")
+
+
+# --------------------------------------------------------------------------- #
+# Envoltória de incerteza nas polares
+# --------------------------------------------------------------------------- #
+
+def _polar_arrays(o):
+    try:
+        a = np.asarray(o.polar.alpha, float)
+        cl = np.asarray(o.polar.cl, float)
+        cd = np.asarray(o.polar.cd, float)
+    except (KeyError, AttributeError):
+        return None
+    ok = np.isfinite(a) & np.isfinite(cl) & np.isfinite(cd) & (cd > 0)
+    if np.count_nonzero(ok) < 3:
+        return None
+    a, cl, cd = a[ok], cl[ok], cd[ok]
+    order = np.argsort(a)
+    return a[order], cl[order], cd[order]
+
+
+def envelope_samples(result: ProfileSensitivity):
+    """Amostras da envoltória: o lote, se houver; senão todos os casos de defeito.
+
+    Returns:
+        ``(saídas, descrição)``.
+    """
+    if result.lot:
+        return [o for o in result.lot if o.ok], "lote fabricado (todos os defeitos sorteados juntos)"
+    outs = [o for o in result.outcomes if o.ok and o.case.family not in ("baseline", "combined")]
+    return outs, "todos os casos de defeito simulados (ative o Monte Carlo para um lote)"
+
+
+def polar_envelope(result: ProfileSensitivity) -> Optional[Dict[str, np.ndarray]]:
+    """Estatística por α das polares das amostras (CL, CD, CL/CD).
+
+    Cada polar é interpolada na grade de α do perfil ideal, só dentro da faixa
+    que ela convergiu; a estatística de um α usa as amostras disponíveis nele
+    (mínimo 3), porque amostras diferentes falham ou estolam em α distintos.
+    """
+    base = next((o for o in result.outcomes if o.case.family == "baseline" and o.ok), None)
+    if base is None:
+        return None
+    arr = _polar_arrays(base)
+    if arr is None:
+        return None
+    grid, cl0, cd0 = arr
+    samples, _ = envelope_samples(result)
+    stack = {"CL": [], "CD": [], "LD": []}
+    for o in samples:
+        pa = _polar_arrays(o)
+        if pa is None:
+            continue
+        a, cl, cd = pa
+        inside = (grid >= a.min()) & (grid <= a.max())
+        cl_i = np.where(inside, np.interp(grid, a, cl), np.nan)
+        cd_i = np.where(inside, np.interp(grid, a, cd), np.nan)
+        stack["CL"].append(cl_i)
+        stack["CD"].append(cd_i)
+        stack["LD"].append(cl_i / cd_i)
+    if not stack["CL"]:
+        return None
+    out: Dict[str, np.ndarray] = {"alpha": grid, "n": np.array(len(stack["CL"])),
+                                  "CL_nom": cl0, "CD_nom": cd0, "LD_nom": cl0 / cd0}
+    for key, rows in stack.items():
+        M = np.array(rows)
+        count = np.sum(np.isfinite(M), axis=0)
+        enough = count >= 3
+        with np.errstate(all="ignore"):
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                mean = np.nanmean(M, axis=0)
+                std = np.nanstd(M, axis=0, ddof=1)
+                lo, hi = np.nanmin(M, axis=0), np.nanmax(M, axis=0)
+        for name, v in (("mean", mean), ("std", std), ("min", lo), ("max", hi)):
+            out[f"{key}_{name}"] = np.where(enough, v, np.nan)
+        out[f"{key}_count"] = count
+    return out
+
+
+def build_polar_envelope(result: ProfileSensitivity):
+    """Curva nominal, faixa ±1σ e faixa mín.–máx. de CL, CD e CL/CD × α."""
+    apply_style()
+    env = polar_envelope(result)
+    fig, axes = plt.subplots(1, 3, figsize=(15.5, 5.4))
+    if env is None:
+        for ax in axes:
+            ax.text(0.5, 0.5, "sem polares suficientes", ha="center", va="center",
+                    transform=ax.transAxes)
+        return fig
+    _, source = envelope_samples(result)
+    a = env["alpha"]
+    spec = (("CL", "CL", color(0)), ("CD", "CD", color(1)), ("LD", "CL/CD", color(2)))
+    for ax, (key, name, col) in zip(axes, spec):
+        mean, sd = env[f"{key}_mean"], env[f"{key}_std"]
+        ax.fill_between(a, env[f"{key}_min"], env[f"{key}_max"], color=col, alpha=0.15,
+                        lw=0, label="mín.–máx. das amostras")
+        ax.fill_between(a, mean - sd, mean + sd, color=col, alpha=0.35, lw=0,
+                        label="média ± 1σ")
+        ax.plot(a, mean, color=col, lw=1.0, ls="--", label="média das amostras")
+        ax.plot(a, env[f"{key}_nom"], color="#111111", lw=2.0, label="nominal (sem defeito)")
+        ax.set_xlabel("α [°]")
+        ax.set_ylabel(name)
+        ax.grid(alpha=0.25)
+    st = result.baseline_metrics.get("alpha_stall", np.nan)
+    if np.isfinite(st):
+        for ax in axes:
+            ax.axvline(st, color="#777777", lw=0.8, ls=":")
+        axes[0].annotate("estol nominal", (st, 1.0), xycoords=("data", "axes fraction"),
+                         xytext=(3, -4), textcoords="offset points", fontsize=7,
+                         color="#555555", rotation=90, va="top")
+    cd_top = np.nanmax(env["CD_max"][np.isfinite(env["CD_max"])]) if np.any(np.isfinite(env["CD_max"])) else None
+    if cd_top:
+        axes[1].set_ylim(0, min(cd_top * 1.05, 6 * np.nanmin(env["CD_nom"]) + 0.02))
+    axes[0].legend(fontsize=7, loc="lower right")
+    fig.suptitle(f"{result.profile}: envoltória de incerteza das polares, {int(env['n'])} amostras "
+                 f"({source})", fontsize=10)
+    fig.tight_layout()
+    return fig
+
+
+def plot_polar_envelope(result: ProfileSensitivity, destination: Path | str,
+                        stem: Optional[str] = None) -> Path:
+    fig = build_polar_envelope(result)
+    return save_figure(fig, Path(destination) / f"{stem or result.profile + '_envoltoria'}.png")
+
+
+# --------------------------------------------------------------------------- #
+# Tornado
+# --------------------------------------------------------------------------- #
+
+TORNADO_METRICS = (("CLmax", "CLmax"), ("CDmin", "CDmin"), ("CL_CDmax", "(CL/CD)max"))
+
+
+def tornado_rows(result: ProfileSensitivity, metric: str) -> List[Dict[str, object]]:
+    """Variação (orientada, %) da métrica no menor e no maior nível de cada defeito.
+
+    Famílias de nível ± usam o nível mais negativo e o mais positivo; as de
+    nível positivo, só o maior. Negativo = piora.
+    """
+    from construction.simulator import signed_intensity
+
+    groups: Dict[str, Dict[float, list]] = {}
+    for o in result.outcomes:
+        if o.ok and o.case.family in _FAMILY_ORDER:
+            x = signed_intensity(o.case)
+            if np.isfinite(x):
+                groups.setdefault(o.case.family, {}).setdefault(round(x, 10), []).append(o)
+    rows = []
+    for fam in _FAMILY_ORDER:
+        by_x = groups.get(fam)
+        if not by_x:
+            continue
+
+        def mean_at(x):
+            v = np.array([o.percent.get(metric, np.nan) for o in by_x[x]], float)
+            v = v[np.isfinite(v)]
+            return float(v.mean()) if v.size else np.nan
+
+        xs = sorted(by_x)
+        lo_x = xs[0] if fam in _SIGNED and xs[0] < 0 else None
+        hi_x = xs[-1] if xs[-1] > 0 else None
+        row = {"family": fam, "low_x": lo_x, "high_x": hi_x,
+               "low": mean_at(lo_x) if lo_x is not None else np.nan,
+               "high": mean_at(hi_x) if hi_x is not None else np.nan}
+        row["span"] = float(np.nanmax(np.abs([row["low"], row["high"], 0.0])))
+        rows.append(row)
+    rows.sort(key=lambda r: -r["span"])
+    return rows
+
+
+def build_tornado(result: ProfileSensitivity, metrics=TORNADO_METRICS):
+    """Ranking de sensibilidade (one-at-a-time) em barras horizontais duplas."""
+    apply_style()
+    fig, axes = plt.subplots(1, len(metrics), figsize=(5.4 * len(metrics), 5.6))
+    axes = np.atleast_1d(axes)
+    c_low, c_high = color(0), color(1)
+    for ax, (key, name) in zip(axes, metrics):
+        rows = tornado_rows(result, key)
+        if not rows:
+            ax.text(0.5, 0.5, "sem dados", ha="center", va="center", transform=ax.transAxes)
+            continue
+        rows = rows[::-1]  # maior barra no topo
+        y = np.arange(len(rows))
+        for i, r in enumerate(rows):
+            if np.isfinite(r["low"]):
+                ax.barh(i, r["low"], height=0.38, align="edge", color=c_low)
+            if np.isfinite(r["high"]):
+                ax.barh(i - 0.38, r["high"], height=0.38, align="edge", color=c_high)
+            for v, off in ((r["low"], 0.19), (r["high"], -0.19)):
+                if np.isfinite(v):
+                    ax.annotate(f"{v:+.1f}%", (v, i + off), xytext=(3 if v >= 0 else -3, 0),
+                                textcoords="offset points", va="center",
+                                ha="left" if v >= 0 else "right", fontsize=7)
+        labels = []
+        for r in rows:
+            fam = _FAMILY_SHORT.get(r["family"], r["family"])
+            parts = []
+            if r["low_x"] is not None:
+                parts.append(f"{100 * r['low_x']:+.2g}")
+            if r["high_x"] is not None:
+                parts.append(f"{100 * r['high_x']:+.2g}" if r["family"] in _SIGNED
+                             else f"{100 * r['high_x']:.2g}")
+            labels.append(f"{fam}\n({' / '.join(parts)} %c)")
+        ax.set_yticks(y)
+        ax.set_yticklabels(labels, fontsize=8)
+        ax.axvline(0, color="#333333", lw=0.9)
+        lim = max(1.0, max(r["span"] for r in rows) * 1.35)
+        ax.set_xlim(-lim, lim)
+        ax.set_xlabel(f"Δ {name} [%]  (negativo = piora)")
+        ax.set_title(name, fontsize=10)
+        ax.grid(axis="x", alpha=0.25)
+    from matplotlib.patches import Patch
+    fig.legend(handles=[Patch(color=c_low, label="nível − (abaixo do nominal)"),
+                        Patch(color=c_high, label="nível + / maior nível simulado")],
+               loc="lower center", ncol=2, fontsize=8, frameon=False)
+    fig.suptitle(f"{result.profile}: tornado, um defeito por vez, do mais ao menos influente "
+                 "(média das realizações)", fontsize=10)
+    fig.tight_layout(rect=(0, 0.05, 1, 1))
+    return fig
+
+
+def plot_tornado(result: ProfileSensitivity, destination: Path | str,
+                 stem: Optional[str] = None) -> Path:
+    fig = build_tornado(result)
+    return save_figure(fig, Path(destination) / f"{stem or result.profile + '_tornado'}.png")
+
+
+# --------------------------------------------------------------------------- #
+# Mapa ao longo da corda
+# --------------------------------------------------------------------------- #
+
+def chordwise_matrix(result: ProfileSensitivity) -> Optional[Dict[str, np.ndarray]]:
+    """ΔCL e ΔCD [%] por posição do calombo (linhas) e α (colunas)."""
+    base = next((o for o in result.outcomes if o.case.family == "baseline" and o.ok), None)
+    if base is None or not result.chordwise:
+        return None
+    pa = _polar_arrays(base)
+    if pa is None:
+        return None
+    grid, cl0, cd0 = pa
+    items = sorted(((float(o.case.parameters.get("x", np.nan)), o) for o in result.chordwise),
+                   key=lambda t: t[0])
+    xs, dcl, dcd = [], [], []
+    for x, o in items:
+        arr = _polar_arrays(o)
+        xs.append(x)
+        if arr is None:
+            dcl.append(np.full(grid.size, np.nan))
+            dcd.append(np.full(grid.size, np.nan))
+            continue
+        a, cl, cd = arr
+        inside = (grid >= a.min()) & (grid <= a.max())
+        dcl.append(np.where(inside, np.interp(grid, a, cl) - cl0, np.nan))
+        dcd.append(np.where(inside, (np.interp(grid, a, cd) / cd0 - 1.0) * 100.0, np.nan))
+    return {"x": np.array(xs), "alpha": grid, "dCL": np.array(dcl), "dCD": np.array(dcd),
+            "amplitude": float(items[0][1].case.parameters.get("amplitude", np.nan))}
+
+
+def _edges(v: np.ndarray) -> np.ndarray:
+    v = np.asarray(v, float)
+    if v.size == 1:
+        return np.array([v[0] - 0.5, v[0] + 0.5])
+    mid = 0.5 * (v[1:] + v[:-1])
+    return np.concatenate([[v[0] - (mid[0] - v[0])], mid, [v[-1] + (v[-1] - mid[-1])]])
+
+
+def build_chordwise_map(result: ProfileSensitivity):
+    """Mapa de zonas críticas: calombo varrido ao longo da corda × α."""
+    from matplotlib.colors import TwoSlopeNorm
+
+    apply_style()
+    data = chordwise_matrix(result)
+    if data is None:
+        fig, ax = plt.subplots(figsize=(10, 4))
+        ax.text(0.5, 0.5, "Mapa ao longo da corda desligado ou sem polares\n"
+                "(construction.chordwise.enabled)", ha="center", va="center",
+                transform=ax.transAxes)
+        ax.axis("off")
+        return fig
+    fig = plt.figure(figsize=(13.5, 9.0))
+    gs = fig.add_gridspec(3, 2, height_ratios=[0.55, 2, 2], width_ratios=[40, 1], hspace=0.12)
+    ax_geo = fig.add_subplot(gs[0, 0])
+    ax1 = fig.add_subplot(gs[1, 0], sharex=ax_geo)
+    ax2 = fig.add_subplot(gs[2, 0], sharex=ax_geo)
+    cax1, cax2 = fig.add_subplot(gs[1, 1]), fig.add_subplot(gs[2, 1])
+
+    base = next(o for o in result.outcomes if o.case.family == "baseline")
+    xy = np.asarray(base.case.airfoil.coords, float)
+    ax_geo.fill(xy[:, 0], xy[:, 1], color="#DDDDDD")
+    ax_geo.plot(xy[:, 0], xy[:, 1], color="#555555", lw=0.8)
+    for o in result.chordwise:
+        xb = np.asarray(o.case.airfoil.coords, float)
+        if xb.shape == xy.shape:
+            dy = xb[:, 1] - xy[:, 1]
+            k = int(np.argmax(np.abs(dy)))
+            ax_geo.plot([xy[k, 0]], [xy[k, 1]], marker="v" if dy[k] < 0 else "^", ms=7,
+                        color=color(2), zorder=3)
+    pad = 0.15 * (xy[:, 1].max() - xy[:, 1].min())
+    ax_geo.set_ylim(xy[:, 1].min() - pad, xy[:, 1].max() + 2 * pad)
+    ax_geo.set_yticks([])
+    ax_geo.set_title(f"{result.profile}: calombo de Hicks-Henne de {100 * data['amplitude']:.2g}% c "
+                     f"em {len(data['x'])} posições (▲ = pico de cada calombo)", fontsize=10)
+    plt.setp(ax_geo.get_xticklabels(), visible=False)
+
+    xe, ae = _edges(data["x"]), _edges(data["alpha"])
+    for ax, cax, key, cmap, label in (
+        (ax1, cax1, "dCL", "BrBG", "ΔCL (bump − nominal)"),
+        (ax2, cax2, "dCD", "PuOr_r", "ΔCD [%] (+ = mais arrasto)"),
+    ):
+        M = data[key]
+        finite = M[np.isfinite(M)]
+        lim = float(np.percentile(np.abs(finite), 98)) if finite.size else 1.0
+        lim = lim if lim > 0 else 1.0
+        ax.set_facecolor("#BBBBBB")
+        mesh = ax.pcolormesh(xe, ae, np.ma.masked_invalid(M.T), cmap=cmap,
+                             norm=TwoSlopeNorm(0.0, -lim, lim), shading="flat")
+        fig.colorbar(mesh, cax=cax, label=label, extend="both")
+        ax.set_ylabel("α [°]")
+        st = result.baseline_metrics.get("alpha_stall", np.nan)
+        if np.isfinite(st):
+            ax.axhline(st, color="#333333", lw=0.8, ls=":")
+        for x in data["x"]:
+            ax.axvline(x, color="white", lw=0.3, alpha=0.6)
+    plt.setp(ax1.get_xticklabels(), visible=False)
+    ax2.set_xlabel("posição do pico do calombo x/c")
+    ax2.set_xlim(0, 1)
+    fig.text(0.5, 0.005, "Pontilhado: estol nominal. Cinza: ângulo em que a polar não convergiu.",
+             ha="center", fontsize=8, color="#555555")
+    return fig
+
+
+def plot_chordwise_map(result: ProfileSensitivity, destination: Path | str,
+                       stem: Optional[str] = None) -> Optional[Path]:
+    if not result.chordwise:
+        return None
+    fig = build_chordwise_map(result)
+    return save_figure(fig, Path(destination) / f"{stem or result.profile + '_mapa_corda'}.png")
+
+
+# --------------------------------------------------------------------------- #
+# Erro normal ampliado
+# --------------------------------------------------------------------------- #
+
+def normal_error_cases(result: ProfileSensitivity) -> Dict[str, object]:
+    """Casos disponíveis para o visualizador: maior nível de cada família,
+    o combinado e as amostras do lote. ``{rótulo: saída}``."""
+    from construction.simulator import defect_intensity, signed_intensity
+
+    out: Dict[str, object] = {}
+    combined = next((o for o in result.outcomes if o.case.family == "combined"), None)
+    if combined is not None:
+        out["todos combinados"] = combined
+    best: Dict[str, object] = {}
+    for o in result.outcomes:
+        if o.case.family in _FAMILY_ORDER and o.case.realization == 0:
+            cur = best.get(o.case.family)
+            if cur is None or defect_intensity(o.case) > defect_intensity(cur.case):
+                best[o.case.family] = o
+    for fam in _FAMILY_ORDER:
+        if fam in best:
+            o = best[fam]
+            x = signed_intensity(o.case)
+            out[f"{_FAMILY_SHORT[fam]} {100 * x:+.2g}%c" if fam in _SIGNED
+                else f"{_FAMILY_SHORT[fam]} {100 * x:.2g}%c"] = o
+    for o in result.lot:
+        out[f"lote: amostra {o.case.realization + 1}"] = o
+    return out
+
+
+def build_normal_error(result: ProfileSensitivity, case_label: Optional[str] = None,
+                       scale: Optional[float] = None, chord_mm: float = 0.0):
+    """Perfil com o desvio normal ampliado (em cima) e Δn × x/c (embaixo).
+
+    Args:
+        case_label: Caso do painel de cima (chave de :func:`normal_error_cases`);
+            padrão = todos combinados.
+        scale: Fator de ampliação; ``None`` escolhe um que deixe o desvio visível.
+        chord_mm: Corda real [mm]; > 0 acrescenta o eixo em milímetros.
+    """
+    from construction.shape_errors import normal_deviation
+
+    apply_style()
+    cases = normal_error_cases(result)
+    base = next((o for o in result.outcomes if o.case.family == "baseline"), None)
+    fig = plt.figure(figsize=(14, 8.6))
+    if base is None or not cases:
+        ax = fig.add_subplot(111)
+        ax.text(0.5, 0.5, "sem casos", ha="center", va="center", transform=ax.transAxes)
+        return fig
+    nominal = base.case.airfoil
+    gs = fig.add_gridspec(2, 1, height_ratios=[1.25, 1], hspace=0.28)
+    ax_top, ax_bot = fig.add_subplot(gs[0]), fig.add_subplot(gs[1])
+
+    label = case_label if case_label in cases else next(iter(cases))
+    chosen = cases[label]
+    xu, du, xl, dl = normal_deviation(nominal, chosen.case.airfoil)
+    peak = float(np.nanmax(np.abs(np.concatenate([du, dl])))) if du.size else 0.0
+    if scale is None:
+        scale = float(np.clip(0.04 / peak, 1.0, 500.0)) if peak > 0 else 1.0
+        scale = float(np.round(scale, -1)) if scale >= 20 else float(np.round(scale))
+    up, lo = nominal.surfaces()
+    ax_top.fill(np.asarray(nominal.coords)[:, 0], np.asarray(nominal.coords)[:, 1],
+                color="#E4E4E4", zorder=1)
+    ax_top.plot(np.asarray(nominal.coords)[:, 0], np.asarray(nominal.coords)[:, 1],
+                color="#444444", lw=1.0, label="nominal", zorder=2)
+    col = color(1)
+    for surf, dn in ((up, du), (lo, dl)):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            slope = np.gradient(surf[:, 1], surf[:, 0])
+        slope = np.where(np.isfinite(slope), slope, 0.0)
+        sgn = 1.0 if surf is up else -1.0
+        nx, ny = -slope * sgn, np.full_like(slope, sgn)
+        norm_ = np.sqrt(nx ** 2 + ny ** 2)
+        nx, ny = nx / norm_, ny / norm_
+        xs, ys = surf[:, 0] + scale * dn * nx, surf[:, 1] + scale * dn * ny
+        ax_top.plot(xs, ys, color=col, lw=1.6, zorder=3)
+        step = max(1, len(surf) // 45)
+        sel = np.arange(0, len(surf), step)
+        sel = sel[np.abs(dn[sel]) > 0.03 * max(peak, 1e-12)]
+        if sel.size:
+            ax_top.quiver(surf[sel, 0], surf[sel, 1], scale * dn[sel] * nx[sel],
+                          scale * dn[sel] * ny[sel], angles="xy", scale_units="xy", scale=1,
+                          color=col, width=0.0018, headwidth=3, headlength=3.5, zorder=4)
+    ax_top.plot([], [], color=col, lw=1.6, label=f"{label} (desvio ×{scale:g})")
+    ax_top.set_aspect("equal", adjustable="datalim")
+    ax_top.set_xlabel("x/c")
+    ax_top.set_ylabel("y/c")
+    ax_top.legend(fontsize=8, loc="upper right")
+    ax_top.set_title(f"{result.profile}: desvio normal à superfície ampliado ×{scale:g} "
+                     f"(pico {100 * peak:.3g}% c" + (f" = {peak * chord_mm:.2f} mm" if chord_mm > 0 else "")
+                     + ")", fontsize=10)
+
+    # Painel de baixo: um traço por caso de família (+ combinado).
+    lines = [(k, v) for k, v in cases.items() if not k.startswith("lote")]
+    if label.startswith("lote"):
+        lines.append((label, chosen))
+    for j, (k, o) in enumerate(lines):
+        xu2, du2, xl2, dl2 = normal_deviation(nominal, o.case.airfoil)
+        fam = o.case.family
+        c = "#000000" if fam == "combined" else (_family_color(fam) if fam in _FAMILY_ORDER else color(6))
+        lw = 2.0 if k == label else 1.1
+        mk = _FAMILY_MARKERS.get(fam, ".")
+        every = max(1, len(xu2) // 9)
+        ax_bot.plot(xu2, 100 * du2, color=c, lw=lw, label=k, marker=mk, ms=4,
+                    markevery=(j % every, every))
+        ax_bot.plot(xl2, 100 * dl2, color=c, lw=lw, ls="--", marker=mk, ms=4, mfc="none",
+                    markevery=(j % every, every))
+    ax_bot.axhline(0, color="#777777", lw=0.7)
+    ax_bot.set_xlim(0, 1)
+    ax_bot.set_xlabel("x/c   (contínua: extradorso · tracejada: intradorso)")
+    ax_bot.set_ylabel("Δn [% c]  (+ = para fora)")
+    ax_bot.legend(fontsize=7, ncol=3, loc="best")
+    if chord_mm > 0:
+        sec = ax_bot.secondary_yaxis("right", functions=(lambda v: v * chord_mm / 100.0,
+                                                         lambda v: v * 100.0 / chord_mm))
+        sec.set_ylabel("Δn [mm]")
+    return fig
+
+
+def plot_normal_error(result: ProfileSensitivity, destination: Path | str,
+                      chord_mm: float = 0.0, stem: Optional[str] = None) -> Path:
+    fig = build_normal_error(result, chord_mm=chord_mm)
+    return save_figure(fig, Path(destination) / f"{stem or result.profile + '_erro_normal'}.png")
+
+
+# --------------------------------------------------------------------------- #
+# Lote: requisitos e taxa de aprovação
+# --------------------------------------------------------------------------- #
+
+#: Métricas com requisito: (chave, rótulo, sentido) — ``>=`` mínimo, ``<=`` máximo.
+YIELD_METRICS = (("CLmax", "CLmax", ">="), ("CL_CDmax", "(CL/CD)max", ">="),
+                 ("CDmin", "CDmin", "<="))
+
+
+def lot_requirements(result: ProfileSensitivity, loss_percent: float = 5.0,
+                     absolute: Optional[Dict[str, float]] = None) -> Dict[str, float]:
+    """Requisito de cada métrica: absoluto, se dado; senão o nominal com
+    ``loss_percent`` de piora admitida."""
+    absolute = dict(absolute or {})
+    req: Dict[str, float] = {}
+    for key, _, sense in YIELD_METRICS:
+        if key in absolute and absolute[key] is not None and np.isfinite(float(absolute[key])):
+            req[key] = float(absolute[key])
+            continue
+        nom = float(result.baseline_metrics.get(key, np.nan))
+        if np.isfinite(nom):
+            f = loss_percent / 100.0
+            req[key] = nom * (1 - f) if sense == ">=" else nom * (1 + f)
+    return req
+
+
+def lot_yield(result: ProfileSensitivity, requirements: Dict[str, float]) -> Dict[str, object]:
+    """Taxa de aprovação do lote: fração das amostras que atendem cada requisito
+    e todos ao mesmo tempo."""
+    samples = [o for o in result.lot if o.ok]
+    n_total = len(result.lot) + sum(1 for c in result.failed_cases if c.startswith("lot_"))
+    out: Dict[str, object] = {"n": len(samples), "n_total": n_total, "per_metric": {}}
+    if not samples:
+        out["yield"] = float("nan")
+        return out
+    passed = np.ones(len(samples), bool)
+    for key, _, sense in YIELD_METRICS:
+        if key not in requirements:
+            continue
+        v = np.array([o.metrics.get(key, np.nan) for o in samples], float)
+        ok = (v >= requirements[key]) if sense == ">=" else (v <= requirements[key])
+        ok &= np.isfinite(v)
+        out["per_metric"][key] = float(ok.mean())
+        passed &= ok
+    out["passed"] = passed
+    # Amostra que não convergiu conta como reprovada.
+    out["yield"] = float(passed.sum() / max(n_total, 1))
+    return out
+
+
+def build_yield_figure(result: ProfileSensitivity, requirements: Dict[str, float]):
+    """Dispersão do lote com histogramas marginais, requisitos e aprovação."""
+    apply_style()
+    samples = [o for o in result.lot if o.ok]
+    if not samples:
+        fig, ax = plt.subplots(figsize=(10, 4))
+        ax.text(0.5, 0.5, "Sem lote: ligue o Monte Carlo e defina \"amostras do lote\" > 0.",
+                ha="center", va="center", transform=ax.transAxes)
+        ax.axis("off")
+        return fig
+    y = lot_yield(result, requirements)
+    passed = y["passed"]
+    base = result.baseline_metrics
+    fig = plt.figure(figsize=(15, 6.8))
+    outer = fig.add_gridspec(1, 2, wspace=0.28)
+    c_ok, c_bad, c_req = color(0), color(1), "#CC3311"
+    for k, (ykey, yname) in enumerate((("CLmax", "CLmax"), ("CL_CDmax", "(CL/CD)max"))):
+        g = outer[k].subgridspec(2, 2, width_ratios=[4, 1], height_ratios=[1, 4],
+                                 wspace=0.05, hspace=0.05)
+        ax = fig.add_subplot(g[1, 0])
+        hx = fig.add_subplot(g[0, 0], sharex=ax)
+        hy = fig.add_subplot(g[1, 1], sharey=ax)
+        xv = np.array([o.metrics.get("CDmin", np.nan) for o in samples], float)
+        yv = np.array([o.metrics.get(ykey, np.nan) for o in samples], float)
+        ax.scatter(xv[passed], yv[passed], s=26, color=c_ok, label="atende", zorder=3)
+        ax.scatter(xv[~passed], yv[~passed], s=34, color=c_bad, marker="x", label="reprova", zorder=3)
+        ax.scatter([base.get("CDmin", np.nan)], [base.get(ykey, np.nan)], marker="*", s=260,
+                   color="#111111", zorder=4, label="nominal")
+        if "CDmin" in requirements:
+            ax.axvline(requirements["CDmin"], color=c_req, ls="--", lw=1.3)
+            ax.annotate(f"CDmin ≤ {requirements['CDmin']:.4f}", (requirements["CDmin"], 1.0),
+                        xycoords=("data", "axes fraction"), xytext=(4, -12),
+                        textcoords="offset points", fontsize=7, color=c_req)
+        if ykey in requirements:
+            ax.axhline(requirements[ykey], color=c_req, ls="--", lw=1.3)
+            ax.annotate(f"{yname} ≥ {requirements[ykey]:.3g}", (0.0, requirements[ykey]),
+                        xycoords=("axes fraction", "data"), xytext=(4, 4),
+                        textcoords="offset points", fontsize=7, color=c_req)
+        fx, fy = np.isfinite(xv), np.isfinite(yv)
+        hx.hist(xv[fx], bins=12, color="#999999")
+        hy.hist(yv[fy], bins=12, color="#999999", orientation="horizontal")
+        for h in (hx, hy):
+            h.tick_params(labelbottom=False, labelleft=False)
+            h.grid(alpha=0.2)
+        ax.set_xlabel("CDmin")
+        ax.set_ylabel(yname)
+        ax.grid(alpha=0.25)
+        if k == 0:
+            ax.legend(fontsize=8, loc="best")
+    pm = y["per_metric"]
+    detail = "  ·  ".join(f"{name}: {100 * pm[key]:.0f}%" for key, name, _ in YIELD_METRICS if key in pm)
+    fig.suptitle(f"{result.profile}: lote de {y['n_total']} perfis fabricados, aprovação "
+                 f"{100 * y['yield']:.0f}% (todos os requisitos)   ·   {detail}", fontsize=11)
+    return fig
+
+
+def plot_yield(result: ProfileSensitivity, requirements: Dict[str, float],
+               destination: Path | str, stem: Optional[str] = None) -> Optional[Path]:
+    if not result.lot:
+        return None
+    fig = build_yield_figure(result, requirements)
+    return save_figure(fig, Path(destination) / f"{stem or result.profile + '_aprovacao'}.png")

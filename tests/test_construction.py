@@ -210,7 +210,7 @@ class TestCaseGeneration:
         families = {case.family for case in cases}
         assert families == {
             "baseline", "roughness", "waviness", "leading_edge",
-            "trailing_gap", "combined",
+            "trailing_gap", "thickness", "camber", "step", "combined",
         }
 
     def test_disabled_families_absent(self, naca2412):
@@ -220,6 +220,9 @@ class TestCaseGeneration:
             trailing_gap=TrailingGapConfig(enabled=False),
             include_combined=False,
         )
+        config.thickness.enabled = False
+        config.camber.enabled = False
+        config.step.enabled = False
         cases = generate_defect_cases(naca2412, config)
         families = {case.family for case in cases}
         assert families == {"baseline", "leading_edge"}

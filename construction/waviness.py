@@ -217,6 +217,7 @@ def apply_waviness(
     name_suffix: str = "",
     chord_mm: Optional[float] = None,
     seed: Optional[int] = None,
+    bay_values: Optional[Tuple[np.ndarray, np.ndarray]] = None,
 ) -> Airfoil:
     """Aplica o abaulamento entre nervuras.
 
@@ -230,6 +231,9 @@ def apply_waviness(
             ``rib_spacing_mm``), o número de bolhas sai da geometria real.
         seed: Semente para a variabilidade entre vãos. ``None`` desativa o
             sorteio e usa amplitude uniforme — o comportamento determinístico.
+        bay_values: Amplitudes relativas já amostradas ``(extradorso,
+            intradorso)``, uma por vão (ex.: do hipercubo latino). Têm
+            prioridade sobre ``seed``.
 
     Returns:
         Novo perfil. Com ``amplitude = 0`` retorna cópia exata do original.
@@ -240,16 +244,24 @@ def apply_waviness(
     upper, lower = airfoil.surfaces()
 
     n_bays = bay_count(config, chord_mm)
-    if seed is not None and config.bay_amplitude_cv > 0:
+    amps_lower = None
+    if bay_values is not None:
+        bay_amplitudes = np.asarray(bay_values[0], float)[:n_bays]
+        amps_lower = np.asarray(bay_values[1], float)[:n_bays]
+    elif seed is not None and config.bay_amplitude_cv > 0:
         rng = np.random.default_rng(seed)
         bay_amplitudes = sample_bay_amplitudes(
             n_bays, config.bay_amplitude_cv, rng
         )
+        if config.independent_surfaces:
+            amps_lower = sample_bay_amplitudes(n_bays, config.bay_amplitude_cv, rng)
     else:
         bay_amplitudes = None
+    if amps_lower is None:
+        amps_lower = bay_amplitudes
 
     shape_upper = bay_waviness_shape(upper[:, 0], config, n_bays, bay_amplitudes)
-    shape_lower = bay_waviness_shape(lower[:, 0], config, n_bays, bay_amplitudes)
+    shape_lower = bay_waviness_shape(lower[:, 0], config, n_bays, amps_lower)
 
     new_upper = upper.copy()
     new_lower = lower.copy()
@@ -258,6 +270,35 @@ def apply_waviness(
 
     coords = np.vstack([new_upper[::-1], new_lower[1:]])
     return Airfoil(f"{airfoil.name}{name_suffix}", coords, airfoil.source)
+
+
+def lhs_bay_amplitudes(
+    n_samples: int, n_bays: int, config: WavinessConfig, rng: np.random.Generator,
+) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """Amplitudes relativas por vão para ``n_samples`` realizações, por LHS.
+
+    Cada vão (e, com ``independent_surfaces``, cada lado) é uma dimensão do
+    hipercubo; os quantis uniformes viram normais com média 1 e desvio
+    ``bay_amplitude_cv``, cortadas em zero como no sorteio puro.
+    """
+    from scipy.stats import norm
+
+    from construction.shape_errors import latin_hypercube
+
+    cv = max(float(config.bay_amplitude_cv), 0.0)
+    if cv <= 0:
+        ones = np.ones(n_bays)
+        return [(ones, ones) for _ in range(n_samples)]
+    d = n_bays * (2 if config.independent_surfaces else 1)
+    u = latin_hypercube(n_samples, d, rng)
+    z = norm.ppf(np.clip(u, 1e-6, 1 - 1e-6))
+    a = np.clip(1.0 + cv * z, 0.0, None)
+    out = []
+    for row in a:
+        up = row[:n_bays]
+        lo = row[n_bays:] if config.independent_surfaces else up
+        out.append((up, lo))
+    return out
 
 
 def waviness_levels(config: WavinessConfig) -> List[float]:

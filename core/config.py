@@ -650,6 +650,9 @@ class WavinessConfig:
     #: Coeficiente de variação da amplitude entre vãos. 0 = todos idênticos.
     #: Usado pelas realizações de Monte Carlo.
     bay_amplitude_cv: float = 0.35
+    #: Nas realizações, sortear extradorso e intradorso separadamente (peças
+    #: entelhadas ou moldadas em duas metades não saem iguais dos dois lados).
+    independent_surfaces: bool = True
 
 
 @dataclass
@@ -689,6 +692,72 @@ class TrailingGapConfig:
 
 
 @dataclass
+class ThicknessErrorConfig:
+    """Espessura máxima fora do nominal (molde, fresa, lixamento).
+
+    Attributes:
+        deltas: Variação da espessura máxima, em fração da corda, com sinal
+            (negativo = mais fino). A forma da distribuição é mantida.
+    """
+
+    enabled: bool = True
+    deltas: List[float] = field(default_factory=lambda: [-0.004, 0.004])
+
+
+@dataclass
+class CamberErrorConfig:
+    """Arqueamento máximo fora do nominal (empenamento, contração de molde).
+
+    Attributes:
+        deltas: Variação do arqueamento máximo, em fração da corda, com sinal.
+            Em perfil simétrico vira uma parábola 4x(1-x) de amplitude delta.
+    """
+
+    enabled: bool = True
+    deltas: List[float] = field(default_factory=lambda: [-0.004, 0.004])
+
+
+@dataclass
+class StepConfig:
+    """Degrau ou junta: faixa da superfície deslocada (emenda, fita, borda).
+
+    Attributes:
+        heights: Altura do degrau em fração da corda, com sinal (+ para fora).
+        position: Início da faixa [x/c] (fim do chapeamento do bordo de ataque,
+            por padrão).
+        length: Largura da faixa [c].
+        ramp: Largura das rampas de subida e descida [c].
+        surface: ``upper``, ``lower`` ou ``both``.
+    """
+
+    enabled: bool = True
+    heights: List[float] = field(default_factory=lambda: [-0.0008, 0.0008])
+    position: float = 0.15
+    length: float = 0.05
+    ramp: float = 0.01
+    surface: str = "upper"
+
+
+@dataclass
+class ChordwiseConfig:
+    """Mapa de sensibilidade ao longo da corda.
+
+    Um calombo de Hicks-Henne é passeado de ``x_min`` a ``x_max`` e a variação
+    de CL e CD é registrada em cada ângulo: mostra as zonas críticas do perfil.
+    Custa ``n_positions`` polares a mais por perfil.
+    """
+
+    enabled: bool = True
+    n_positions: int = 12
+    x_min: float = 0.02
+    x_max: float = 0.95
+    amplitude: float = 0.002
+    #: Expoente de Hicks-Henne: maior = calombo mais estreito.
+    width: float = 3.0
+    surface: str = "upper"
+
+
+@dataclass
 class MonteCarloConfig:
     """Realizações aleatórias por caso de defeito.
 
@@ -707,10 +776,20 @@ class MonteCarloConfig:
     enabled: bool = False
     n_realizations: int = 10
     random_seed: int = 4242
+    #: ``lhs`` (hipercubo latino) ou ``random`` (sorteio puro).
+    sampling: str = "lhs"
+    #: Perfis de um lote fabricado: cada amostra sorteia todos os defeitos ao
+    #: mesmo tempo, dentro das faixas configuradas (LHS). Alimenta a envoltória
+    #: das polares e a taxa de aprovação. 0 desliga.
+    lot_samples: int = 30
 
     def validate(self) -> None:
         if self.n_realizations < 1:
             raise ConfigError("monte_carlo.n_realizations deve ser >= 1.")
+        if self.sampling not in ("lhs", "random"):
+            raise ConfigError("monte_carlo.sampling deve ser lhs ou random.")
+        if self.lot_samples < 0:
+            raise ConfigError("monte_carlo.lot_samples não pode ser negativo.")
 
 
 @dataclass
@@ -721,6 +800,10 @@ class ConstructionConfig:
     waviness: WavinessConfig = field(default_factory=WavinessConfig)
     leading_edge: LeadingEdgeConfig = field(default_factory=LeadingEdgeConfig)
     trailing_gap: TrailingGapConfig = field(default_factory=TrailingGapConfig)
+    thickness: ThicknessErrorConfig = field(default_factory=ThicknessErrorConfig)
+    camber: CamberErrorConfig = field(default_factory=CamberErrorConfig)
+    step: StepConfig = field(default_factory=StepConfig)
+    chordwise: ChordwiseConfig = field(default_factory=ChordwiseConfig)
     monte_carlo: MonteCarloConfig = field(default_factory=MonteCarloConfig)
     include_combined: bool = True
     #: Pesos do índice de sensibilidade. Chaves = nomes de métricas.
@@ -743,6 +826,12 @@ class ConstructionConfig:
     #: tolerância de fabricação ligada ao estol.
     tolerance_stall_deg: float = 1.0
     tolerance_clmax: float = 0.05
+    #: Requisito padrão da taxa de aprovação do lote: cada métrica pode piorar
+    #: até esta porcentagem em relação ao perfil ideal.
+    yield_loss_percent: float = 5.0
+    #: Requisitos absolutos (substituem o padrão): ``CLmax`` e ``CL_CDmax``
+    #: mínimos, ``CDmin`` máximo. Vazio = usar ``yield_loss_percent``.
+    requirements: Dict[str, float] = field(default_factory=dict)
 
     def validate(self) -> None:
         w = self.waviness
@@ -757,6 +846,12 @@ class ConstructionConfig:
         if self.waviness.bay_amplitude_cv < 0:
             raise ConfigError("construction.waviness.bay_amplitude_cv não pode ser negativo.")
         self.monte_carlo.validate()
+        if self.step.surface not in ("upper", "lower", "both"):
+            raise ConfigError("construction.step.surface inválido.")
+        if self.chordwise.surface not in ("upper", "lower", "both"):
+            raise ConfigError("construction.chordwise.surface inválido.")
+        if not 0.0 < self.chordwise.x_min < self.chordwise.x_max < 1.0:
+            raise ConfigError("construction.chordwise: x_min e x_max devem estar em (0, 1).")
         if not self.sensitivity_weights:
             raise ConfigError("construction: sensitivity_weights vazio.")
 
@@ -1794,6 +1889,10 @@ for _klass in (
     WavinessConfig,
     LeadingEdgeConfig,
     TrailingGapConfig,
+    ThicknessErrorConfig,
+    CamberErrorConfig,
+    StepConfig,
+    ChordwiseConfig,
     MonteCarloConfig,
     PerformanceConfig,
     Analysis3DConfig,

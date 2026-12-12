@@ -179,13 +179,35 @@ class SensitivityTab(BaseTab):
         ttk.Label(
             mc_box, textvariable=self.mc_cost, foreground="#B8860B", font=("", 8),
         ).grid(row=1, column=1, sticky="w", padx=6)
+        self.mc_lot = LabeledEntry(
+            mc_box, "Amostras do lote", 30, "int", width=10,
+            tooltip="Perfis fabricados com todos os defeitos sorteados juntos: alimentam a "
+                    "envoltória das polares e a taxa de aprovação. 0 desliga.",
+        )
+        self.mc_lot.grid(row=3, column=0, sticky="ew")
+        self.mc_lot.entry.bind("<KeyRelease>", lambda _e: self._update_cost_estimate())
+        self.mc_sampling = tk.StringVar(value="hipercubo latino")
+        ttk.Combobox(mc_box, textvariable=self.mc_sampling,
+                     values=["hipercubo latino", "sorteio puro"], state="readonly",
+                     width=16).grid(row=3, column=1, sticky="w", **PADDING)
+        self.mc_independent = tk.BooleanVar(value=True)
+        ttk.Checkbutton(mc_box, text="Extradorso e intradorso sorteados separadamente",
+                        variable=self.mc_independent).grid(row=4, column=0, columnspan=2,
+                                                           sticky="w", **PADDING)
+        self.yield_loss = LabeledEntry(
+            mc_box, "Piora admitida no lote [%]", 5.0, "float", width=10,
+            tooltip="Requisito padrão da taxa de aprovação: CLmax e (CL/CD)max até X% abaixo "
+                    "do nominal e CDmin até X% acima.",
+        )
+        self.yield_loss.grid(row=5, column=0, sticky="ew")
 
         ttk.Label(
             mc_box,
             text="Cada vão de nervura recebe amplitude sorteada. O índice deixa de ser "
                  "um número e passa a ter média e desvio — permitindo saber se a "
                  "diferença entre dois perfis é maior que a variabilidade da própria "
-                 "fabricação. Multiplica o tempo de execução.",
+                 "fabricação. O hipercubo latino cobre a faixa de forma uniforme com menos "
+                 "amostras que o sorteio puro. Multiplica o tempo de execução.",
             foreground="#666666", font=("", 8), wraplength=520, justify="left",
         ).grid(row=2, column=0, columnspan=2, sticky="w", padx=6)
         mc_box.columnconfigure(0, weight=1)
@@ -227,6 +249,66 @@ class SensitivityTab(BaseTab):
         ).grid(row=5, column=1, sticky="w", **PADDING)
         le_box.columnconfigure(0, weight=1)
         le_box.columnconfigure(1, weight=1)
+
+        # --- espessura, arqueamento e degrau ---------------------------------- #
+        shape_box = ttk.LabelFrame(parent, text="Espessura, arqueamento e degrau/junta")
+        shape_box.pack(fill="x", padx=6, pady=6)
+        self.thickness_enabled = tk.BooleanVar(value=True)
+        ttk.Checkbutton(shape_box, text="Espessura máxima fora do nominal",
+                        variable=self.thickness_enabled).grid(row=0, column=0, sticky="w", **PADDING)
+        self.thickness_deltas = tk.StringVar(value="-0.004, 0.004")
+        ttk.Entry(shape_box, textvariable=self.thickness_deltas, width=22).grid(
+            row=0, column=1, sticky="ew", **PADDING)
+        self.camber_enabled = tk.BooleanVar(value=True)
+        ttk.Checkbutton(shape_box, text="Arqueamento máximo fora do nominal",
+                        variable=self.camber_enabled).grid(row=1, column=0, sticky="w", **PADDING)
+        self.camber_deltas = tk.StringVar(value="-0.004, 0.004")
+        ttk.Entry(shape_box, textvariable=self.camber_deltas, width=22).grid(
+            row=1, column=1, sticky="ew", **PADDING)
+        self.step_enabled = tk.BooleanVar(value=True)
+        ttk.Checkbutton(shape_box, text="Degrau/junta: alturas [c]",
+                        variable=self.step_enabled).grid(row=2, column=0, sticky="w", **PADDING)
+        self.step_heights = tk.StringVar(value="-0.0008, 0.0008")
+        ttk.Entry(shape_box, textvariable=self.step_heights, width=22).grid(
+            row=2, column=1, sticky="ew", **PADDING)
+        self.step_position = LabeledEntry(shape_box, "Início do degrau [c]", 0.15, "float", width=10)
+        self.step_length = LabeledEntry(shape_box, "Largura da faixa [c]", 0.05, "float", width=10)
+        self.step_ramp = LabeledEntry(shape_box, "Rampa [c]", 0.01, "float", width=10)
+        self.step_position.grid(row=3, column=0, sticky="ew")
+        self.step_length.grid(row=3, column=1, sticky="ew")
+        self.step_ramp.grid(row=4, column=0, sticky="ew")
+        self.step_surface = tk.StringVar(value="upper")
+        ttk.Combobox(shape_box, textvariable=self.step_surface, values=["upper", "lower", "both"],
+                     state="readonly", width=10).grid(row=4, column=1, sticky="w", **PADDING)
+        ttk.Label(
+            shape_box,
+            text="Valores em fração da corda, com sinal (negativo = mais fino, menos "
+                 "arqueado ou degrau para dentro). O degrau é uma faixa deslocada que começa "
+                 "no início indicado (padrão: fim do chapeamento do bordo de ataque), com "
+                 "rampas curtas em vez de uma parede vertical.",
+            foreground="#666666", font=("", 8), wraplength=520, justify="left",
+        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=6)
+        shape_box.columnconfigure(0, weight=1)
+        shape_box.columnconfigure(1, weight=1)
+
+        # --- mapa ao longo da corda --------------------------------------------- #
+        cw_box = ttk.LabelFrame(parent, text="Mapa ao longo da corda")
+        cw_box.pack(fill="x", padx=6, pady=6)
+        self.cw_enabled = tk.BooleanVar(value=True)
+        ttk.Checkbutton(cw_box, text="Passear um calombo de Hicks-Henne pela corda",
+                        variable=self.cw_enabled, command=self._update_cost_estimate).grid(
+            row=0, column=0, columnspan=2, sticky="w", **PADDING)
+        self.cw_n = LabeledEntry(cw_box, "Nº de posições", 12, "int", width=10)
+        self.cw_amp = LabeledEntry(cw_box, "Altura do calombo [c]", 0.002, "float", width=10)
+        self.cw_n.grid(row=1, column=0, sticky="ew")
+        self.cw_amp.grid(row=1, column=1, sticky="ew")
+        self.cw_n.entry.bind("<KeyRelease>", lambda _e: self._update_cost_estimate())
+        ttk.Label(cw_box, text="Mostra onde a superfície mais pesa em CL e CD, em cada α. "
+                               "Uma polar a mais por posição.",
+                  foreground="#666666", font=("", 8), wraplength=520, justify="left").grid(
+            row=2, column=0, columnspan=2, sticky="w", padx=6)
+        cw_box.columnconfigure(0, weight=1)
+        cw_box.columnconfigure(1, weight=1)
 
         # --- índice de sensibilidade ------------------------------------------- #
         index_box = ttk.LabelFrame(parent, text="Índice de sensibilidade")
@@ -288,7 +370,8 @@ class SensitivityTab(BaseTab):
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
         ttk.Button(
-            frame, text="Gráficos do perfil selecionado (mapa das imperfeições, estol, resposta, tolerâncias)",
+            frame, text="Gráficos do perfil selecionado (imperfeições, envoltória, tornado, "
+                        "corda, aprovação, estol, tolerâncias)",
             command=self.show_profile_plots,
         ).grid(row=1, column=0, columnspan=2, sticky="ew", padx=2, pady=4)
         self.tree.bind("<Double-1>", lambda _e: self.show_profile_plots())
@@ -335,6 +418,27 @@ class SensitivityTab(BaseTab):
 
         self.mc_enabled.set(construction.monte_carlo.enabled)
         self.mc_n.set(construction.monte_carlo.n_realizations)
+        self.mc_lot.set(construction.monte_carlo.lot_samples)
+        self.mc_sampling.set("hipercubo latino" if construction.monte_carlo.sampling == "lhs"
+                             else "sorteio puro")
+        self.mc_independent.set(construction.waviness.independent_surfaces)
+        self.yield_loss.set(construction.yield_loss_percent)
+
+        self.thickness_enabled.set(construction.thickness.enabled)
+        self.thickness_deltas.set(", ".join(f"{v:g}" for v in construction.thickness.deltas))
+        self.camber_enabled.set(construction.camber.enabled)
+        self.camber_deltas.set(", ".join(f"{v:g}" for v in construction.camber.deltas))
+        st = construction.step
+        self.step_enabled.set(st.enabled)
+        self.step_heights.set(", ".join(f"{v:g}" for v in st.heights))
+        self.step_position.set(st.position)
+        self.step_length.set(st.length)
+        self.step_ramp.set(st.ramp)
+        self.step_surface.set(st.surface)
+        cw = construction.chordwise
+        self.cw_enabled.set(cw.enabled)
+        self.cw_n.set(cw.n_positions)
+        self.cw_amp.set(cw.amplitude)
         self._update_cost_estimate()
 
         self.include_combined.set(construction.include_combined)
@@ -398,6 +502,32 @@ class SensitivityTab(BaseTab):
         construction.monte_carlo.n_realizations = max(
             1, self.mc_n.get(construction.monte_carlo.n_realizations)
         )
+        construction.monte_carlo.lot_samples = max(
+            0, self.mc_lot.get(construction.monte_carlo.lot_samples)
+        )
+        construction.monte_carlo.sampling = (
+            "lhs" if self.mc_sampling.get() == "hipercubo latino" else "random"
+        )
+        construction.waviness.independent_surfaces = bool(self.mc_independent.get())
+        construction.yield_loss_percent = self.yield_loss.get(construction.yield_loss_percent)
+
+        construction.thickness.enabled = bool(self.thickness_enabled.get())
+        construction.thickness.deltas = _parse_list(self.thickness_deltas.get(),
+                                                    construction.thickness.deltas)
+        construction.camber.enabled = bool(self.camber_enabled.get())
+        construction.camber.deltas = _parse_list(self.camber_deltas.get(),
+                                                 construction.camber.deltas)
+        st = construction.step
+        st.enabled = bool(self.step_enabled.get())
+        st.heights = _parse_list(self.step_heights.get(), st.heights)
+        st.position = self.step_position.get(st.position)
+        st.length = self.step_length.get(st.length)
+        st.ramp = self.step_ramp.get(st.ramp)
+        st.surface = self.step_surface.get()
+        cw = construction.chordwise
+        cw.enabled = bool(self.cw_enabled.get())
+        cw.n_positions = max(1, self.cw_n.get(cw.n_positions))
+        cw.amplitude = self.cw_amp.get(cw.amplitude)
 
         construction.include_combined = bool(self.include_combined.get())
         construction.aggregate_worst_case = bool(self.worst_case.get())
@@ -448,11 +578,18 @@ class SensitivityTab(BaseTab):
 
     def _update_cost_estimate(self) -> None:
         """Estima o efeito do Monte Carlo sobre o número de execuções."""
-        if not self.mc_enabled.get():
-            self.mc_cost.set("")
+        if not hasattr(self, "mc_lot"):
             return
-        n = max(1, self.mc_n.get(10))
-        self.mc_cost.set(f"→ ~{n}× mais execuções do XFOIL")
+        parts = []
+        if self.mc_enabled.get():
+            n = max(1, self.mc_n.get(10))
+            parts.append(f"ondulação ×{n}")
+            lot = max(0, self.mc_lot.get(0) or 0)
+            if lot:
+                parts.append(f"+{lot} do lote")
+        if getattr(self, "cw_enabled", None) is not None and self.cw_enabled.get():
+            parts.append(f"+{max(1, self.cw_n.get(12) or 12)} do mapa na corda")
+        self.mc_cost.set(("→ polares por perfil: " + ", ".join(parts)) if parts else "")
 
     def show_profile_plots(self) -> None:
         """Abre os gráficos do perfil selecionado no ranking."""
@@ -467,7 +604,7 @@ class SensitivityTab(BaseTab):
             chosen = result.results[0]
         cfg = self.app.app_config.construction
         _profile_plots_window(self, chosen, cfg.tolerance_loss_percent,
-                              cfg.tolerance_stall_deg, cfg.tolerance_clmax)
+                              cfg.tolerance_stall_deg, cfg.tolerance_clmax, cfg)
 
     def on_success(self, result: SensitivityPipelineResult) -> None:
         """Popula o ranking de robustez."""
@@ -509,7 +646,8 @@ def _cell(value: Any) -> str:
 
 
 def _profile_plots_window(master: tk.Misc, result: Any, loss: float,
-                          stall_deg: float = 1.0, clmax_tol: float = 0.05) -> None:
+                          stall_deg: float = 1.0, clmax_tol: float = 0.05,
+                          cfg: Any = None) -> None:
     """Janela com os gráficos de sensibilidade de um perfil."""
     from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
@@ -532,16 +670,24 @@ def _profile_plots_window(master: tk.Misc, result: Any, loss: float,
         ("Mapa de calor", build_defect_heatmap(result)),
         ("Resposta à intensidade", build_dose_response(result, allowed_loss=loss)),
     ]
+    from plots.sensitivity_plots import (
+        build_chordwise_map, build_polar_envelope, build_tornado,
+    )
+
+    figures[1:1] = [("Envoltória das polares", build_polar_envelope(result)),
+                    ("Tornado", build_tornado(result))]
+    if result.chordwise:
+        figures.append(("Ao longo da corda", build_chordwise_map(result)))
     mc = build_monte_carlo_figure(result)
     if mc is not None:
         figures.append(("Monte Carlo (desvio)", mc))
     for title, fig in figures:
         frame = ttk.Frame(nb)
         nb.add(frame, text=title)
-        canvas = FigureCanvasTkAgg(fig, master=frame)
-        NavigationToolbar2Tk(canvas, frame).update()
-        canvas.get_tk_widget().pack(fill="both", expand=True)
-        canvas.draw()
+        _embed(frame, fig)
+    _normal_error_tab(nb, result, cfg)
+    if result.lot:
+        _yield_tab(nb, result, cfg)
 
     frame = ttk.Frame(nb)
     nb.add(frame, text="Tabela do estol")
@@ -571,6 +717,88 @@ def _profile_plots_window(master: tk.Misc, result: Any, loss: float,
         for r in rows:
             tree.insert("", "end", values=[r[c] for c in cols])
         tree.pack(fill="both", expand=True, padx=8, pady=4)
+
+
+def _embed(frame: ttk.Frame, fig: Any) -> Any:
+    from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+
+    holder = ttk.Frame(frame)
+    holder.pack(fill="both", expand=True)
+    canvas = FigureCanvasTkAgg(fig, master=holder)
+    NavigationToolbar2Tk(canvas, holder).update()
+    canvas.get_tk_widget().pack(fill="both", expand=True)
+    canvas.draw()
+    return holder
+
+
+def _normal_error_tab(nb: ttk.Notebook, result: Any, cfg: Any) -> None:
+    """Erro normal ampliado, com escolha do caso e do fator de ampliação."""
+    from plots.sensitivity_plots import build_normal_error, normal_error_cases
+
+    cases = list(normal_error_cases(result))
+    if not cases:
+        return
+    frame = ttk.Frame(nb)
+    nb.add(frame, text="Erro normal")
+    bar = ttk.Frame(frame)
+    bar.pack(fill="x", padx=6, pady=4)
+    ttk.Label(bar, text="Caso:").pack(side="left")
+    case_var = tk.StringVar(value=cases[0])
+    ttk.Combobox(bar, textvariable=case_var, values=cases, state="readonly",
+                 width=30).pack(side="left", padx=4)
+    ttk.Label(bar, text="Ampliação (0 = automática):").pack(side="left", padx=(12, 2))
+    scale_var = tk.StringVar(value="0")
+    ttk.Spinbox(bar, from_=0, to=500, increment=5, textvariable=scale_var,
+                width=6).pack(side="left")
+    chord = float(getattr(getattr(cfg, "waviness", None), "chord_mm", 0.0) or 0.0)
+    state = {"holder": None}
+
+    def redraw(*_a) -> None:
+        try:
+            scale = float(scale_var.get().replace(",", "."))
+        except ValueError:
+            scale = 0.0
+        if state["holder"] is not None:
+            state["holder"].destroy()
+        fig = build_normal_error(result, case_var.get(), scale if scale > 0 else None, chord)
+        state["holder"] = _embed(frame, fig)
+
+    ttk.Button(bar, text="Atualizar", command=redraw).pack(side="left", padx=8)
+    case_var.trace_add("write", redraw)
+    redraw()
+
+
+def _yield_tab(nb: ttk.Notebook, result: Any, cfg: Any) -> None:
+    """Lote fabricado: requisitos editáveis e taxa de aprovação."""
+    from plots.sensitivity_plots import YIELD_METRICS, build_yield_figure, lot_requirements
+
+    frame = ttk.Frame(nb)
+    nb.add(frame, text="Aprovação do lote")
+    loss = float(getattr(cfg, "yield_loss_percent", 5.0) or 5.0)
+    req0 = lot_requirements(result, loss, getattr(cfg, "requirements", None))
+    bar = ttk.Frame(frame)
+    bar.pack(fill="x", padx=6, pady=4)
+    vars_: Dict[str, tk.StringVar] = {}
+    for key, name, sense in YIELD_METRICS:
+        ttk.Label(bar, text=f"{name} {'≥' if sense == '>=' else '≤'}").pack(side="left", padx=(8, 2))
+        v = tk.StringVar(value=f"{req0.get(key, float('nan')):.4g}")
+        ttk.Entry(bar, textvariable=v, width=9).pack(side="left")
+        vars_[key] = v
+    state = {"holder": None}
+
+    def redraw() -> None:
+        req = {}
+        for key, v in vars_.items():
+            try:
+                req[key] = float(v.get().replace(",", "."))
+            except ValueError:
+                continue
+        if state["holder"] is not None:
+            state["holder"].destroy()
+        state["holder"] = _embed(frame, build_yield_figure(result, req))
+
+    ttk.Button(bar, text="Recalcular aprovação", command=redraw).pack(side="left", padx=10)
+    redraw()
 
 
 def _parse_list(text: str, fallback: List[float]) -> List[float]:

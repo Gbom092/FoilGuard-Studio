@@ -1,4 +1,4 @@
-"""Geração do relatório consolidado em HTML.
+"""Geração do relatório consolidado em HTML (e em PDF).
 
 O formato HTML foi preferido ao PDF por três razões práticas: não exige
 dependência externa de renderização (LaTeX, wkhtmltopdf), permite tabelas
@@ -10,6 +10,11 @@ projeto.
 Todas as imagens são incorporadas em base64, de modo que o arquivo ``.html``
 seja **autocontido**: pode ser enviado por e-mail ou anexado ao relatório da
 equipe sem carregar uma pasta de figuras junto.
+
+O mesmo conteúdo pode ser gravado em PDF (:meth:`ReportBuilder.save_pdf`), com
+o ReportLab. Cada bloco é guardado também numa forma neutra, e o PDF é montado
+a partir dela: tabelas largas são divididas em partes, figuras ocupam a largura
+da página e os blocos recolhíveis viram seções normais.
 """
 
 from __future__ import annotations
@@ -83,21 +88,26 @@ class ReportBuilder:
         self.title = title
         self.subtitle = subtitle
         self._parts: List[str] = []
+        #: Os mesmos blocos numa forma neutra, para o PDF.
+        self._blocks: List[tuple] = []
 
     # -- blocos ------------------------------------------------------------- #
     def heading(self, text: str, level: int = 2) -> "ReportBuilder":
         """Adiciona um título de seção."""
         self._parts.append(f"<h{level}>{html.escape(text)}</h{level}>")
+        self._blocks.append(("heading", text, level))
         return self
 
     def paragraph(self, text: str) -> "ReportBuilder":
         """Adiciona um parágrafo (aceita HTML já escapado no chamador)."""
         self._parts.append(f"<p>{text}</p>")
+        self._blocks.append(("paragraph", text))
         return self
 
     def note(self, text: str, kind: str = "note") -> "ReportBuilder":
         """Adiciona uma caixa de aviso (``note``) ou de falha (``fail``)."""
         self._parts.append(f'<div class="{kind}">{text}</div>')
+        self._blocks.append(("note", text, kind))
         return self
 
     def cards(self, items: Mapping[str, Any]) -> "ReportBuilder":
@@ -108,6 +118,7 @@ class ReportBuilder:
             for k, v in items.items()
         )
         self._parts.append(f'<div class="grid">{cells}</div>')
+        self._blocks.append(("cards", dict(items)))
         return self
 
     def table(
@@ -130,9 +141,12 @@ class ReportBuilder:
         """
         if not rows:
             self._parts.append("<p class='sub'>(sem dados)</p>")
+            self._blocks.append(("paragraph", "(sem dados)"))
             return self
 
         cols = list(columns) if columns else list(rows[0].keys())
+        self._blocks.append(("table", [dict(r) for r in rows[:max_rows]], cols,
+                             highlight_first, len(rows)))
         head = "".join(f"<th>{html.escape(str(c))}</th>" for c in cols)
 
         body: List[str] = []
@@ -179,6 +193,7 @@ class ReportBuilder:
             f'<figure><img src="data:image/png;base64,{encoded}" '
             f'alt="{html.escape(caption or file.stem)}">{caption_html}</figure>'
         )
+        self._blocks.append(("image", str(file), caption))
         return self
 
     def images(self, paths: Iterable[Path | str], captions: Optional[Sequence[str]] = None) -> "ReportBuilder":
@@ -194,6 +209,7 @@ class ReportBuilder:
             f"<details><summary>{html.escape(summary)}</summary>"
             f"{''.join(content_builder._parts)}</details>"
         )
+        self._blocks.append(("section", summary, list(content_builder._blocks)))
         return self
 
     def key_values(self, data: Mapping[str, Any], title: str = "") -> "ReportBuilder":
@@ -249,6 +265,28 @@ perfis e não substituem ensaio em túnel de vento ou análise 3D da asa.
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(self.render(), encoding="utf-8")
         logger.info("Relatório gerado: %s", target)
+        return target
+
+    def save_pdf(self, path: Path | str) -> Optional[Path]:
+        """Grava o relatório em PDF (precisa do ReportLab: ``pip install reportlab``).
+
+        Returns:
+            O caminho escrito, ou ``None`` se o ReportLab não estiver instalado
+            ou a montagem falhar (o HTML continua valendo).
+        """
+        try:
+            from iolayer.pdf_report import render_pdf
+        except ImportError as exc:
+            logger.warning("PDF não gerado (%s). Instale com: pip install reportlab", exc)
+            return None
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            render_pdf(self.title, self.subtitle, self._blocks, target)
+        except Exception as exc:  # noqa: BLE001 - o PDF nunca derruba o relatório
+            logger.warning("PDF não gerado: %s", exc)
+            return None
+        logger.info("Relatório PDF gerado: %s", target)
         return target
 
 
