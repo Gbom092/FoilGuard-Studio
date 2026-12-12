@@ -1149,6 +1149,13 @@ a envoltória das polares e a taxa de aprovação. Custa `lot_samples` polares p
 perfil. Na aba 3 o campo *Amostras do lote* fica no quadro do Monte Carlo, e o
 texto ao lado estima quantas polares cada perfil vai custar.
 
+Quando uma amostra do lote (ou o caso combinado) não converge, a tabela de
+casos que não convergiram e a seção do lote no relatório listam os defeitos
+dela do mais extremo para o menos extremo, com a posição de cada um na faixa
+sorteada (100% = o maior nível configurado). O defeito que aparece no topo de
+várias amostras que falharam é o suspeito mais provável. A aba `lote` da
+planilha traz também as amostras que não convergiram, com `convergiu = não`.
+
 ### Gráficos para decidir
 
 Os gráficos respondem a três perguntas: qual o impacto no voo, onde está o

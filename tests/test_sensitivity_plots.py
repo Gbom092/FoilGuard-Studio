@@ -266,3 +266,21 @@ def test_report_pdf(tmp_path):
     rb.collapsible("perfil", inner)
     out = rb.save_pdf(tmp_path / "r.pdf")
     assert out is not None and out.stat().st_size > 1000
+
+
+def test_failed_lot_sample_is_described(full_result):
+    from construction.simulator import describe_case
+    from plots import sensitivity_plots as sp
+
+    cfg = ConstructionConfig()
+    case = DefectCase(label="lot_s003", family="lot", airfoil=_airfoil(), realization=3,
+                      parameters={"roughness_k": 0.00015, "waviness_amplitude": 0.019,
+                                  "thickness_delta": -0.002})
+    text = describe_case(case, cfg)
+    # A ondulação (95% da faixa) vem antes da espessura (50%) e da rugosidade (10%).
+    assert text.index("ondulação") < text.index("espessura") < text.index("rugosidade")
+    assert "95% da faixa" in text
+    full_result.lot.append(DefectOutcome(case=case, polar=Polar(name="x", data={}, status="failed")))
+    y = sp.lot_yield(full_result, sp.lot_requirements(full_result, 5.0))
+    assert y["n_total"] == 9 and y["n"] == 8
+    assert "lote: amostra 4 (não convergiu)" in sp.normal_error_cases(full_result)

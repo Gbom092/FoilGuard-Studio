@@ -29,6 +29,7 @@ from pipelines.context import (
     RunContext,
     quarantine_run_failures,
 )
+from construction.simulator import describe_case
 from plots.sensitivity_plots import (
     RESPONSE_METRICS,
     plot_defect_heatmap,
@@ -145,8 +146,12 @@ def run_sensitivity(
         )
         result = simulator.analyze_profile(airfoil)
         outcome.results.append(result)
+        cases = {o.case.label: o.case for o in result.outcomes + result.lot + result.chordwise}
         for case in result.failed_cases:
-            outcome.failures.append((f"{airfoil.name}/{case}", "não convergiu"))
+            reason = "não convergiu"
+            if case in cases:
+                reason += ": " + describe_case(cases[case], context.config.construction)
+            outcome.failures.append((f"{airfoil.name}/{case}", reason))
 
         _export_profile_outputs(
             context, result, save_defect_geometries, generate_plots
@@ -254,13 +259,14 @@ def _lot_rows(results: Sequence[ProfileSensitivity], cfg) -> List[Dict[str, obje
             continue
         req = lot_requirements(result, cfg.yield_loss_percent, cfg.requirements)
         y = lot_yield(result, req)
-        passed = list(y.get("passed", []))
-        for i, o in enumerate(o for o in result.lot if o.ok):
-            row: Dict[str, object] = {"perfil": result.profile, "amostra": o.case.realization + 1}
+        passed = iter(list(y.get("passed", [])))
+        for o in result.lot:
+            row: Dict[str, object] = {"perfil": result.profile, "amostra": o.case.realization + 1,
+                                      "caso": o.case.label, "convergiu": o.ok}
             row.update({f"{k} [c]": v for k, v in o.case.parameters.items()})
             for key, _, _ in YIELD_METRICS:
                 row[key] = o.metrics.get(key, float("nan"))
-            row["aprovado"] = bool(passed[i]) if i < len(passed) else False
+            row["aprovado"] = bool(next(passed, False)) if o.ok else False
             rows.append(row)
     return rows
 
@@ -561,7 +567,11 @@ def build_sensitivity_report(
 
     if outcome.failures:
         report.heading("6. Casos que não convergiram")
-        report.table([{"item": n, "motivo": r} for n, r in outcome.failures])
+        report.table([
+            {"item": n, "motivo": r.split(":", 1)[0],
+             "imperfeições (do mais ao menos extremo)": r.split(":", 1)[1].strip() if ":" in r else ""}
+            for n, r in outcome.failures
+        ])
         report.note(
             "Casos que não convergem são frequentemente informativos: um defeito "
             "que impede a convergência do XFOIL costuma indicar separação massiva, "
@@ -653,6 +663,16 @@ def _report_new_sections(inner: ReportBuilder, result: ProfileSensitivity, plots
         rows.append({"requisito": "todos ao mesmo tempo", "nominal": None,
                      "aprovação [%]": 100 * y["yield"]})
         inner.table(rows)
+        failed = [o for o in result.lot if not o.ok]
+        if failed:
+            inner.paragraph(
+                f"{len(failed)} amostra(s) do lote não convergiram. Abaixo, os defeitos de cada "
+                "uma, do mais extremo para o menos extremo (% da faixa: 100% = o maior nível "
+                "configurado). Um defeito que aparece no topo de várias delas é o suspeito "
+                "mais provável; confirme no tornado ou rodando só ele."
+            )
+            inner.table([{"amostra": o.case.label, "imperfeições": describe_case(o.case, cfg)}
+                         for o in failed])
 
 
 def _uncertainty_reading(outcome: SensitivityPipelineResult) -> str:

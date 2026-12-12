@@ -1355,7 +1355,7 @@ def normal_error_cases(result: ProfileSensitivity) -> Dict[str, object]:
             out[f"{_FAMILY_SHORT[fam]} {100 * x:+.2g}%c" if fam in _SIGNED
                 else f"{_FAMILY_SHORT[fam]} {100 * x:.2g}%c"] = o
     for o in result.lot:
-        out[f"lote: amostra {o.case.realization + 1}"] = o
+        out[f"lote: amostra {o.case.realization + 1}" + ("" if o.ok else " (não convergiu)")] = o
     return out
 
 
@@ -1485,7 +1485,8 @@ def lot_yield(result: ProfileSensitivity, requirements: Dict[str, float]) -> Dic
     """Taxa de aprovação do lote: fração das amostras que atendem cada requisito
     e todos ao mesmo tempo."""
     samples = [o for o in result.lot if o.ok]
-    n_total = len(result.lot) + sum(1 for c in result.failed_cases if c.startswith("lot_"))
+    # O lote guarda também as amostras que não convergiram (sem métricas).
+    n_total = len(result.lot)
     out: Dict[str, object] = {"n": len(samples), "n_total": n_total, "per_metric": {}}
     if not samples:
         out["yield"] = float("nan")

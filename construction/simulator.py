@@ -510,6 +510,61 @@ def _build_combined_case(
     )
 
 
+#: Nome curto de cada parâmetro sorteado no lote (e do caso combinado).
+LOT_PARAM_LABELS: Dict[str, str] = {
+    "roughness_k": "rugosidade",
+    "waviness_amplitude": "ondulação",
+    "le_amplitude": "bordo de ataque",
+    "trailing_gap": "folga no BF",
+    "thickness_delta": "espessura",
+    "camber_delta": "arqueamento",
+    "step_height": "degrau",
+}
+
+
+def describe_case(case: "DefectCase", config: Optional[ConstructionConfig] = None) -> str:
+    """Imperfeições de um caso em texto, para tabelas de falhas.
+
+    No lote e no caso combinado lista cada defeito com o valor em % da corda
+    e, com ``config``, a posição dentro da faixa sorteada (100% = extremo),
+    do mais extremo para o menos: o primeiro é o suspeito mais provável de
+    uma falha de convergência.
+    """
+    p = case.parameters
+    if case.family in ("lot", "combined"):
+        ranges = lot_ranges(config) if config is not None else {}
+        items = []
+        for key, label in LOT_PARAM_LABELS.items():
+            if key not in p:
+                continue
+            v = float(p[key])
+            frac = None
+            if key in ranges:
+                lo, hi = ranges[key]
+                edge = hi if v >= 0 else lo
+                frac = abs(v / edge) if edge else None
+            items.append((frac if frac is not None else -1.0, label, v, frac))
+        items.sort(key=lambda t: -t[0])
+        parts = []
+        for _, label, v, frac in items:
+            txt = f"{label} {100 * v:+.3g}%c" if key_signed(label) else f"{label} {100 * v:.3g}%c"
+            if frac is not None:
+                txt += f" ({100 * frac:.0f}% da faixa)"
+            parts.append(txt)
+        return "; ".join(parts)
+    if case.family == "chordwise":
+        return f"calombo de {100 * float(p.get('amplitude', 0)):.2g}%c em x/c = {float(p.get('x', 0)):.2f}"
+    x = signed_intensity(case)
+    label = FAMILY_LABELS.get(case.family, case.family).split(" (")[0]
+    if math.isfinite(x):
+        return f"{label} {100 * x:+.3g}%c" if case.family in SIGNED_FAMILIES else f"{label} {100 * x:.3g}%c"
+    return label
+
+
+def key_signed(label: str) -> bool:
+    return label in ("espessura", "arqueamento", "degrau")
+
+
 def lot_ranges(config: ConstructionConfig) -> Dict[str, Tuple[float, float]]:
     """Faixa de cada defeito habilitado no lote: ``{parâmetro: (mín, máx)}``.
 
@@ -870,13 +925,18 @@ class ConstructionSensitivitySimulator:
         for extra, target in ((lot_cases, result.lot), (chord_cases, result.chordwise)):
             for case in extra:
                 polar = polars.get(f"{airfoil.name}__{case.label}")
+                failed_polar = Polar(name=case.label, data={}, status="failed")
                 if polar is None or polar.status == "failed":
                     result.failed_cases.append(case.label)
+                    # Fica na lista (sem métricas) para o relatório dizer
+                    # quais defeitos essa amostra tinha.
+                    target.append(DefectOutcome(case=case, polar=polar or failed_polar))
                     continue
                 try:
                     metrics = compute_metrics(polar, self.config.analysis)
                 except Exception:  # noqa: BLE001 - polar curta demais
                     result.failed_cases.append(case.label)
+                    target.append(DefectOutcome(case=case, polar=failed_polar))
                     continue
                 degradation, deltas, percent = compute_degradation(baseline_metrics, metrics)
                 target.append(DefectOutcome(case=case, polar=polar, metrics=metrics,
