@@ -533,6 +533,22 @@ performance:
     n_span: 6
     seed: 20261213
 
+  # Progressão do estol, método da seção crítica (aba 9).
+  stall:
+    velocity_ms: 0.0            # 0 = a velocidade da aba 5
+    clmax_factor: 1.0           # fator sobre o clmax 2D
+    include_tail: false
+    ground_effect: false
+    ground_height_m: 0.2
+    nonlinear: true
+    sweep_start_deg: 0.0
+    sweep_beyond_deg: 8.0
+    sweep_step_deg: 0.5
+    washout_study: true
+    washout_max_deg: -6.0
+    washout_step_deg: 1.0
+    target_aileron_margin_deg: 2.0
+
   # Arquivo YAML da aeronave usada pelo módulo 5
   aircraft_file: config/aeronave.yaml
 

@@ -1546,6 +1546,56 @@ class WingletConfig:
 
 
 @dataclass
+class StallConfig:
+    """Progressão do estol pelo método da seção crítica (aba 9).
+
+    Attributes:
+        velocity_ms: Velocidade do Reynolds local [m/s]. Zero usa a da aba 5.
+            O estol acontece em velocidade baixa: usar a de estol/decolagem
+            dá clmax mais realistas.
+        clmax_factor: Fator sobre o clmax 2D da seção (1 = o do XFOIL).
+        include_tail: Analisa também o profundor.
+        ground_effect: Resolve em efeito solo.
+        ground_height_m: Altura da origem da aeronave ao solo [m].
+        nonlinear: Faz a progressão não linear depois do início.
+        sweep_start_deg: Início da varredura não linear [°].
+        sweep_beyond_deg: Quantos graus além do início linear varrer.
+        sweep_step_deg: Passo [°].
+        washout_study: Roda o estudo de washout.
+        washout_max_deg: Maior torção na ponta estudada [°] (negativa).
+        washout_step_deg: Passo [°].
+        target_aileron_margin_deg: Quanto depois do início o aileron deve
+            estolar para o washout ser sugerido [°].
+    """
+
+    velocity_ms: float = 0.0
+    clmax_factor: float = 1.0
+    include_tail: bool = False
+    ground_effect: bool = False
+    ground_height_m: float = 0.2
+    nonlinear: bool = True
+    sweep_start_deg: float = 0.0
+    sweep_beyond_deg: float = 8.0
+    sweep_step_deg: float = 0.5
+    washout_study: bool = True
+    washout_max_deg: float = -6.0
+    washout_step_deg: float = 1.0
+    target_aileron_margin_deg: float = 2.0
+
+    def validate(self) -> None:
+        if self.velocity_ms < 0:
+            raise ConfigError("stall.velocity_ms não pode ser negativa.")
+        if not 0.3 <= self.clmax_factor <= 1.2:
+            raise ConfigError("stall.clmax_factor deve ficar em [0,3; 1,2].")
+        if self.sweep_step_deg <= 0 or self.sweep_beyond_deg <= 0:
+            raise ConfigError("stall: passo e alcance da varredura devem ser positivos.")
+        if self.washout_step_deg <= 0:
+            raise ConfigError("stall.washout_step_deg deve ser positivo.")
+        if self.ground_effect and self.ground_height_m <= 0:
+            raise ConfigError("stall.ground_height_m deve ser positiva.")
+
+
+@dataclass
 class PerformanceConfig:
     """Configuração completa do módulo de desempenho de missão."""
 
@@ -1557,6 +1607,7 @@ class PerformanceConfig:
         default_factory=ConfigurationOptimizerConfig
     )
     winglet: WingletConfig = field(default_factory=WingletConfig)
+    stall: StallConfig = field(default_factory=StallConfig)
     #: Arquivo YAML da aeronave usada pelo módulo 5.
     aircraft_file: str = "config/aeronave.yaml"
 
@@ -1567,6 +1618,7 @@ class PerformanceConfig:
         self.analysis3d.validate()
         self.configuration_optimizer.validate()
         self.winglet.validate()
+        self.stall.validate()
 
 
 @dataclass
@@ -2030,6 +2082,7 @@ for _klass in (
     Analysis3DConfig,
     ConfigurationOptimizerConfig,
     WingletConfig,
+    StallConfig,
     AircraftConfig,
     PropulsionConfig,
     MissionConfig,

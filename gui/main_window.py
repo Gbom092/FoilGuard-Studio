@@ -14,6 +14,7 @@ from gui.aircraft_interface import AircraftTab
 from gui.design_interface import DesignTab
 from gui.flow_interface import FlowTab
 from gui.openfoam_interface import OpenFoamTab
+from gui.stall_interface import StallTab
 from gui.mission_interface import MissionTab
 from gui.optimization_interface import OptimizationTab
 from gui.selection_interface import SelectionTab
@@ -157,6 +158,7 @@ class MainWindow(tk.Tk):
         self.flow_tab = FlowTab(notebook, self)
         self.design_tab = DesignTab(notebook, self)
         self.openfoam_tab = OpenFoamTab(notebook, self)
+        self.stall_tab = StallTab(notebook, self)
 
         notebook.add(self.selection_tab, text="  1 · Seleção (TOPSIS)  ")
         notebook.add(self.optimization_tab, text="  2 · Otimização  ")
@@ -166,6 +168,7 @@ class MainWindow(tk.Tk):
         notebook.add(self.flow_tab, text="  6 · Escoamento 2D  ")
         notebook.add(self.design_tab, text="  7 · Pré-dimensionamento  ")
         notebook.add(self.openfoam_tab, text="  8 · CFD RANS (OpenFOAM)  ")
+        notebook.add(self.stall_tab, text="  9 · Progressão de estol  ")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.status = tk.StringVar(value="Pronto.")
@@ -232,6 +235,7 @@ class MainWindow(tk.Tk):
             self.aircraft_tab,
             self.design_tab,
             self.openfoam_tab,
+            self.stall_tab,
         ]
 
     def _load_tabs_from_config(self) -> None:

@@ -1620,6 +1620,31 @@ de sustentação — que só existe em 3D. Os recursos para empurrar o estol par
 dentro são o **washout** (torção negativa na ponta), o afilamento e escolher um
 perfil de ponta com `clmax` maior.
 
+### Aba 9: progressão do estol (`aircraft/stall.py`, `pipelines/stall.py`)
+
+Usa a aeronave do editor da aba 5 e as polares do XFOIL de cada seção.
+
+1. **Método da seção crítica (linear).** O VLM linear dá `cl(y, α) = cl0(y) +
+   k(y)·α`; o `clmax(y)` vem da polar da seção no Reynolds local (a velocidade
+   pode ser a de estol, com fator opcional sobre o clmax 2D). A primeira faixa
+   em que `cl` toca `clmax` define o **início do estol**, a posição dele e o
+   **CLmax pela seção crítica**. Cada faixa tem o próprio ângulo de estol, e a
+   ordem desses ângulos é a ordem em que o estol se espalha.
+2. **Progressão não linear.** Depois do início, o acoplamento de van Dam deixa
+   cada faixa saturar no clmax e redistribui a carga: área estolada contra α,
+   mapa `cl/clmax` (y, α), CL linear e não linear e o CLmax não linear (pico,
+   ou onde a curva achata quando a polar da seção termina em patamar).
+3. **Aileron.** Os comandos antissimétricos da asa marcam o trecho do aileron;
+   a aba mostra quando ele estola e quantos graus depois do início.
+4. **Washout.** Torção linear de 0 até Δθ na ponta: início, CLmax e margem do
+   aileron contra Δθ, com o menor washout que atinge a margem pedida.
+
+Ao terminar abre uma janela com a **progressão interativa** (controle de α e
+botão de animação: planta colorida por `cl/clmax` com as faixas estoladas
+hachuradas, `cl(y)` contra `clmax(y)` e a curva CL(α)) e os gráficos da seção
+crítica, ordem do estol, planta, CL e washout. Relatório em
+`outputs/aircraft/estol/`.
+
 ### Efeito solo, pelo método das imagens
 
 O módulo 5 não usa fator empírico: quando o efeito solo está ligado, a aeronave
