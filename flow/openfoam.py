@@ -79,21 +79,152 @@ class MeshSettings:
 
     Attributes:
         n_surface: Células em cada face do perfil (bordo de ataque → fuga).
-        n_wake: Células ao longo da esteira, de cada lado do corte.
-        n_normal: Células na direção normal.
+        n_wake: Células ao longo da esteira, de cada lado do corte (0 = pela
+            taxa de crescimento ``wake_growth``).
+        n_normal: Células na direção normal (0 = pela taxa de crescimento
+            ``growth_rate``).
         radius: Raio do domínio em cordas (centro no bordo de fuga).
-        wake_length: Comprimento da esteira após o bordo de fuga [cordas].
+        wake_length: Comprimento da esteira após o bordo de fuga [cordas]
+            (0 = igual ao raio).
         y_plus: y⁺ alvo da primeira célula.
+        growth_rate: Razão entre células vizinhas na direção normal, a partir
+            da parede.
+        wake_growth: Razão entre células vizinhas ao longo da esteira.
+        refine_x0, refine_x1, refine_factor: Região da corda (x/c) onde a
+            transição e a bolha laminar costumam ficar, com ``refine_factor``
+            vezes mais pontos por comprimento que o resto da superfície.
     """
 
-    n_surface: int = 140
-    n_wake: int = 60
-    n_normal: int = 110
-    radius: float = 15.0
-    wake_length: float = 15.0
+    n_surface: int = 160
+    n_wake: int = 0
+    n_normal: int = 0
+    radius: float = 30.0
+    wake_length: float = 0.0
     y_plus: float = 1.0
+    growth_rate: float = 1.08
+    wake_growth: float = 1.08
+    refine_x0: float = 0.05
+    refine_x1: float = 0.80
+    refine_factor: float = 2.0
     #: Módulo da tangente normal na parede nas curvas de Hermite [cordas].
     wall_tangent: float = 3.0
+    #: Crescimento da 1ª célula ao longo do corte da esteira (por corda de
+    #: distância ao bordo de fuga). 0 = y⁺ da parede no corte inteiro.
+    wake_cell_spread: float = 0.0
+    #: Suavização longe da parede (iterações; 0 desliga) e a partir de quantas
+    #: cordas da parede ela começa.
+    smoothing_iterations: int = 300
+    smoothing_start: float = 0.15
+    #: Limites de qualidade (o caso é marcado como reprovado acima deles).
+    max_non_orthogonality: float = 70.0      # graus
+    max_skewness: float = 0.85               # assimetria equiangular (0 = ideal)
+    #: Na camada limite com y⁺ ≈ 1 e ao longo do corte da esteira razões de
+    #: 10³–10⁴ são normais (gradientes só na normal); o limite pega exageros.
+    max_aspect_ratio: float = 50000.0
+    max_growth: float = 1.30                 # razão entre células vizinhas
+    #: Não roda a polar se a malha reprovar nos limites acima.
+    block_on_quality: bool = False
+
+    def scaled(self, r: float) -> "MeshSettings":
+        """Malha refinada por ``r`` em cada direção (estudo de convergência).
+
+        Número de células ×r em cada direção e primeira célula ÷r, como pede o
+        refinamento sistemático (Celik et al., 2008).
+        """
+        from dataclasses import replace as _replace
+
+        base = resolve_counts(self)
+        return _replace(self, n_surface=max(int(round(base["n_surface"] * r)), 10),
+                        n_wake=max(int(round(base["n_wake"] * r)), 5),
+                        n_normal=max(int(round(base["n_normal"] * r)), 10),
+                        y_plus=self.y_plus / r)
+
+
+#: Reynolds de referência das contagens automáticas (resolve_counts).
+_REF_RE = 200_000.0
+
+
+def resolve_counts(s: "MeshSettings", reynolds: float = _REF_RE) -> Dict[str, int]:
+    """Números de células efetivos (os automáticos calculados pelas taxas)."""
+    h1 = first_cell_height(reynolds, s.y_plus)
+    n_normal = int(s.n_normal) or normal_cells_for_growth(h1, s.growth_rate, s.wall_tangent)
+    L = s.wake_length or s.radius
+    if int(s.n_wake):
+        n_wake = int(s.n_wake)
+    else:
+        dx0 = _surface_te_spacing(s.n_surface)
+        g = max(float(s.wake_growth), 1.0001)
+        n_wake = int(math.ceil(math.log(1.0 + (g - 1.0) * L / dx0) / math.log(g)))
+    return {"n_surface": int(s.n_surface), "n_wake": max(n_wake, 5), "n_normal": max(n_normal, 10)}
+
+
+def normal_cells_for_growth(h1: float, growth: float, wall_tangent: float = 3.0) -> int:
+    """Células na normal para crescer de ``h1`` até o contorno externo à razão dada."""
+    g = max(float(growth), 1.0001)
+    first = h1 / wall_tangent
+    return int(math.ceil(math.log(1.0 + (g - 1.0) / first) / math.log(g)))
+
+
+def _surface_te_spacing(n: int) -> float:
+    """Espaçamento no bordo de fuga (em corda) para estimar a esteira."""
+    sig = surface_distribution(n)
+    return float(sig[-1] - sig[-2]) * 1.02
+
+
+def _invert_growth(count_fn: Callable[[float], int], target: int) -> float:
+    """Razão de crescimento que dá ``target`` células (``count_fn`` decrescente)."""
+    lo, hi = 1.0005, 1.6
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if count_fn(mid) > target:
+            lo = mid
+        else:
+            hi = mid
+    return round(hi, 4)
+
+
+def settings_for_cells(base: "MeshSettings", target_cells: int, reynolds: float) -> "MeshSettings":
+    """Malha com nº de elementos perto de ``target_cells``.
+
+    Mantém y⁺, domínio, refino e limites de ``base`` e escala as três direções
+    na mesma proporção (superfície, esteira e normal ×r): a forma das células
+    fica parecida e só a resolução muda. O resultado sai como células na
+    superfície + razões de crescimento (normal e esteira), os campos da tela.
+    """
+    from dataclasses import replace as _replace
+
+    ref = resolve_counts(base, reynolds)
+    h1 = first_cell_height(reynolds, base.y_plus)
+    L = base.wake_length or base.radius
+
+    def build(r: float) -> "MeshSettings":
+        ns = max(int(round(ref["n_surface"] * r)), 20)
+        nn = max(int(round(ref["n_normal"] * r)), 20)
+        nw = max(int(round(ref["n_wake"] * r)), 8)
+        g_n = _invert_growth(lambda g: normal_cells_for_growth(h1, g, base.wall_tangent), nn)
+        dx0 = _surface_te_spacing(ns)
+        g_w = _invert_growth(lambda g: int(math.ceil(math.log(1.0 + (g - 1.0) * L / dx0) / math.log(g))), nw)
+        return _replace(base, n_surface=ns, n_normal=0, n_wake=0, growth_rate=g_n, wake_growth=g_w)
+
+    lo, hi = 0.2, 5.0
+    best = build(1.0)
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        cand = build(mid)
+        c = mesh_counts(cand, reynolds)["cells"]
+        best = cand if abs(c - target_cells) < abs(mesh_counts(best, reynolds)["cells"] - target_cells) else best
+        if c < target_cells:
+            lo = mid
+        else:
+            hi = mid
+    return best
+
+
+def mesh_counts(settings: "MeshSettings", reynolds: float) -> Dict[str, float]:
+    """Resumo rápido para a interface: células, 1ª célula e contagens."""
+    c = resolve_counts(settings, reynolds)
+    ni = 2 * c["n_surface"] + 2 * c["n_wake"]
+    return {**c, "cells": ni * c["n_normal"], "first_cell": first_cell_height(reynolds, settings.y_plus)}
 
 
 def first_cell_height(reynolds: float, y_plus: float = 1.0) -> float:
@@ -118,35 +249,103 @@ def _geometric_ratio(first: float, total: float, n: int) -> float:
     return 0.5 * (lo + hi)
 
 
-def _surfaces(x: np.ndarray, y: np.ndarray, n: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Extradorso e intradorso reamostrados (BA → BF), com bordo de fuga fechado."""
+#: Espaçamento relativo no bordo de ataque e no de fuga (1 = o do meio da corda).
+_LE_SPACING = 0.10
+_TE_SPACING = 0.40
+
+
+def _spacing_weight(sig: np.ndarray) -> np.ndarray:
+    """Tamanho relativo das células ao longo do arco (0 = BA, 1 = BF), suave."""
+    return (1.0 - (1.0 - _LE_SPACING) * np.cos(0.5 * np.pi * sig) ** 4
+            - (1.0 - _TE_SPACING) * np.sin(0.5 * np.pi * sig) ** 8)
+
+
+def surface_distribution(n: int, x0: float = 0.05, x1: float = 0.8, factor: float = 1.0,
+                         x_of_sigma: Optional[np.ndarray] = None) -> np.ndarray:
+    """Frações de comprimento de arco (n+1 pontos, BA → BF) de uma face.
+
+    O tamanho das células segue :func:`_spacing_weight` (pequeno no bordo de
+    ataque, médio no de fuga, sem saltos) e, na faixa ``x/c`` em ``[x0, x1]``,
+    é dividido por ``factor`` com bordas suaves: é onde a transição e a bolha
+    laminar costumam ficar. ``x_of_sigma`` dá x/c ao longo de uma malha fina
+    de arco uniforme (padrão: x = fração de arco).
+    """
+    sf = np.linspace(0.0, 1.0, 4001)
+    xf = sf if x_of_sigma is None else np.interp(sf, np.linspace(0.0, 1.0, len(x_of_sigma)), x_of_sigma)
+    dens = 1.0 / _spacing_weight(sf)
+    if factor > 1.0 and x1 > x0:
+        # Bordas suaves (≈ 0,1 c): uma troca brusca de densidade vira um salto
+        # de tamanho entre células vizinhas na superfície.
+        w = 0.1
+        box = (1.0 / (1.0 + np.exp(-(xf - x0) / (0.25 * w)))) * (1.0 / (1.0 + np.exp((xf - x1) / (0.25 * w))))
+        dens = dens * (1.0 + (factor - 1.0) * box)
+    cdf = np.concatenate([[0.0], np.cumsum(0.5 * (dens[1:] + dens[:-1]) * np.diff(sf))])
+    cdf /= cdf[-1]
+    out = np.interp(np.linspace(0.0, 1.0, n + 1), cdf, sf)
+    out[0], out[-1] = 0.0, 1.0
+    return out
+
+
+def _surfaces(x: np.ndarray, y: np.ndarray, n: int,
+              settings: Optional["MeshSettings"] = None) -> Tuple[np.ndarray, np.ndarray]:
+    """Extradorso e intradorso reamostrados (BA → BF, ``(n+1, 2)`` cada), com
+    bordo de fuga fechado.
+
+    O contorno vira uma interpolação de Akima paramétrica (no comprimento de corda
+    acumulado) e cada face é distribuída pelo comprimento de arco dessa
+    spline. Assim o espaçamento é suave mesmo quando o arquivo tem poucos
+    pontos ou um salto perto do bordo de ataque (antes, um .dat com 0,018 c
+    entre dois pontos do BA virava uma célula 4,7× maior que a vizinha).
+    """
+    from scipy.interpolate import Akima1DInterpolator
+
     from flow.panel import _clean_contour
 
     x, y = _clean_contour(x, y)
     span = x.max() - x.min()
     x = (x - x.min()) / span
     y = y / span
-    i_le = int(np.argmin(x))
-    upper = np.column_stack([x[: i_le + 1], y[: i_le + 1]])[::-1]
-    lower = np.column_stack([x[i_le:], y[i_le:]])
-    t = np.linspace(0.0, 1.0, n + 1)
-    # Cosseno (refina bordo de ataque e de fuga) misturado com uniforme: no
-    # bordo de fuga o cosseno puro dá células de 10⁻⁴ c, e as linhas normais
-    # dos dois lados se cruzam logo acima da parede.
-    xs = 0.8 * 0.5 * (1.0 - np.cos(np.pi * t)) + 0.2 * t
+    pts = np.column_stack([x, y])
+    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    keep = np.concatenate([[True], seg > 1e-12])
+    pts = pts[keep]
+    t = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
+    # Akima: suave como a cúbica, mas local, sem oscilar quando o arquivo tem
+    # um ponto torto (a spline cúbica global criava ondas de 0,005 c).
+    sx, sy = Akima1DInterpolator(t, pts[:, 0]), Akima1DInterpolator(t, pts[:, 1])
+    tf = np.linspace(0.0, t[-1], 40001)
+    fx, fy = sx(tf), sy(tf)
+    k_le = int(np.argmin(fx))
+    arc = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(fx), np.diff(fy)))])
+    s = settings
 
-    def on(side: np.ndarray) -> np.ndarray:
-        order = np.argsort(side[:, 0], kind="stable")
-        sx, idx = np.unique(side[order, 0], return_index=True)
-        return np.interp(xs, sx, side[order, 1][idx])
+    def side(idx: np.ndarray) -> np.ndarray:
+        a = arc[idx] - arc[idx[0]]
+        a = np.abs(a)
+        L = a[-1]
+        sig_f = np.linspace(0.0, 1.0, 2001)
+        xs_f = np.interp(sig_f * L, a, fx[idx])
+        xs_f = np.clip((xs_f - fx[k_le]) / max(1.0 - fx[k_le], 1e-9), 0.0, 1.0)
+        sig = (surface_distribution(n, s.refine_x0, s.refine_x1, s.refine_factor, xs_f) if s
+               else surface_distribution(n, x_of_sigma=xs_f))
+        return np.column_stack([np.interp(sig * L, a, fx[idx]), np.interp(sig * L, a, fy[idx])])
 
-    yu, yl = on(upper), on(lower)
+    # O contorno vai do BF superior ao BA e volta pelo intradorso.
+    up = side(np.arange(k_le, -1, -1))
+    lo = side(np.arange(k_le, len(tf)))
+    up[0] = lo[0] = (fx[k_le], fy[k_le])
+    # Normaliza de novo: BA em x = 0, BF em x = 1.
+    x_le = fx[k_le]
+    sc = 1.0 / max(max(up[-1, 0], lo[-1, 0]) - x_le, 1e-9)
+    for arr in (up, lo):
+        arr[:, 0] = (arr[:, 0] - x_le) * sc
+        arr[:, 1] *= sc
+    up[-1, 0] = lo[-1, 0] = 1.0
     # Fecha o bordo de fuga no ponto médio, distribuindo a correção no último 1%.
-    gap = yu[-1] - yl[-1]
-    blend = np.clip((xs - 0.99) / 0.01, 0.0, 1.0)
-    yu = yu - 0.5 * gap * blend
-    yl = yl + 0.5 * gap * blend
-    return xs, yu, yl
+    gap = up[-1, 1] - lo[-1, 1]
+    up[:, 1] -= 0.5 * gap * np.clip((up[:, 0] - 0.99) / 0.01, 0.0, 1.0)
+    lo[:, 1] += 0.5 * gap * np.clip((lo[:, 0] - 0.99) / 0.01, 0.0, 1.0)
+    return up, lo
 
 
 def c_grid(
@@ -164,13 +363,18 @@ def c_grid(
     Returns:
         ``(nós, info)`` com ``info`` contendo os índices das faixas.
     """
-    s = settings or MeshSettings()
-    xs, yu, yl = _surfaces(x, y, s.n_surface)
-    te = np.array([1.0, yu[-1]])
+    from dataclasses import replace as _replace
+
+    s0 = settings or MeshSettings()
+    counts = resolve_counts(s0, reynolds)
+    wake_len = float(s0.wake_length or s0.radius)
+    s = _replace(s0, n_wake=counts["n_wake"], n_normal=counts["n_normal"], wake_length=wake_len)
+    up_s, lo_s = _surfaces(x, y, s.n_surface, s)
+    te = np.array([1.0, up_s[-1, 1]])
     h1 = first_cell_height(reynolds, s.y_plus)
 
     # Esteira: primeiro espaçamento igual ao último do perfil, crescendo.
-    dx0 = xs[-1] - xs[-2]
+    dx0 = 0.5 * (float(np.linalg.norm(up_s[-1] - up_s[-2])) + float(np.linalg.norm(lo_s[-1] - lo_s[-2])))
     r_w = _geometric_ratio(dx0, s.wake_length, s.n_wake)
     steps = dx0 * r_w ** np.arange(s.n_wake)
     xw = 1.0 + np.cumsum(steps)
@@ -178,8 +382,8 @@ def c_grid(
     xw = np.concatenate([[1.0], xw])                      # inclui o BF
     wake_y = te[1] * np.exp(-(xw - 1.0) * 3.0)             # leve alinhamento com a esteira
 
-    lower_surf = np.column_stack([xs[::-1], yl[::-1]])     # BF → BA
-    upper_surf = np.column_stack([xs[1:], yu[1:]])         # BA(excl.) → BF
+    lower_surf = lo_s[::-1]                                # BF → BA
+    upper_surf = up_s[1:]                                  # BA(excl.) → BF
     lower_wake = np.column_stack([xw[::-1], wake_y[::-1]])[:-1]   # saída → BF(excl.)
     upper_wake = np.column_stack([xw[1:], wake_y[1:]])            # BF(excl.) → saída
     inner = np.vstack([lower_wake, lower_surf, upper_surf, upper_wake])
@@ -220,12 +424,17 @@ def c_grid(
     # comprimento de arco do perfil e metade pelo índice. Sem isso, os nós
     # externos perto do bordo de fuga ficariam a 10⁻³ c uns dos outros a 15
     # cordas de distância, e as linhas vizinhas se cruzariam.
-    xo = 1.0 + s.wake_length * np.arange(1, s.n_wake + 1) / s.n_wake
-    outer[:n_lw] = np.column_stack([xo[::-1], np.full(n_lw, -R)])
-    outer[i_te_up + 1:] = np.column_stack([xo, np.full(len(upper_wake), R)])
     seg = np.linalg.norm(np.diff(inner[i_te_low:i_te_up + 1], axis=0), axis=1)
     phi_arc = np.concatenate([[0.0], np.cumsum(seg)]) / seg.sum()
     phi = 0.5 * phi_arc + 0.5 * np.linspace(0.0, 1.0, len(phi_arc))
+    # Esteira externa: começa com o espaçamento do arco junto ao corte e
+    # cresce geometricamente (uniforme dava um salto de ~2× nesse canto).
+    d_arc = R * np.pi * float(phi[1] - phi[0])
+    r_o = _geometric_ratio(min(d_arc, s.wake_length / s.n_wake), s.wake_length, s.n_wake)
+    xo = 1.0 + np.cumsum(min(d_arc, s.wake_length / s.n_wake) * r_o ** np.arange(s.n_wake))
+    xo *= (1.0 + s.wake_length) / xo[-1]
+    outer[:n_lw] = np.column_stack([xo[::-1], np.full(n_lw, -R)])
+    outer[i_te_up + 1:] = np.column_stack([xo, np.full(len(upper_wake), R)])
     theta = -0.5 * np.pi - np.pi * phi
     outer[i_te_low:i_te_up + 1] = np.column_stack([1.0 + R * np.cos(theta), R * np.sin(theta)])
 
@@ -237,8 +446,30 @@ def c_grid(
     # bordo de fuga, de normais levemente diferentes, se cruzarem longe.
     M = s.wall_tangent
     r_n = _geometric_ratio(h1 / M, 1.0, s.n_normal)
-    d = np.concatenate([[0.0], np.cumsum((h1 / M) * r_n ** np.arange(s.n_normal))])
-    frac = d / d[-1]
+
+    def distribution(h: float) -> np.ndarray:
+        r = _geometric_ratio(h / M, 1.0, s.n_normal)
+        d = np.concatenate([[0.0], np.cumsum((h / M) * r ** np.arange(s.n_normal))])
+        return d / d[-1]
+
+    # A mesma distribuição em todas as linhas (inclusive no corte da esteira):
+    # fazer a 1ª célula crescer ao longo do corte baixava a razão de aspecto,
+    # mas o SIMPLE divergia nas primeiras 100 iterações.
+    frac_i = np.tile(distribution(h1), (len(inner), 1))
+    if s.wake_cell_spread > 0:
+        # 1ª célula crescendo ao longo do corte da esteira (sem parede ali):
+        # h = h1·(1 + k·d), d = distância ao BF, com transição suave.
+        dist_te = np.clip(inner[:, 0] - 1.0, 0.0, None)
+        in_wake = np.zeros(len(inner), bool)
+        in_wake[:i_te_low] = True
+        in_wake[i_te_up + 1:] = True
+        cache: Dict[float, np.ndarray] = {}
+        for i in np.where(in_wake)[0]:
+            h = h1 * (1.0 + s.wake_cell_spread * dist_te[i])
+            key = round(float(h), 12)
+            if key not in cache:
+                cache[key] = distribution(float(h))
+            frac_i[i] = cache[key]
     L = np.linalg.norm(outer - inner, axis=1)[:, None]
     t_out = np.empty_like(outer)
     t_out[:n_lw] = (0.0, -1.0)
@@ -248,18 +479,194 @@ def c_grid(
     k_out = 1.0
     nodes = np.empty((ni + 1, s.n_normal + 1, 2))
     for j in range(s.n_normal + 1):
-        t = frac[j]
+        t = frac_i[:, j][:, None]
         h00 = 2 * t ** 3 - 3 * t ** 2 + 1
         h01 = -2 * t ** 3 + 3 * t ** 2
         h10 = t ** 3 - 2 * t ** 2 + t
         h11 = t ** 3 - t ** 2
         nodes[:, j, :] = (h00 * inner + h01 * outer + h10 * M * normal
                           + h11 * k_out * L * t_out)
+    if s.smoothing_iterations > 0:
+        nodes = _smooth_far_field(nodes, s.smoothing_iterations, s.smoothing_start,
+                                  (max(i_te_low - 40, 1), min(i_te_up + 40, ni - 1)))
     info = {
         "ni": ni, "nj": s.n_normal, "i_te_low": i_te_low, "i_te_up": i_te_up,
         "n_lower_wake": n_lw, "first_cell": h1, "growth": r_n,
+        "n_surface": s.n_surface, "n_wake": s.n_wake, "n_normal": s.n_normal,
+        "radius": s.radius, "wake_length": s.wake_length, "y_plus": s.y_plus,
+        "wake_growth": r_w, "cells": ni * s.n_normal,
     }
     return nodes, info
+
+
+def _smooth_far_field(nodes: np.ndarray, iterations: int, start: float,
+                      band: Tuple[int, int]) -> np.ndarray:
+    """Suavização laplaciana ao longo de ``i`` longe da parede.
+
+    As curvas de Hermite do perfil e as retas da esteira crescem em ritmos
+    diferentes e criam um degrau de tamanho de célula sobre a linha do bordo
+    de fuga, longe da parede. O peso vai de 0 (até ``start`` cordas da parede,
+    onde a ortogonalidade da camada limite manda) a 0,5 no contorno externo;
+    parede, corte, contorno externo e saídas ficam fixos. Só as colunas da
+    faixa ``band`` (em volta do perfil, com bordas suaves) são mexidas: na
+    esteira o espaçamento cresce geometricamente e a média simples o
+    estragaria.
+    """
+    P = nodes.copy()
+    dist = np.linalg.norm(P - P[:, :1], axis=2).mean(axis=0)          # por j
+    w = np.clip((dist - start) / max(dist[-1] - start, 1e-9), 0.0, 1.0)
+    i0, i1 = band
+    ii = np.arange(P.shape[0])
+    edge = 20.0
+    wi = np.clip(np.minimum(ii - i0, i1 - ii) / edge, 0.0, 1.0)
+    wi = 0.5 - 0.5 * np.cos(np.pi * wi)
+    w = 0.5 * (wi[1:-1, None] * (3 * w ** 2 - 2 * w ** 3)[None, 1:-1])[..., None]
+    for _ in range(int(iterations)):
+        avg = 0.5 * (P[:-2, 1:-1] + P[2:, 1:-1])
+        P[1:-1, 1:-1] += w * (avg - P[1:-1, 1:-1])
+    return P
+
+
+def mesh_quality(nodes: np.ndarray, info: Optional[Dict[str, object]] = None) -> Dict[str, object]:
+    """Métricas de qualidade por célula da malha estruturada.
+
+    * razão de aspecto: maior aresta / menor aresta;
+    * assimetria equiangular: ``max((θmax−90)/90, (90−θmin)/90)``, 0 = quadrado;
+    * não ortogonalidade [°]: ângulo entre a normal de cada face interna e o
+      segmento que liga os centros das duas células (como no ``checkMesh``);
+    * crescimento: razão entre os tamanhos de células vizinhas, em cada
+      direção (sempre ≥ 1).
+
+    Returns:
+        ``{"aspect", "skewness", "non_ortho", "growth"}`` como matrizes
+        ``(nj, ni)`` e ``"summary"`` com máximo, média e percentil 99 de cada.
+    """
+    P = np.asarray(nodes, float)                     # (ni+1, nj+1, 2)
+    p00, p10, p11, p01 = P[:-1, :-1], P[1:, :-1], P[1:, 1:], P[:-1, 1:]
+    e_b, e_r, e_t, e_l = p10 - p00, p11 - p10, p01 - p11, p00 - p01
+    lens = np.stack([np.linalg.norm(e, axis=-1) for e in (e_b, e_r, e_t, e_l)])
+    aspect = lens.max(axis=0) / np.maximum(lens.min(axis=0), 1e-300)
+
+    def angle(u, v):
+        c = np.sum(u * v, axis=-1) / np.maximum(np.linalg.norm(u, axis=-1) * np.linalg.norm(v, axis=-1), 1e-300)
+        return np.degrees(np.arccos(np.clip(c, -1.0, 1.0)))
+
+    angs = np.stack([angle(-e_l, e_b), angle(-e_b, e_r), angle(-e_r, e_t), angle(-e_t, e_l)])
+    skew = np.maximum((angs.max(axis=0) - 90.0) / 90.0, (90.0 - angs.min(axis=0)) / 90.0)
+
+    cen = 0.25 * (p00 + p10 + p11 + p01)              # (ni, nj, 2)
+    non = np.zeros(cen.shape[:2])
+    # Faces na direção i (entre as células i e i+1).
+    face = p11[:-1] - p10[:-1]
+    nrm = np.stack([face[..., 1], -face[..., 0]], axis=-1)
+    d = cen[1:] - cen[:-1]
+    th = angle(nrm, d)
+    th = np.minimum(th, 180.0 - th)
+    non[:-1] = np.maximum(non[:-1], th)
+    non[1:] = np.maximum(non[1:], th)
+    # Faces na direção j.
+    face = p11[:, :-1] - p01[:, :-1]
+    nrm = np.stack([face[..., 1], -face[..., 0]], axis=-1)
+    d = cen[:, 1:] - cen[:, :-1]
+    th = angle(nrm, d)
+    th = np.minimum(th, 180.0 - th)
+    non[:, :-1] = np.maximum(non[:, :-1], th)
+    non[:, 1:] = np.maximum(non[:, 1:], th)
+
+    hi = 0.5 * (lens[0] + lens[2])                   # tamanho na direção i
+    hj = 0.5 * (lens[1] + lens[3])                   # tamanho na direção j
+    grow = np.ones(cen.shape[:2])
+    ri = hi[1:] / np.maximum(hi[:-1], 1e-300)
+    ri = np.maximum(ri, 1.0 / np.maximum(ri, 1e-300))
+    grow[:-1] = np.maximum(grow[:-1], ri)
+    rj = hj[:, 1:] / np.maximum(hj[:, :-1], 1e-300)
+    rj = np.maximum(rj, 1.0 / np.maximum(rj, 1e-300))
+    grow[:, :-1] = np.maximum(grow[:, :-1], rj)
+
+    out = {"aspect": aspect.T, "skewness": skew.T, "non_ortho": non.T, "growth": grow.T}
+    cen_t = np.transpose(cen, (1, 0, 2))
+    summary = {}
+    for k, v in out.items():
+        vv = np.where(np.isfinite(v), v, -np.inf)
+        j, i = np.unravel_index(int(np.argmax(vv)), v.shape)
+        f = v[np.isfinite(v)]
+        summary[k] = {"max": float(f.max()), "mean": float(f.mean()),
+                      "p99": float(np.percentile(f, 99)),
+                      "at": [float(cen_t[j, i, 0]), float(cen_t[j, i, 1])], "cell": [int(i), int(j)]}
+    out["summary"] = summary
+    return out
+
+
+def quality_verdict(summary: Dict[str, Dict[str, float]], s: "MeshSettings") -> List[str]:
+    """Problemas da malha em relação aos limites de ``MeshSettings``."""
+    issues = []
+    checks = (("non_ortho", s.max_non_orthogonality, "não ortogonalidade máx. {v:.1f}° > {lim:g}°"),
+              ("skewness", s.max_skewness, "assimetria máx. {v:.3f} > {lim:g}"),
+              ("aspect", s.max_aspect_ratio, "razão de aspecto máx. {v:.0f} > {lim:g}"),
+              ("growth", s.max_growth, "crescimento máx. {v:.3f} > {lim:g}"))
+    for key, lim, text in checks:
+        v = summary.get(key, {}).get("max", 0.0)
+        if v > lim:
+            msg = text.format(v=v, lim=lim)
+            at = summary[key].get("at")
+            cell = summary[key].get("cell")
+            if at:
+                where = ""
+                if cell and cell[1] == 0 and -0.05 < at[0] < 1.05:
+                    where = ", junto à parede"
+                msg += f" (em x/c = {at[0]:.3f}, y/c = {at[1]:.3f}{where})"
+            issues.append(msg)
+    if issues:
+        issues.append("Se o problema está junto à parede, o .dat provavelmente tem um ponto torto "
+                      "ou muito espaçado ali (veja em Ver malha e qualidade…); senão, aumente as "
+                      "células ou suavize o crescimento.")
+    return issues
+
+
+def run_checkmesh(case: Path, launcher: str, bashrc: str, timeout: float = 600.0) -> Dict[str, object]:
+    """Roda o ``checkMesh`` do OpenFOAM e lê os números principais."""
+    path = _case_path(case, launcher)
+    cmd = f"source '{bashrc}' >/dev/null 2>&1; cd '{path}' && checkMesh > log.checkMesh 2>&1; exit 0"
+    out: Dict[str, object] = {"ok": False}
+    try:
+        _run(_shell(cmd, launcher), timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        out["error"] = str(exc)
+        return out
+    log = Path(case) / "log.checkMesh"
+    if not log.is_file():
+        out["error"] = "checkMesh não gerou log"
+        return out
+    text = log.read_text(errors="replace")
+    import re as _re
+
+    def grab(pattern, cast=float):
+        m = _re.search(pattern, text)
+        if not m:
+            return None
+        try:
+            return cast(m.group(1).rstrip("."))
+        except ValueError:
+            return None
+
+    out.update({
+        "cells": grab(r"cells:\s+(\d+)", int),
+        "max_non_ortho": grab(r"Mesh non-orthogonality Max:\s*([-\d.eE+]+)"),
+        "avg_non_ortho": grab(r"Mesh non-orthogonality Max:\s*[-\d.eE+]+\s+average:\s*([-\d.eE+]+)"),
+        "max_skewness": grab(r"Max skewness =\s*([-\d.eE+]+)"),
+        "max_aspect_ratio": grab(r"Max aspect ratio =\s*([-\d.eE+]+)"),
+        "min_volume": grab(r"Min volume =\s*([-\d.eE+]+)"),
+        "failed_checks": grab(r"Failed\s+(\d+)\s+mesh checks", int) or 0,
+        "ok": "Mesh OK" in text,
+    })
+    # O checkMesh acusa razão de aspecto > 1000, que é normal com y⁺ ≈ 1:
+    # se essa é a única falha, a malha é considerada aprovada (com aviso).
+    failures = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("***")]
+    out["failures"] = failures
+    out["aspect_only"] = bool(failures) and all("aspect ratio" in f for f in failures)
+    if out["aspect_only"]:
+        out["ok"] = True
+    return out
 
 
 def _foam_header(cls: str, obj: str, location: str = "constant/polyMesh") -> str:
@@ -433,9 +840,9 @@ class CaseSettings:
     turbulence_intensity: float = 0.001     # 0,1% (túnel de baixa turbulência)
     viscosity_ratio: float = 1.0
     model: str = "kOmegaSSTLM"              # ou kOmegaSST (sem transição)
-    iterations: int = 4000
-    average_window: int = 400               # iterações finais promediadas
-    write_interval: int = 100               # campos gravados a cada N iterações
+    iterations: int = 6000
+    average_window: int = 1000              # iterações finais promediadas
+    write_interval: int = 50                # campos gravados (e CL/CD/CM amostrados) a cada N iterações
     #: Parar o ângulo quando a média de CL e CD estabilizar: compara a média
     #: das últimas ``average_window`` iterações com a da janela anterior.
     auto_stop: bool = True
@@ -449,7 +856,94 @@ class CaseSettings:
     #: compilações do OpenFOAM (ex.: o pacote Debian/Ubuntu v1912) abortam ao
     #: iniciar qualquer function object. As forças são integradas pelo
     #: próprio programa a partir de ``p`` e ``U`` na parede.
-    function_objects: bool = False
+    #: ``None`` = automático: ligado quando a instalação suporta (v2012 ou mais
+    #: nova da openfoam.com), com CL, CD e CM a cada iteração.
+    function_objects: Optional[bool] = None
+    #: Núcleos por ângulo (MPI: decomposePar + mpirun). 1 = serial.
+    procs: int = 1
+    #: ``turbulence_intensity`` é o valor que deve chegar ao bordo de ataque:
+    #: a entrada recebe k e ω maiores, calculados pelo decaimento do k-ω SST
+    #: no escoamento livre (sem isso a Tu cai para uma fração do pedido).
+    tu_at_leading_edge: bool = True
+    #: Esquemas de convecção de k, ω, Reθt e γ: ``"second"`` (linearUpwind /
+    #: limitedLinear) ou ``"first"`` (upwind). Se a 2ª ordem divergir, o
+    #: ângulo é repetido em 1ª ordem.
+    turbulence_schemes: str = "second"
+    #: Resíduos-alvo (escalados, iniciais) do ``residualControl``.
+    residual_p: float = 1e-6
+    residual_u: float = 1e-7
+    residual_turbulence: float = 1e-6
+    #: Tolerância da média de CM na parada automática (relativa).
+    stop_tol_cm: float = 0.05
+    #: URANS (pimpleFoam) nos ângulos que terminarem oscilantes: parte da
+    #: solução permanente e promedia a 2ª metade do tempo simulado.
+    #: Desligado por padrão: com y⁺ ≈ 1 o Courant obriga a Δt ~10⁻³ c/U e o
+    #: URANS de um ângulo leva horas num PC; use nos poucos ângulos perto do estol.
+    urans_on_oscillation: bool = False
+    urans_dt: float = 0.005                 # passo de tempo máximo [c/U]
+    urans_flow_throughs: float = 15.0       # tempo total [c/U]
+    urans_sample: float = 0.1               # amostragem de CL/CD [c/U]
+    #: Correctores externos do PIMPLE por passo. 1 = modo PISO (sem
+    #: relaxação), estável só com Courant ≲ 1; mais de 1 permite Courant maior,
+    #: mas cada passo custa proporcionalmente mais.
+    urans_outer_correctors: int = 1
+    #: Courant máximo: o passo de tempo se ajusta para não passar dele.
+    urans_max_courant: float = 1.0
+
+
+def decay_compensated_inlet(tu_le: float, viscosity_ratio: float, reynolds: float,
+                            distance: float) -> Dict[str, float]:
+    """Valores de entrada para que a turbulência chegue ao bordo de ataque.
+
+    No escoamento livre uniforme o k-ω SST decai como
+    ``ω(t) = ω0/(1+βω0t)`` e ``k(t) = k0·(1+βω0t)^(−β*/β)`` (β = 0,0828,
+    β* = 0,09; Spalart & Rumsey, 2007), com ``t = distância/U``. Inverte-se
+    para ``k0`` e ``ω0`` que dão ``Tu`` e a razão de viscosidade pedidas no
+    bordo de ataque. Se nenhum ω0 finito der isso (decaimento rápido demais),
+    a razão de viscosidade é aumentada até ``βω_BA·t = 0,5``.
+
+    Returns:
+        ``k_in, omega_in, tu_in, k_le, omega_le, tu_le, viscosity_ratio_le``.
+    """
+    beta, beta_star = 0.0828, 0.09
+    nu = 1.0 / reynolds
+    t = max(float(distance), 0.0)
+    k_le = 1.5 * tu_le ** 2
+    mu_r = float(viscosity_ratio)
+    w_le = k_le / (nu * mu_r)
+    if beta * w_le * t >= 0.9:
+        w_le = 0.5 / (beta * t)
+        mu_r = k_le / (nu * w_le)
+    w0 = w_le / (1.0 - beta * w_le * t)
+    k0 = k_le * (1.0 + beta * w0 * t) ** (beta_star / beta)
+    return {"k_in": k0, "omega_in": w0, "tu_in": math.sqrt(k0 / 1.5),
+            "k_le": k_le, "omega_le": w_le, "tu_le": tu_le, "viscosity_ratio_le": mu_r}
+
+
+def freestream_decay(k0: float, w0: float, distance: np.ndarray) -> np.ndarray:
+    """Tu ao longo do escoamento livre a partir dos valores de entrada."""
+    beta, beta_star = 0.0828, 0.09
+    t = np.asarray(distance, float)
+    k = k0 * (1.0 + beta * w0 * t) ** (-beta_star / beta)
+    return np.sqrt(k / 1.5)
+
+
+def inlet_turbulence(settings: "CaseSettings", radius: float) -> Dict[str, float]:
+    """k, ω e Tu na entrada e no bordo de ataque para o caso."""
+    tu = settings.turbulence_intensity
+    nu = 1.0 / settings.reynolds
+    dist = max(float(radius) - 1.0, 0.0)   # entrada → bordo de ataque (centro no BF)
+    if settings.tu_at_leading_edge:
+        out = decay_compensated_inlet(tu, settings.viscosity_ratio, settings.reynolds, dist)
+    else:
+        k = 1.5 * tu ** 2
+        w = k / (nu * settings.viscosity_ratio)
+        tu_le = float(freestream_decay(k, w, np.array([dist]))[0])
+        out = {"k_in": k, "omega_in": w, "tu_in": tu, "k_le": 1.5 * tu_le ** 2,
+               "omega_le": w / (1.0 + 0.0828 * w * dist), "tu_le": tu_le,
+               "viscosity_ratio_le": float("nan")}
+    out["distance"] = dist
+    return out
 
 
 def retheta_t(tu: float) -> float:
@@ -467,8 +961,13 @@ def _field(name: str, cls: str, dims: str, internal: str, boundaries: Dict[str, 
     return body + "}\n"
 
 
-def write_case(case: Path, alpha_deg: float, settings: CaseSettings) -> None:
-    """Escreve ``0/``, ``constant/`` e ``system/`` para um ângulo (a malha já existe)."""
+def write_case(case: Path, alpha_deg: float, settings: CaseSettings, radius: float = 30.0,
+               transient: bool = False, first_order: bool = False, relaxed: bool = False) -> None:
+    """Escreve ``0/``, ``constant/`` e ``system/`` para um ângulo (a malha já existe).
+
+    ``transient`` grava o caso do pimpleFoam (URANS) sem tocar em ``0/``.
+    ``first_order`` força upwind nas equações da turbulência.
+    """
     case = Path(case)
     for sub in ("0", "system", "constant"):
         (case / sub).mkdir(parents=True, exist_ok=True)
@@ -476,9 +975,12 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings) -> None:
     U = f"({math.cos(a):.10f} {math.sin(a):.10f} 0)"
     nu = 1.0 / settings.reynolds
     tu = settings.turbulence_intensity
-    k = 1.5 * tu ** 2
-    omega = k / (nu * settings.viscosity_ratio)
-    rt = retheta_t(tu)
+    turb = inlet_turbulence(settings, radius)
+    k = turb["k_in"]
+    omega = turb["omega_in"]
+    # Reθt do escoamento livre pela Tu no bordo de ataque (a correlação usa a
+    # Tu local; a equação de transporte só a advecta no escoamento livre).
+    rt = retheta_t(turb["tu_le"])
     empty = "        type empty;\n"
 
     def inout(v: str) -> str:
@@ -510,8 +1012,9 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings) -> None:
         fields["gammaInt"] = _field("gammaInt", "volScalarField", "[0 0 0 0 0 0 0]", "uniform 1", {
             "airfoil": "        type zeroGradient;\n", "farfield": inout("uniform 1"),
             "frontAndBack": empty})
-    for name, text in fields.items():
-        (case / "0" / name).write_text(text)
+    if not transient:
+        for name, text in fields.items():
+            (case / "0" / name).write_text(text)
 
     (case / "constant" / "transportProperties").write_text(
         _foam_header("dictionary", "transportProperties", "constant")
@@ -529,38 +1032,80 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings) -> None:
     n = int(math.ceil(int(settings.iterations) / wi) * wi)
     keep = max(int(math.ceil(settings.average_window / wi)) + 1, 2)
     functions = "functions {}\n"
-    if settings.function_objects:
+    if settings.function_objects and not transient:
         functions = (
             "functions\n{\n    forceCoeffs\n    {\n        type            forceCoeffs;\n"
             "        libs            (\"libforces.so\");\n        writeControl    timeStep;\n"
             "        writeInterval   1;\n        patches         (airfoil);\n        rho             rhoInf;\n"
             "        rhoInf          1;\n"
             f"        liftDir         {lift};\n        dragDir         {drag};\n"
-            "        CofR            (0.25 0 0);\n        pitchAxis       (0 0 1);\n"
-            "        magUInf         1;\n        lRef            1;\n        Aref            1;\n    }\n}\n")
+            "        CofR            (0.25 0 0);\n        pitchAxis       (0 0 -1);\n"
+            "        magUInf         1;\n        lRef            1;\n        Aref            1;\n    }\n"
+            "    yPlus\n    {\n        type            yPlus;\n        libs            (\"libfieldFunctionObjects.so\");\n"
+            "        writeControl    writeTime;\n    }\n}\n")
+    if transient:
+        dt = float(settings.urans_dt)
+        end = float(settings.urans_flow_throughs)
+        ws = max(int(round(settings.urans_sample / dt)), 1)
+        control = (f"application     pimpleFoam;\nstartFrom       latestTime;\nstartTime       0;\n"
+                   f"stopAt          endTime;\nendTime         {end:g};\ndeltaT          {min(dt, 1e-4):g};\n"
+                   f"adjustTimeStep  yes;\nmaxCo           {settings.urans_max_courant:g};\n"
+                   f"maxDeltaT       {dt:g};\n"
+                   f"writeControl    adjustableRunTime;\nwriteInterval   {settings.urans_sample:g};\n"
+                   f"purgeWrite      6;\n")
+    else:
+        control = (f"application     simpleFoam;\nstartFrom       startTime;\nstartTime       0;\n"
+                   f"stopAt          endTime;\nendTime         {n};\ndeltaT          1;\n"
+                   f"writeControl    timeStep;\nwriteInterval   {wi};\npurgeWrite      {keep};\n")
     (case / "system" / "controlDict").write_text(
-        _foam_header("dictionary", "controlDict", "system") +
-        f"application     simpleFoam;\nstartFrom       startTime;\nstartTime       0;\n"
-        f"stopAt          endTime;\nendTime         {n};\ndeltaT          1;\n"
-        f"writeControl    timeStep;\nwriteInterval   {wi};\npurgeWrite      {keep};\n"
+        _foam_header("dictionary", "controlDict", "system") + control +
         "writeFormat     ascii;\nwritePrecision  8;\nwriteCompression off;\n"
         # runTimeModifiable: o programa troca stopAt para writeNow quando a
         # média estabiliza (parada automática).
         "timeFormat      general;\ntimePrecision   6;\nrunTimeModifiable true;\n\n"
         + functions)
+    second = settings.turbulence_schemes == "second" and not first_order
+    bounded = "" if transient else "bounded "
+    if second:
+        turb_div = (f"    div(phi,k) {bounded}Gauss linearUpwind grad(k);\n"
+                    f"    div(phi,omega) {bounded}Gauss linearUpwind grad(omega);\n"
+                    f"    div(phi,ReThetat) {bounded}Gauss limitedLinear 1;\n"
+                    f"    div(phi,gammaInt) {bounded}Gauss limitedLinear 1;\n")
+    else:
+        turb_div = "".join(f"    div(phi,{f}) {bounded}Gauss upwind;\n"
+                           for f in ("k", "omega", "ReThetat", "gammaInt"))
+    ddt = "Euler" if transient else "steadyState"
+    if int(settings.procs) > 1:
+        (case / "system" / "decomposeParDict").write_text(
+            _foam_header("dictionary", "decomposeParDict", "system")
+            + f"numberOfSubdomains {int(settings.procs)};\n\nmethod          scotch;\n")
     (case / "system" / "fvSchemes").write_text(
         _foam_header("dictionary", "fvSchemes", "system") +
-        "ddtSchemes { default steadyState; }\n"
-        "gradSchemes { default Gauss linear; grad(U) cellLimited Gauss linear 1; }\n"
-        "divSchemes\n{\n    default none;\n    div(phi,U) bounded Gauss linearUpwind grad(U);\n"
-        "    div(div(phi,U)) Gauss linear;\n"
-        "    div(phi,k) bounded Gauss upwind;\n    div(phi,omega) bounded Gauss upwind;\n"
-        "    div(phi,ReThetat) bounded Gauss upwind;\n    div(phi,gammaInt) bounded Gauss upwind;\n"
+        f"ddtSchemes {{ default {ddt}; }}\n"
+        "gradSchemes { default Gauss linear; grad(U) cellLimited Gauss linear 1; "
+        "grad(k) cellLimited Gauss linear 1; grad(omega) cellLimited Gauss linear 1; }\n"
+        f"divSchemes\n{{\n    default none;\n    div(phi,U) {bounded}Gauss linearUpwind grad(U);\n"
+        "    div(div(phi,U)) Gauss linear;\n" + turb_div +
         "    div((nuEff*dev2(T(grad(U))))) Gauss linear;\n}\n"
         "laplacianSchemes { default Gauss linear corrected; }\n"
         "interpolationSchemes { default linear; }\n"
         "snGradSchemes { default corrected; }\n"
         "wallDist { method meshWave; }\n")
+    n_outer = max(int(settings.urans_outer_correctors), 1)
+    pimple_block = (
+        "PIMPLE\n{\n    nOuterCorrectors " + str(n_outer) + ";\n"
+        f"    nCorrectors {3 if n_outer == 1 else 2};\n    nNonOrthogonalCorrectors 0;\n"
+        "    momentumPredictor yes;\n"
+        + ("    outerCorrectorResidualControl\n    {\n        p { tolerance 1e-3; relTol 0; }\n"
+           "        U { tolerance 1e-4; relTol 0; }\n    }\n" if n_outer > 1 else "")
+        + "}\n\n"
+        + ("relaxationFactors\n{\n    fields { p 0.3; pFinal 1; }\n"
+           "    equations { U 0.7; UFinal 1; \".*\" 0.7; \".*Final\" 1; }\n}\n" if n_outer > 1 else
+           "relaxationFactors\n{\n    equations { \".*\" 1; }\n}\n"))
+    solvers_final = ("    \"(U|k|omega|ReThetat|gammaInt)Final\"\n    {\n        solver smoothSolver;\n"
+                     "        smoother symGaussSeidel;\n        tolerance 1e-9;\n        relTol 0;\n    }\n"
+                     "    pFinal\n    {\n        solver GAMG;\n        smoother GaussSeidel;\n"
+                     "        tolerance 1e-7;\n        relTol 0;\n    }\n") if transient else ""
     (case / "system" / "fvSolution").write_text(
         _foam_header("dictionary", "fvSolution", "system") +
         "solvers\n{\n    p\n    {\n        solver GAMG;\n        smoother GaussSeidel;\n"
@@ -568,12 +1113,17 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings) -> None:
         "    Phi\n    {\n        solver GAMG;\n        smoother GaussSeidel;\n"
         "        tolerance 1e-6;\n        relTol 0.01;\n    }\n"
         "    \"(U|k|omega|ReThetat|gammaInt)\"\n    {\n        solver smoothSolver;\n"
-        "        smoother symGaussSeidel;\n        tolerance 1e-9;\n        relTol 0.1;\n    }\n}\n\n"
+        "        smoother symGaussSeidel;\n        tolerance 1e-9;\n        relTol 0.1;\n    }\n"
+        + solvers_final + "}\n\n"
         "potentialFlow\n{\n    nNonOrthogonalCorrectors 3;\n}\n\n"
-        "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n    consistent yes;\n"
-        "    residualControl\n    {\n        p 1e-6;\n        U 1e-7;\n"
-        "        \"(k|omega|ReThetat|gammaInt)\" 1e-6;\n    }\n}\n\n"
-        "relaxationFactors\n{\n    equations\n    {\n        U 0.8;\n        \".*\" 0.6;\n    }\n}\n")
+        + (pimple_block if transient else
+           "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n"
+           f"    consistent {'no' if relaxed else 'yes'};\n"
+           f"    residualControl\n    {{\n        p {settings.residual_p:g};\n        U {settings.residual_u:g};\n"
+           f"        \"(k|omega|ReThetat|gammaInt)\" {settings.residual_turbulence:g};\n    }}\n}}\n\n"
+           "relaxationFactors\n{\n" + ("    fields { p 0.3; }\n" if relaxed else "") + "    equations\n    {\n"
+           + ("        U 0.7;\n        \".*\" 0.5;\n" if relaxed else "        U 0.8;\n        \".*\" 0.6;\n")
+           + "    }\n}\n"))
 
 
 #: Resíduos-alvo do ``residualControl`` (o SIMPLE para quando todos chegam lá).
@@ -647,7 +1197,46 @@ def find_bashrc(launcher: str = "auto", explicit: Optional[str] = None) -> str:
             + (" no WSL" if launcher == "wsl" else "")
             + ". Instale (ex.: sudo apt install openfoam) ou informe o caminho do etc/bashrc."
         )
-    return sorted(found)[-1]
+    return sorted(found, key=_bashrc_version)[-1]
+
+
+def _bashrc_version(path: str) -> int:
+    """Versão de um ``etc/bashrc`` pelo caminho (o Debian/Ubuntu v1912 fica em
+    ``/usr/share/openfoam``); usada para preferir a instalação mais nova."""
+    import re as _re
+
+    m = _re.search(r"(?:openfoam|OpenFOAM-v?)(\d{4})", path)
+    if m:
+        return int(m.group(1))
+    return 1912 if "/usr/share/openfoam" in path else 0
+
+
+_VERSION_CACHE: Dict[Tuple[str, str], str] = {}
+
+
+def openfoam_version(launcher: str, bashrc: str) -> str:
+    """``$WM_PROJECT_VERSION`` da instalação (ex.: ``v1912``, ``v2406``)."""
+    key = (launcher, bashrc)
+    if key not in _VERSION_CACHE:
+        try:
+            out = _run(_shell(f"source '{bashrc}' >/dev/null 2>&1; echo $WM_PROJECT_VERSION", launcher), 120)
+            _VERSION_CACHE[key] = (out.stdout.strip().splitlines() or [""])[-1]
+        except (OSError, subprocess.TimeoutExpired):
+            _VERSION_CACHE[key] = ""
+    return _VERSION_CACHE[key]
+
+
+def version_number(version: str) -> int:
+    import re as _re
+
+    m = _re.search(r"(\d{4})", version or "")
+    return int(m.group(1)) if m else 0
+
+
+def function_objects_ok(version: str, bashrc: str) -> bool:
+    """Function objects funcionam? Não no pacote Debian/Ubuntu v1912 (aborta
+    ao iniciar qualquer um); sim nas versões da openfoam.com a partir da v2012."""
+    return version_number(version) >= 2012 and "/usr/share/openfoam" not in bashrc
 
 
 def check_openfoam(launcher: str = "auto", bashrc: Optional[str] = None) -> Tuple[bool, str]:
@@ -669,7 +1258,7 @@ def check_openfoam(launcher: str = "auto", bashrc: Optional[str] = None) -> Tupl
         return False, str(exc)
 
 
-def log_status(case: Path, tail_bytes: int = 96_000) -> Dict[str, object]:
+def log_status(case: Path, tail_bytes: int = 96_000, application: str = "simpleFoam") -> Dict[str, object]:
     """Estado do ``simpleFoam`` lido do fim do ``log.simpleFoam``.
 
     Returns:
@@ -679,7 +1268,7 @@ def log_status(case: Path, tail_bytes: int = 96_000) -> Dict[str, object]:
     """
     out: Dict[str, object] = {"iteration": 0, "residuals": {}, "exec_time": float("nan"),
                               "converged": False, "error": ""}
-    log = Path(case) / "log.simpleFoam"
+    log = Path(case) / f"log.{application}"
     try:
         with open(log, "rb") as fh:
             fh.seek(0, 2)
@@ -724,6 +1313,12 @@ def log_status(case: Path, tail_bytes: int = 96_000) -> Dict[str, object]:
                 pass
             break
     out["converged"] = "SIMPLE solution converged" in text
+    co = [ln for ln in lines if ln.startswith("Courant Number mean:")]
+    if co:
+        try:
+            out["courant_max"] = float(co[-1].split("max:")[1].split()[0])
+        except (IndexError, ValueError):
+            pass
     if "FOAM FATAL" in text:
         k = text.index("FOAM FATAL")
         detail = [ln.strip() for ln in text[k:].splitlines()[1:6] if ln.strip()]
@@ -731,23 +1326,23 @@ def log_status(case: Path, tail_bytes: int = 96_000) -> Dict[str, object]:
     return out
 
 
+def latest_written_coeffs(case: Path, alpha_deg: float, reynolds: float) -> Tuple[float, float, float, float]:
+    """``(CL, CD, CM, instante)`` do último instante gravado (``nan`` se nenhum)."""
+    times = written_times(case)
+    if not times:
+        return float("nan"), float("nan"), float("nan"), 0.0
+    best = (times[-1][0], Path(case) / times[-1][1])
+    try:
+        cl, cd, cm = wall_coefficients(case, best[1], alpha_deg, reynolds)
+    except Exception:  # noqa: BLE001 - arquivo ainda sendo escrito
+        return float("nan"), float("nan"), float("nan"), best[0]
+    return cl, cd, cm, best[0]
+
+
 def latest_written_cl(case: Path, alpha_deg: float, reynolds: float) -> Tuple[float, float, int]:
     """``(CL, CD, instante)`` do último instante gravado (``nan`` se nenhum)."""
-    best = None
-    for d in Path(case).iterdir():
-        try:
-            t = float(d.name)
-        except ValueError:
-            continue
-        if t > 0 and (d / "p").is_file() and (d / "U").is_file() and (best is None or t > best[0]):
-            best = (t, d)
-    if best is None:
-        return float("nan"), float("nan"), 0
-    try:
-        cl, cd, _ = wall_coefficients(case, best[1], alpha_deg, reynolds)
-    except Exception:  # noqa: BLE001 - arquivo ainda sendo escrito
-        return float("nan"), float("nan"), int(best[0])
-    return cl, cd, int(best[0])
+    cl, cd, _cm, t = latest_written_coeffs(case, alpha_deg, reynolds)
+    return cl, cd, int(t)
 
 
 #: Casos com solver rodando neste processo (pasta -> launcher), para encerrar
@@ -764,9 +1359,15 @@ def _case_path(case: Path, launcher: str) -> str:
 def stop_solver(case: Path, launcher: str) -> None:
     """Encerra o solver do caso (pid gravado em ``solver.pid``)."""
     path = _case_path(case, launcher)
-    cmd = (f"cd '{path}' 2>/dev/null || exit 0; p=$(cat solver.pid 2>/dev/null); "
-           "[ -n \"$p\" ] || exit 0; pkill -TERM -P $p 2>/dev/null; kill -TERM $p 2>/dev/null; "
-           "sleep 2; pkill -KILL -P $p 2>/dev/null; kill -KILL $p 2>/dev/null; exit 0")
+    cmd = (f"cd '{path}' 2>/dev/null || exit 0; here=$(pwd -P); p=$(cat solver.pid 2>/dev/null); "
+           "if [ -n \"$p\" ]; then pkill -TERM -P $p 2>/dev/null; kill -TERM $p 2>/dev/null; fi; "
+           # Processos MPI (e qualquer solver) rodando nesta pasta.
+           "for q in $(pgrep -x simpleFoam) $(pgrep -x pimpleFoam) $(pgrep -x potentialFoam) "
+           "$(pgrep -x mpirun) $(pgrep -x orterun); do "
+           "[ \"$(readlink /proc/$q/cwd 2>/dev/null)\" = \"$here\" ] && kill -TERM $q 2>/dev/null; done; "
+           "sleep 2; [ -n \"$p\" ] && { pkill -KILL -P $p 2>/dev/null; kill -KILL $p 2>/dev/null; }; "
+           "for q in $(pgrep -x simpleFoam) $(pgrep -x pimpleFoam) $(pgrep -x mpirun) $(pgrep -x orterun); do "
+           "[ \"$(readlink /proc/$q/cwd 2>/dev/null)\" = \"$here\" ] && kill -KILL $q 2>/dev/null; done; exit 0")
     try:
         _run(_shell(cmd, launcher), 30)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -799,7 +1400,8 @@ def stop_orphans(launcher: str = "auto", under: Optional[Path | str] = None) -> 
         pattern = "'" + _case_path(Path(under), launcher).rstrip("/") + "'/*"
     else:
         pattern = _ORPHAN_PATTERN
-    cmd = ("for p in $(pgrep -x simpleFoam) $(pgrep -x potentialFoam); do "
+    cmd = ("for p in $(pgrep -x simpleFoam) $(pgrep -x potentialFoam) $(pgrep -x pimpleFoam) "
+           "$(pgrep -x mpirun) $(pgrep -x orterun); do "
            "d=$(readlink /proc/$p/cwd 2>/dev/null); "
            f"case \"$d\" in {pattern}) kill -KILL $p 2>/dev/null && echo $p;; esac; done; exit 0")
     with _ACTIVE_LOCK:
@@ -830,7 +1432,8 @@ def run_solver(case: Path, launcher: str, bashrc: str, timeout: float = 7200.0,
                cancelled: Callable[[], bool] = lambda: False,
                on_poll: Optional[Callable[[float], None]] = None,
                potential_init: bool = False,
-               soft_stop: Callable[[], bool] = lambda: False) -> int:
+               soft_stop: Callable[[], bool] = lambda: False,
+               application: str = "simpleFoam", procs: int = 1) -> int:
     """Roda o ``simpleFoam`` no caso (log em ``log.simpleFoam``).
 
     ``on_poll(segundos)`` é chamado a cada ~1 s enquanto o solver roda. Com
@@ -842,9 +1445,20 @@ def run_solver(case: Path, launcher: str, bashrc: str, timeout: float = 7200.0,
     path = _case_path(case, launcher)
     pre = "potentialFoam > log.potentialFoam 2>&1 || true; rm -f 0/phi; " if potential_init else ""
     # ``exec``: o pid gravado passa a ser o do próprio simpleFoam.
+    if int(procs) > 1:
+        # Decompõe (scotch; se faltar, simple) e roda em MPI. O pid gravado é o
+        # do mpirun; stop_solver também mata os processos com cwd no caso.
+        run = (f"rm -rf processor*; (decomposePar -force > log.decomposePar 2>&1 || "
+               f"(sed -i 's/^method .*/method          simple;\\nsimpleCoeffs {{ n ({int(procs)} 1 1); }}/' "
+               f"system/decomposeParDict && decomposePar -force > log.decomposePar 2>&1)) || exit 13; "
+               # Root só acontece em contêineres; no WSL o usuário é comum.
+               f"export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1; "
+               f"exec mpirun --oversubscribe -np {int(procs)} {application} -parallel > log.{application} 2>&1")
+    else:
+        run = f"exec {application} > log.{application} 2>&1"
     cmd = (f"source '{bashrc}' >/dev/null 2>&1; cd '{path}' || exit 11; "
-           f"touch log.simpleFoam || exit 12; echo $$ > solver.pid; "
-           f"{pre}exec simpleFoam > log.simpleFoam 2>&1")
+           f"touch log.{application} || exit 12; echo $$ > solver.pid; "
+           f"{pre}{run}")
     # Saída do próprio bash/WSL (antes do simpleFoam) fica num arquivo gravado
     # pelo Windows: se o WSL não conseguir entrar ou escrever na pasta, o
     # motivo aparece aqui.
@@ -887,7 +1501,8 @@ def run_solver(case: Path, launcher: str, bashrc: str, timeout: float = 7200.0,
 def launch_error(case: Path, code: int) -> str:
     """Motivo de uma falha antes do ``simpleFoam`` começar (vazio se nenhum)."""
     msg = {11: "o WSL não conseguiu entrar na pasta do caso",
-           12: "o WSL não conseguiu escrever na pasta do caso"}.get(code, "")
+           12: "o WSL não conseguiu escrever na pasta do caso",
+           13: "o decomposePar falhou (veja log.decomposePar)"}.get(code, "")
     try:
         extra = (Path(case) / "run_stderr.txt").read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
@@ -950,6 +1565,82 @@ def _read_internal_field(path: Path) -> np.ndarray:
     return np.asarray(text[start + 1:stop].split(), dtype=float)
 
 
+_ADDR_CACHE: Dict[str, List[Tuple[Path, np.ndarray]]] = {}
+
+
+def _read_label_list(path: Path) -> np.ndarray:
+    text = Path(path).read_text()
+    body = text[text.index("}") + 1:] if "FoamFile" in text else text
+    start = body.index("(")
+    count = int(body[:start].split()[-1])
+    return np.asarray(body[start + 1:body.index(")", start)].split()[:count], dtype=np.int64)
+
+
+def processor_dirs(case: Path) -> List[Path]:
+    """``processor0``, ``processor1``, … do caso decomposto (vazio se serial)."""
+    out = [d for d in Path(case).glob("processor*") if d.is_dir() and d.name[9:].isdigit()]
+    return sorted(out, key=lambda d: int(d.name[9:]))
+
+
+def written_times(case: Path) -> List[Tuple[float, str]]:
+    """Instantes gravados (> 0) com ``p`` e ``U``: na pasta do caso ou, num
+    caso rodando em MPI, em ``processor0``."""
+    out = []
+    for base in (Path(case), Path(case) / "processor0"):
+        if not base.is_dir():
+            continue
+        for d in base.iterdir():
+            try:
+                t = float(d.name)
+            except ValueError:
+                continue
+            if t > 0 and (d / "p").is_file() and (d / "U").is_file():
+                out.append((t, d.name))
+        if out:
+            break
+    return sorted(out)
+
+
+def cell_field(case: Path, time_name: str, field: str) -> np.ndarray:
+    """Campo por célula num instante, juntando os ``processor*`` se preciso
+    (via ``cellProcAddressing``)."""
+    case = Path(case)
+    direct = case / time_name / field
+    if direct.is_file():
+        return _read_internal_field(direct)
+    procs = processor_dirs(case)
+    if not procs:
+        raise FileNotFoundError(f"{direct} não existe")
+    key = str(case.resolve())
+    if key not in _ADDR_CACHE or len(_ADDR_CACHE[key]) != len(procs):
+        _ADDR_CACHE[key] = [(pd, _read_label_list(pd / "constant" / "polyMesh" / "cellProcAddressing"))
+                            for pd in procs]
+    parts = _ADDR_CACHE[key]
+    n = int(sum(len(a) for _pd, a in parts))
+    out = None
+    for pd, addr in parts:
+        vals = _read_internal_field(pd / time_name / field)
+        if out is None:
+            out = np.zeros((n,) + vals.shape[1:])
+        out[addr] = vals
+    return out
+
+
+def reconstruct(case: Path, launcher: str, bashrc: str, timeout: float = 1800.0) -> bool:
+    """Junta os ``processor*`` na pasta do caso (``reconstructPar``) e os apaga."""
+    if not processor_dirs(case):
+        return True
+    path = _case_path(case, launcher)
+    cmd = (f"source '{bashrc}' >/dev/null 2>&1; cd '{path}' || exit 11; "
+           "reconstructPar > log.reconstructPar 2>&1 && rm -rf processor*")
+    try:
+        out = _run(_shell(cmd, launcher), timeout)
+        _ADDR_CACHE.pop(str(Path(case).resolve()), None)
+        return out.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def wall_coefficients(case: Path, time_dir: Path, alpha_deg: float, reynolds: float) -> Tuple[float, float, float]:
     """``(CL, CD, CM¼)`` integrando pressão e atrito na parede.
 
@@ -960,8 +1651,8 @@ def wall_coefficients(case: Path, time_dir: Path, alpha_deg: float, reynolds: fl
     """
     geo = np.load(Path(case) / "constant" / "wall_geometry.npz")
     cell, mid, nrm, centre = geo["cell"], geo["mid"], geo["normal"], geo["centre"]
-    p = _read_internal_field(time_dir / "p")
-    U = _read_internal_field(time_dir / "U")[:, :2]
+    p = cell_field(case, Path(time_dir).name, "p")
+    U = cell_field(case, Path(time_dir).name, "U")[:, :2]
     area = np.linalg.norm(nrm, axis=1)
     n_hat = nrm / area[:, None]
     p_c = p[cell]
@@ -1028,6 +1719,72 @@ class PolarPoint:
     status: str = "falhou"
     #: Pasta do cenário salvo (``case.foam`` + ``campos.png``).
     case_dir: str = ""
+    cd_std: float = float("nan")
+    cm_std: float = float("nan")
+    #: Esquema usado na turbulência ("2ª ordem", "1ª ordem" ou "1ª ordem (2ª divergiu)").
+    scheme: str = ""
+    #: Rodou URANS (pimpleFoam) depois do permanente oscilar.
+    urans: bool = False
+    courant_max: float = float("nan")
+    #: Frequência reduzida f·c/U da oscilação de CL no URANS.
+    strouhal: float = float("nan")
+    #: CL e CD do permanente (antes do URANS).
+    steady_cl: float = float("nan")
+    steady_cd: float = float("nan")
+
+
+_FO_CACHE: Dict[str, Dict[str, object]] = {}
+
+
+def fo_history(case: Path) -> List[Tuple[float, float, float, float]]:
+    """``(iteração, CL, CD, CM)`` do ``forceCoeffs`` (vazio se não houver).
+
+    Lê só o que foi acrescentado desde a última chamada: no Windows o caso fica
+    dentro do WSL e reler o arquivo inteiro a cada 2 s, em vários ângulos,
+    deixava a interface lenta.
+    """
+    base = Path(case) / "postProcessing" / "forceCoeffs"
+    files = sorted(base.glob("*/coefficient.dat")) + sorted(base.glob("*/forceCoeffs.dat"))
+    if not files:
+        return []
+    path = files[-1]
+    key = str(path)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    c = _FO_CACHE.get(key)
+    if c is None or size < int(c["pos"]):
+        c = {"pos": 0, "header": [], "rows": [], "idx": None}
+        _FO_CACHE[key] = c
+    if size > int(c["pos"]):
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(int(c["pos"]))
+                chunk = fh.read(size - int(c["pos"]))
+        except OSError:
+            return list(c["rows"])
+        end = chunk.rfind(b"\n")
+        if end >= 0:
+            c["pos"] = int(c["pos"]) + end + 1
+            for line in chunk[:end].decode(errors="replace").splitlines():
+                if line.startswith("#"):
+                    tokens = line[1:].split()
+                    if tokens and tokens[0] == "Time":
+                        c["header"] = tokens
+                        h = tokens
+                        cm = "CmPitch" if "CmPitch" in h else ("Cm" if "Cm" in h else None)
+                        c["idx"] = (h.index("Time"), h.index("Cl"), h.index("Cd"), h.index(cm)) \
+                            if cm and "Cl" in h and "Cd" in h else None
+                    continue
+                if c["idx"] is None:
+                    continue
+                parts = line.split()
+                try:
+                    c["rows"].append(tuple(float(parts[i]) for i in c["idx"]))
+                except (ValueError, IndexError):
+                    continue
+    return list(c["rows"])
 
 
 def summarize(coeffs: Dict[str, np.ndarray], window: int) -> Tuple[float, float, float, float, int]:
@@ -1038,6 +1795,191 @@ def summarize(coeffs: Dict[str, np.ndarray], window: int) -> Tuple[float, float,
             float(np.std(cl[tail])), len(cl))
 
 
+def _json_default(o):
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, Path):
+        return str(o)
+    return str(o)
+
+
+def write_json(path: Path, data: Dict[str, object]) -> None:
+    import json
+
+    Path(path).write_text(json.dumps(data, indent=1, ensure_ascii=False, default=_json_default),
+                          encoding="utf-8")
+
+
+def read_json(path: Path) -> Dict[str, object]:
+    import json
+
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def prepare_mesh(x: np.ndarray, y: np.ndarray, mesh_case: Path, reynolds: float,
+                 ms: MeshSettings, cs: Optional[CaseSettings] = None,
+                 launcher: Optional[str] = None, bashrc: Optional[str] = None,
+                 message: Callable[[str], None] = lambda _m: None) -> Dict[str, object]:
+    """Gera a malha, mede a qualidade (própria e ``checkMesh``) e grava
+    ``mesh_info.json`` na pasta da malha."""
+    from dataclasses import asdict
+
+    nodes, info = c_grid(x, y, reynolds, ms)
+    stats = write_polymesh(nodes, info, mesh_case)
+    q = mesh_quality(nodes, info)
+    issues = quality_verdict(q["summary"], ms)
+    data: Dict[str, object] = {"info": info, "stats": stats, "quality": q["summary"],
+                               "issues": issues, "settings": asdict(ms), "reynolds": reynolds}
+    if launcher and bashrc:
+        try:
+            write_case(mesh_case, 0.0, cs or CaseSettings(reynolds=reynolds), radius=ms.radius)
+            data["checkmesh"] = run_checkmesh(mesh_case, launcher, bashrc)
+        except Exception as exc:  # noqa: BLE001 - checkMesh é só conferência
+            data["checkmesh"] = {"ok": False, "error": str(exc)}
+    write_json(Path(mesh_case) / "mesh_info.json", data)
+    cm = data.get("checkmesh") or {}
+    message(f"Malha em C: {stats['cells']:,} células ({info['n_surface']}×2 na superfície, "
+            f"{info['n_wake']}×2 na esteira, {info['n_normal']} na normal), domínio de "
+            f"{ms.radius:g} cordas, 1ª célula {info['first_cell']:.2e} c (y⁺≈{ms.y_plus:.3g}), "
+            f"crescimento {info['growth']:.3f}. Qualidade: não ortog. máx. "
+            f"{q['summary']['non_ortho']['max']:.1f}°, assimetria máx. "
+            f"{q['summary']['skewness']['max']:.2f}, razão de aspecto máx. "
+            f"{q['summary']['aspect']['max']:.0f}, crescimento máx. {q['summary']['growth']['max']:.2f}"
+            + (f"; checkMesh: {('OK (avisa só razão de aspecto, normal com y⁺≈1)' if cm.get('aspect_only') else 'OK') if cm.get('ok') else 'com falhas: ' + '; '.join(cm.get('failures') or [cm.get('error', '?')])}" if cm else "") + ".")
+    for msg in issues:
+        message("Malha fora do limite: " + msg)
+    return data
+
+
+def run_urans(case: Path, alpha: float, cs: CaseSettings, radius: float, launcher: str, rc: str,
+              cancelled: Callable[[], bool] = lambda: False,
+              message: Callable[[str], None] = lambda _m: None,
+              report: Optional[Callable[..., None]] = None) -> Dict[str, object]:
+    """URANS (pimpleFoam) a partir da solução permanente do caso.
+
+    Os campos do último instante viram a condição inicial; CL, CD, CM, ``p`` e
+    atrito na parede são amostrados a cada ``urans_sample`` (c/U) e a média
+    da 2ª metade do tempo simulado é o resultado.
+    """
+    from flow.cfd_post import near_wall_max, strouhal, wall_arrays, write_monitors
+
+    case = Path(case)
+    last = latest_time_dir(case)
+    if last is None:
+        raise FileNotFoundError("sem solução permanente para iniciar o URANS")
+    steady_dir = case / "steady"
+    if steady_dir.exists():
+        shutil.rmtree(steady_dir, ignore_errors=True)
+    shutil.copytree(last, steady_dir)
+    if (case / "log.simpleFoam").is_file():
+        shutil.copy2(case / "log.simpleFoam", case / "log.simpleFoam.steady")
+    zero = case / "0"
+    for f in last.iterdir():
+        if f.is_file():
+            text = f.read_text(errors="replace")
+            # O instante gravado como "2500" vira o 0 do transiente.
+            zero.joinpath(f.name).write_text(text)
+    for d in list(case.iterdir()):
+        try:
+            if float(d.name) > 0 and d.is_dir():
+                shutil.rmtree(d, ignore_errors=True)
+        except ValueError:
+            continue
+    write_case(case, alpha, cs, radius=radius, transient=True)
+    end = float(cs.urans_flow_throughs)
+    n_steps = int(round(end / cs.urans_dt))
+    hist: List[Tuple[float, float, float, float]] = []
+    done: set = set()
+    acc = {"n": 0, "p": None, "ut": None, "gamma": None, "t0": 0.5 * end}
+
+    def sample() -> None:
+        times = [(t, case / name) for t, name in written_times(case) if name not in done]
+        for t, d in sorted(times):
+            try:
+                cl, cd, cm = wall_coefficients(case, d, alpha, cs.reynolds)
+                arr = wall_arrays(case, d) if t >= acc["t0"] else None
+                try:
+                    gam = near_wall_max(case, cell_field(case, d.name, "gammaInt")) if arr is not None else None
+                except (FileNotFoundError, OSError, ValueError):
+                    gam = None
+            except Exception:  # noqa: BLE001 - instante ainda sendo gravado
+                continue
+            done.add(d.name)
+            hist.append((t, cl, cd, cm))
+            if arr is not None:
+                if acc["n"] == 0:
+                    acc["p"], acc["ut"] = arr["p"].copy(), arr["ut"].copy()
+                    acc["dist"] = arr["dist"]
+                    acc["gamma"] = gam.copy() if gam is not None else None
+                else:
+                    acc["p"] += arr["p"]
+                    acc["ut"] += arr["ut"]
+                    if gam is not None and acc["gamma"] is not None:
+                        acc["gamma"] += gam
+                acc["n"] += 1
+
+    state = {"last": 0.0}
+
+    def poll(elapsed: float) -> None:
+        if elapsed - state["last"] < 2.0:
+            return
+        state["last"] = elapsed
+        sample()
+        if report is not None:
+            st = log_status(case, application="pimpleFoam")
+            t_now = hist[-1][0] if hist else 0.0
+            eta = elapsed * (end - t_now) / t_now if t_now > 0 else float("nan")
+            if t_now > 0 and not state.get("warned") and elapsed > 120:
+                state["warned"] = True
+                message(f"α = {alpha:+.1f}°: URANS a {t_now / max(elapsed, 1e-9) * 3600:.2f} c/U por "
+                        f"hora; previsão de {eta / 3600:.1f} h para {end:g} c/U.")
+            report(alpha, state="URANS", iteration=int(round(1000 * t_now / end)),
+                   max_iterations=1000, t=t_now, t_end=end, eta=eta, residuals=st["residuals"], elapsed=elapsed,
+                   cl=hist[-1][1] if hist else float("nan"), courant=st.get("courant_max"))
+
+    message(f"α = {alpha:+.1f}°: oscilou no permanente; URANS (pimpleFoam, Courant ≤ "
+            f"{cs.urans_max_courant:g}, Δt ≤ {cs.urans_dt:g} c/U, {end:g} c/U, média da 2ª metade)…")
+    code = run_solver(case, launcher, rc, timeout=4 * 3600.0, cancelled=cancelled, on_poll=poll,
+                      application="pimpleFoam", procs=cs.procs)
+    sample()
+    if int(cs.procs) > 1:
+        reconstruct(case, launcher, rc)
+    out: Dict[str, object] = {"code": code, "n_samples": len(hist)}
+    if not hist:
+        st = log_status(case, application="pimpleFoam")
+        raise RuntimeError(f"URANS sem amostras (código {code}) {st.get('error', '')}")
+    arr = np.asarray(sorted(hist))
+    write_monitors(case / "urans_monitors.csv", arr.tolist(), ("tempo", "CL", "CD", "CM"))
+    second = arr[arr[:, 0] >= 0.5 * arr[-1, 0]]
+    if len(second) < 3:
+        second = arr[len(arr) // 2:]
+    out.update({
+        "cl": float(second[:, 1].mean()), "cd": float(second[:, 2].mean()),
+        "cm": float(second[:, 3].mean()), "cl_std": float(second[:, 1].std()),
+        "cd_std": float(second[:, 2].std()), "cm_std": float(second[:, 3].std()),
+        "t_end": float(arr[-1, 0]), "t_avg_start": float(second[0, 0]),
+        "strouhal": strouhal(second[:, 0], second[:, 1]),
+        "complete": bool(arr[-1, 0] >= end - 1.5 * cs.urans_sample),
+    })
+    from flow.cfd_post import courant_history
+
+    co = courant_history(case / "log.pimpleFoam")
+    if co:
+        out["courant_max"] = float(np.max(co["max"]))
+        out["courant_mean_of_max"] = float(np.mean(co["max"]))
+        out["courant_mean"] = float(np.mean(co["mean"]))
+    if acc["n"]:
+        np.savez(case / "urans_wall_mean.npz", p=acc["p"] / acc["n"], ut=acc["ut"] / acc["n"],
+                 dist=acc["dist"], n=acc["n"],
+                 **({"gamma": acc["gamma"] / acc["n"]} if acc["gamma"] is not None else {}))
+    return out
+
+
 def run_polar(
     x: np.ndarray, y: np.ndarray, name: str, alphas: Sequence[float], workdir: Path | str,
     case_settings: Optional[CaseSettings] = None, mesh_settings: Optional[MeshSettings] = None,
@@ -1046,14 +1988,23 @@ def run_polar(
     cancelled: Callable[[], bool] = lambda: False,
     progress: Optional[Callable[[float, Dict[str, object]], None]] = None,
     export_dir: Optional[Path | str] = None,
+    root_name: Optional[str] = None,
 ) -> List[PolarPoint]:
     """Roda a polar RANS: uma malha, um caso por ângulo, ``workers`` em paralelo.
 
     ``progress(alpha, estado)`` recebe, por ângulo: ``state`` (``na fila``,
-    ``preparando``, ``rodando`` ou o status final), ``iteration``,
+    ``preparando``, ``rodando``, ``URANS`` ou o status final), ``iteration``,
     ``max_iterations``, ``residuals``, ``residual_targets``, ``elapsed``,
     ``eta`` [s], ``cl``/``cd`` do último instante gravado e, no fim, ``point``.
+
+    Na pasta da polar ficam ``_malha/mesh_info.json`` (malha e qualidade) e
+    ``run_info.json`` (ajustes e turbulência); em cada ângulo,
+    ``monitors.csv`` (CL, CD, CM por iteração gravada) e ``case_info.json``.
     """
+    from dataclasses import asdict
+
+    from flow.cfd_post import monitor_stability, write_monitors
+
     def report(alpha: float, **info) -> None:
         if progress is not None:
             try:
@@ -1061,23 +2012,50 @@ def run_polar(
             except Exception:  # noqa: BLE001
                 pass
 
+    from dataclasses import replace as _replace
+
     cs = case_settings or CaseSettings()
     ms = mesh_settings or MeshSettings()
     launcher = resolve_launcher(launcher)
     rc = find_bashrc(launcher, bashrc)
+    version = openfoam_version(launcher, rc)
+    if cs.function_objects is None:
+        cs = _replace(cs, function_objects=function_objects_ok(version, rc))
+    message(f"OpenFOAM {version or '?'} ({rc}); CL/CD/CM "
+            + ("a cada iteração (forceCoeffs)" if cs.function_objects else
+               f"integrados pelo programa a cada {cs.write_interval} iterações")
+            + (f"; {cs.procs} núcleos por ângulo (MPI)" if cs.procs > 1 else "") + ".")
     base = case_directory(workdir, launcher, message)
-    root = base / f"{_safe(name)}_Re{int(round(cs.reynolds))}"
+    rel_root = root_name or f"{_safe(name)}_Re{int(round(cs.reynolds))}"
+    root = base / rel_root
     root.mkdir(parents=True, exist_ok=True)
     # Solvers de uma execução anterior desta mesma polar (cancelada ou com o
     # programa fechado à força) ainda rodando: as pastas vão ser recriadas.
     killed = stop_orphans(launcher, under=root)
     if killed:
         message(f"{killed} simpleFoam de uma execução anterior desta polar encerrado(s).")
-    nodes, info = c_grid(x, y, cs.reynolds, ms)
     mesh_case = root / "_malha"
-    stats = write_polymesh(nodes, info, mesh_case)
-    message(f"Malha em C: {stats['cells']:,} células, 1ª célula {info['first_cell']:.2e} c "
-            f"(y⁺≈{ms.y_plus:g}), crescimento {info['growth']:.3f}.")
+    if mesh_case.exists():
+        shutil.rmtree(mesh_case, ignore_errors=True)
+    mesh = prepare_mesh(x, y, mesh_case, cs.reynolds, ms, cs, launcher, rc, message)
+    if ms.block_on_quality and mesh["issues"]:
+        raise RuntimeError("Malha reprovada nos limites de qualidade: " + "; ".join(mesh["issues"]))
+    turb = inlet_turbulence(cs, ms.radius)
+    targets = {"p": cs.residual_p, "U": cs.residual_u, "Ux": cs.residual_u, "Uy": cs.residual_u,
+               "k": cs.residual_turbulence, "omega": cs.residual_turbulence,
+               "ReThetat": cs.residual_turbulence, "gammaInt": cs.residual_turbulence}
+    write_json(root / "run_info.json", {
+        "name": name, "alphas": [float(a) for a in alphas], "case": asdict(cs), "mesh": asdict(ms),
+        "coords": {"x": [float(v) for v in x], "y": [float(v) for v in y]},
+        "turbulence": turb, "retheta_t": retheta_t(turb["tu_le"]), "residual_targets": targets,
+        "launcher": launcher, "openfoam_version": version, "bashrc": rc,
+        "started": time.strftime("%Y-%m-%d %H:%M:%S")})
+    if turb.get("viscosity_ratio_le", 1.0) and math.isfinite(turb.get("viscosity_ratio_le", float("nan"))) \
+            and turb["viscosity_ratio_le"] > cs.viscosity_ratio * 1.01:
+        message(f"Turbulência: para Tu = {cs.turbulence_intensity * 100:.2f}% chegar ao bordo de "
+                f"ataque a razão de viscosidade foi elevada para {turb['viscosity_ratio_le']:.1f}.")
+    message(f"Turbulência: Tu na entrada {turb['tu_in'] * 100:.3f}% → {turb['tu_le'] * 100:.3f}% "
+            f"esperado no bordo de ataque ({turb['distance']:.0f} cordas).")
 
     def one(alpha: float) -> PolarPoint:
         point = PolarPoint(alpha=float(alpha))
@@ -1088,31 +2066,40 @@ def run_polar(
         report(alpha, state="preparando", max_iterations=cs.iterations)
         case = root / f"a{alpha:+06.2f}"
 
-        def prepare() -> None:
+        def prepare(first_order: bool, relaxed: bool = False) -> None:
             if case.exists():
                 shutil.rmtree(case, ignore_errors=True)
             shutil.copytree(mesh_case / "constant" / "polyMesh", case / "constant" / "polyMesh")
             shutil.copy2(mesh_case / "constant" / "wall_geometry.npz",
                          case / "constant" / "wall_geometry.npz")
-            write_case(case, alpha, cs)
+            write_case(case, alpha, _replace(cs, function_objects=cur["fo"]), radius=ms.radius,
+                       first_order=first_order, relaxed=relaxed)
 
-        prepare()
         message(f"α = {alpha:+.1f}°: simpleFoam ({cs.model}, {cs.iterations} iterações máx.)…")
-        monitor = {"last_cl_t": -1, "cl": float("nan"), "cd": float("nan"), "last": 0.0,
-                   "hist": [], "stopped_at": 0, "diverged": False}
+        monitor: Dict[str, object] = {}
+        cur = {"fo": bool(cs.function_objects)}
         wi_m = max(min(int(cs.write_interval), int(cs.iterations)), 1)
-        n_win = max(int(math.ceil(cs.average_window / wi_m)), 3)
+
+        def n_win() -> int:
+            step = 1 if cur["fo"] else wi_m
+            return max(int(math.ceil(cs.average_window / step)), 3)
+
+        def reset() -> None:
+            monitor.update(last_cl_t=-1, cl=float("nan"), cd=float("nan"), last=0.0,
+                           hist=[], stopped_at=0, diverged=False)
 
         def stable() -> bool:
             h = monitor["hist"]
-            if len(h) < 2 * n_win or h[-1][0] < cs.min_iterations:
+            nw = n_win()
+            if len(h) < 2 * nw or h[-1][0] < cs.min_iterations:
                 return False
-            new = np.array([r[1:] for r in h[-n_win:]])
-            old = np.array([r[1:] for r in h[-2 * n_win:-n_win]])
+            new = np.array([r[1:] for r in h[-nw:]])
+            old = np.array([r[1:] for r in h[-2 * nw:-nw]])
             m_new, m_old = new.mean(axis=0), old.mean(axis=0)
             d_cl = abs(m_new[0] - m_old[0]) <= max(cs.stop_tol_cl * abs(m_new[0]), 0.005)
             d_cd = abs(m_new[1] - m_old[1]) <= max(cs.stop_tol_cd * abs(m_new[1]), 0.0005)
-            return bool(d_cl and d_cd)
+            d_cm = abs(m_new[2] - m_old[2]) <= max(cs.stop_tol_cm * abs(m_new[2]), 0.002)
+            return bool(d_cl and d_cd and d_cm)
 
         def poll(elapsed: float) -> None:
             if elapsed - monitor["last"] < 2.0:
@@ -1120,61 +2107,143 @@ def run_polar(
             monitor["last"] = elapsed
             st = log_status(case)
             it = int(st["iteration"])
+            if cur["fo"]:
+                h = fo_history(case)
+                if h:
+                    monitor["hist"] = h
+                    t_w, cl_w, cd_w = int(h[-1][0]), h[-1][1], h[-1][2]
+                    monitor.update(cl=cl_w, cd=cd_w, last_cl_t=t_w)
+                    # |CL| de 10⁴ não acontece nem no transitório inicial: é a
+                    # solução explodindo, e esperar o sigFpe só perde tempo.
+                    big = max(abs(cl_w), abs(cd_w))
+                    if not np.isfinite(big) or big > 1e4 or (t_w >= 300 and big > 1e3):
+                        monitor["diverged"] = True
+                    if (cs.auto_stop and not monitor["stopped_at"] and t_w < cs.iterations
+                            and t_w - monitor.get("checked", 0) >= 25):
+                        monitor["checked"] = t_w
+                        if stable() and request_stop(case):
+                            monitor["stopped_at"] = t_w
+                            message(f"α = {alpha:+.1f}°: médias de CL, CD e CM estáveis em {t_w} "
+                                    "iterações, parando.")
             # CL do último instante gravado (a cada write_interval iterações).
             newest = (it // max(cs.write_interval, 1)) * max(cs.write_interval, 1)
-            if newest > monitor["last_cl_t"] and newest > 0:
-                cl_w, cd_w, t_w = latest_written_cl(case, alpha, cs.reynolds)
-                if t_w > monitor["last_cl_t"] and not (abs(cl_w) < 50 and abs(cd_w) < 50):
+            if not cur["fo"] and newest > monitor["last_cl_t"] and newest > 0:
+                cl_w, cd_w, cm_w, t_w = latest_written_coeffs(case, alpha, cs.reynolds)
+                t_w = int(t_w)
+                # No começo do transitório CL passa de 50 (até centenas) sem a solução estar
+                # divergindo (malhas finas, campo uniforme): só vale depois de
+                # 300 iterações. Divergência de verdade derruba o solver (sigFpe).
+                big = max(abs(cl_w), abs(cd_w)) if np.isfinite(cl_w) and np.isfinite(cd_w) else float("inf")
+                if t_w > monitor["last_cl_t"] and (big > 1e4 or (t_w >= 300 and big > 1e3)):
                     monitor["diverged"] = True
                 if t_w > monitor["last_cl_t"] and np.isfinite(cl_w) and np.isfinite(cd_w):
                     monitor.update(cl=cl_w, cd=cd_w, last_cl_t=t_w)
-                    monitor["hist"].append((t_w, cl_w, cd_w))
+                    monitor["hist"].append((t_w, cl_w, cd_w, cm_w))
                     if (cs.auto_stop and not monitor["stopped_at"] and t_w < cs.iterations
                             and stable() and request_stop(case)):
                         monitor["stopped_at"] = t_w
-                        message(f"α = {alpha:+.1f}°: média de CL e CD estável em {t_w} iterações, "
-                                "parando.")
+                        message(f"α = {alpha:+.1f}°: médias de CL, CD e CM estáveis em {t_w} "
+                                "iterações, parando.")
             rate = it / elapsed if elapsed > 0 and it > 0 else 0.0
             report(alpha, state="rodando", iteration=it, max_iterations=cs.iterations,
-                   residuals=st["residuals"], residual_targets=RESIDUAL_TARGETS,
+                   residuals=st["residuals"], residual_targets=targets,
                    elapsed=elapsed, eta=(cs.iterations - it) / rate if rate else float("nan"),
                    cl=monitor["cl"], cd=monitor["cd"], cl_iteration=monitor["last_cl_t"],
                    error=st["error"], stopping=bool(monitor["stopped_at"]))
 
-        report(alpha, state="rodando", iteration=0, max_iterations=cs.iterations)
-        def solve(potential: bool) -> int:
-            return run_solver(case, launcher, rc, cancelled=lambda: cancelled() or monitor["diverged"],
-                              on_poll=poll, potential_init=potential,
-                              soft_stop=lambda: bool(monitor["stopped_at"]))
-
-        code = solve(cs.potential_init)
-        if cs.potential_init and not cancelled() and (
-                monitor["diverged"] or code != 0 or log_status(case)["error"]):
-            # Partir do escoamento potencial às vezes faz o SIMPLE divergir
-            # (malha grosseira, bordo de fuga): repete do campo uniforme.
-            message(f"α = {alpha:+.1f}°: divergiu partindo do escoamento potencial; "
-                    "repetindo do campo uniforme.")
-            monitor.update(last_cl_t=-1, cl=float("nan"), cd=float("nan"), last=0.0,
-                           hist=[], stopped_at=0, diverged=False)
-            prepare()
+        def solve(potential: bool, first_order: bool, relaxed: bool = False) -> int:
+            reset()
+            prepare(first_order, relaxed)
             report(alpha, state="rodando", iteration=0, max_iterations=cs.iterations)
-            code = solve(False)
+            code = run_solver(case, launcher, rc, cancelled=lambda: cancelled() or monitor["diverged"],
+                              on_poll=poll, potential_init=potential,
+                              soft_stop=lambda: bool(monitor["stopped_at"]), procs=cs.procs)
+            if int(cs.procs) > 1 and not cancelled():
+                reconstruct(case, launcher, rc)
+            if cur["fo"]:
+                h = fo_history(case)
+                if h:
+                    monitor["hist"] = h
+                elif log_status(case)["iteration"] < 5:
+                    # A instalação não aceitou o function object: segue sem.
+                    message(f"α = {alpha:+.1f}°: function objects falharam; seguindo com CL/CD "
+                            "integrados pelo programa.")
+                    cur["fo"] = False
+            return code
+
+        def failed(code: int) -> bool:
+            return bool(monitor["diverged"] or code != 0 or log_status(case)["error"])
+
+        second = cs.turbulence_schemes == "second"
+        # SIMPLE clássico (não consistente, p relaxado a 0,3): mais lento,
+        # mas estável onde o SIMPLEC explode no transitório inicial. Em malhas
+        # finas (≳ 90 mil elementos, domínio grande) o SIMPLEC explodiu em
+        # todos os testes, então já começa pelo clássico.
+        fine = int(mesh["stats"]["cells"]) > 90_000
+        if fine:
+            attempts = [(False, False, True)]
+        else:
+            attempts = [(cs.potential_init, False, False)]
+            if cs.potential_init:
+                attempts.append((False, False, False))
+            attempts.append((False, False, True))
+        if second:
+            attempts.append((False, True, True))
+        code = 0
+        used_first = not second
+        relaxed_used = False
+        for k, (pot, fo, rx) in enumerate(attempts):
+            if k:
+                prev = attempts[k - 1]
+                why = ("partindo do escoamento potencial" if prev[0] else
+                       ("com SIMPLE clássico" if prev[2] else "com SIMPLEC"))
+                nxt = "do campo uniforme" + (" com SIMPLE clássico (p relaxado a 0,3)" if rx else "") + \
+                      (" e 1ª ordem na turbulência" if fo and second else "")
+                message(f"α = {alpha:+.1f}°: divergiu {why}; repetindo {nxt}.")
+            used_first = fo or not second
+            relaxed_used = rx
+            code = solve(pot, fo, rx)
+            if cancelled() or not failed(code):
+                break
+        point.scheme = ("1ª ordem" if not second else
+                        ("1ª ordem (2ª divergiu)" if used_first else "2ª ordem"))
+        if relaxed_used:
+            point.scheme += ", SIMPLE clássico"
         if cancelled():
             point.status = "cancelado"
             report(alpha, state="cancelado", point=point)
             return point
         try:
-            if cs.function_objects:
-                coeffs = read_force_coeffs(case)
-                cl, cd, cm, std, n = summarize(coeffs, cs.average_window)
+            if monitor["hist"]:
+                write_monitors(case / "monitors.csv", monitor["hist"])
+            if monitor["diverged"] or failed(code):
+                raise ValueError("divergiu em todas as tentativas")
+            wi = max(min(cs.write_interval, cs.iterations), 1)
+            fo_rows = fo_history(case) if cur["fo"] else []
+            wall_check = None
+            if fo_rows:
+                arr = np.asarray(fo_rows)
+                tail = arr[arr[:, 0] > arr[-1, 0] - cs.average_window]
+                cl, cd, cm = (float(tail[:, c].mean()) for c in (1, 2, 3))
+                std = float(tail[:, 1].std())
+                point.cd_std, point.cm_std = float(tail[:, 2].std()), float(tail[:, 3].std())
+                n = int(arr[-1, 0])
+                try:
+                    fh = field_history(case, alpha, cs.reynolds)
+                    wall_check = {"cl": float(np.mean(fh["Cl"])), "cd": float(np.mean(fh["Cd"])),
+                                  "cm": float(np.mean(fh["Cm"]))}
+                except (FileNotFoundError, ValueError):
+                    pass
             else:
                 coeffs = field_history(case, alpha, cs.reynolds)
-                wi = max(min(cs.write_interval, cs.iterations), 1)
                 k = max(int(math.ceil(cs.average_window / wi)), 1)
                 cl = float(np.mean(coeffs["Cl"][-k:]))
                 cd = float(np.mean(coeffs["Cd"][-k:]))
                 cm = float(np.mean(coeffs["Cm"][-k:]))
-                std = float(np.std(coeffs["Cl"][-k:])) if len(coeffs["Cl"]) > 1 else 0.0
+                many = len(coeffs["Cl"]) > 1
+                std = float(np.std(coeffs["Cl"][-k:])) if many else 0.0
+                point.cd_std = float(np.std(coeffs["Cd"][-k:])) if many else 0.0
+                point.cm_std = float(np.std(coeffs["Cm"][-k:])) if many else 0.0
                 n = int(coeffs["Time"][-1])
         except (FileNotFoundError, ValueError) as exc:
             point.status = f"falhou (código {code}): {exc}"
@@ -1189,23 +2258,95 @@ def run_polar(
             message(f"α = {alpha:+.1f}°: {point.status}. Veja {case / 'log.simpleFoam'}")
             report(alpha, state="falhou", point=point, error=st["error"] or str(exc),
                    iteration=st["iteration"], max_iterations=cs.iterations)
+            write_json(case / "case_info.json", {"alpha": alpha, "status": point.status,
+                                                 "scheme": point.scheme})
             return point
         point.cl, point.cd, point.cm, point.cl_std, point.iterations = cl, cd, cm, std, n
+        point.steady_cl, point.steady_cd = cl, cd
         converged_at = solver_converged(case)
+        osc = oscillation_level(cl, std)
+        drift = window_drift(monitor["hist"], cs.average_window)
+        if osc != "forte" and np.isfinite(drift) and drift > max(0.02, 0.05 * abs(cl)):
+            # A média muda de uma janela para outra: o SIMPLE está vagando
+            # entre estados (bolha que estoura e se refaz), e o valor final
+            # depende de onde a janela caiu.
+            osc = "forte"
+            message(f"α = {alpha:+.1f}°: a média de CL varia {drift:.3f} entre as 3 últimas janelas; "
+                    "sem solução permanente (use URANS ou Tu maior nesse ângulo).")
         if not np.isfinite(cl):
             point.status = "falhou"
+        elif osc == "forte":
+            # Média estável não basta: com CL oscilando ±30% (pós-estol) a média
+            # de uma janela não representa nada físico.
+            point.status = "oscilante"
+        elif osc == "moderada":
+            point.status = "média (oscila)"
         elif monitor["stopped_at"]:
             point.status = "média estável"
         elif std > max(0.005, 0.02 * abs(cl)):
-            point.status = "oscilante"
+            point.status = "média (oscila)"
         elif converged_at is not None or n < cs.iterations:
             point.status = "convergiu"
         else:
             point.status = "limite de iterações"
+        hist = np.asarray(monitor["hist"]) if monitor["hist"] else None
+        win = max(int(math.ceil(cs.average_window / (1 if fo_rows else wi))), 2)
+        info: Dict[str, object] = {
+            "alpha": alpha, "scheme": point.scheme, "steady_status": point.status,
+            "iterations": n, "converged_at": converged_at, "stopped_at": monitor["stopped_at"],
+            "steady": {"cl": cl, "cd": cd, "cm": cm, "cl_std": std, "cd_std": point.cd_std,
+                       "cm_std": point.cm_std},
+            "final_residuals": log_status(case)["residuals"],
+            "function_objects": bool(fo_rows), "procs": int(cs.procs),
+            "window_drift_cl": drift,
+            "wall_integration_check": wall_check,
+            "stability": ({nm: monitor_stability(hist[:, c], win)
+                           for nm, c in (("CL", 1), ("CD", 2), ("CM", 3))} if hist is not None else {}),
+        }
         message(f"α = {alpha:+.1f}°: CL = {cl:.4f}, CD = {cd:.5f}, CM = {cm:.4f} ({point.status})")
+        try:
+            # Campos médios da janela (os instantes guardados): o SIMPLE com
+            # bolha laminar oscila, e um instante isolado mostra vórtices que
+            # não estão na média.
+            tw = written_times(case)
+            if tw:
+                Us = [cell_field(case, nm, "U") for _t, nm in tw]
+                ps = [cell_field(case, nm, "p") for _t, nm in tw]
+                np.savez(case / "campos_media.npz", U=np.mean(Us, axis=0), p=np.mean(ps, axis=0),
+                         t0=tw[0][0], t1=tw[-1][0], n=len(tw))
+        except Exception as exc:  # noqa: BLE001
+            info["mean_fields_error"] = str(exc)
+        try:
+            from flow.cfd_post import mean_wall_arrays
+
+            z = mean_wall_arrays(case)
+            if z is not None:
+                np.savez(case / "wall_mean.npz", **{k: v for k, v in z.items() if k != "times"},
+                         times=np.asarray(z["times"], dtype=float))
+                info["wall_mean_samples"] = int(z["n"])
+        except Exception as exc:  # noqa: BLE001 - só o relatório usa
+            info["wall_mean_error"] = str(exc)
+        if point.status == "oscilante" and cs.urans_on_oscillation and not cancelled():
+            try:
+                u = run_urans(case, alpha, cs, ms.radius, launcher, rc, cancelled, message, report)
+                info["urans"] = u
+                if not cancelled() and np.isfinite(u["cl"]):
+                    point.cl, point.cd, point.cm = u["cl"], u["cd"], u["cm"]
+                    point.cl_std, point.cd_std, point.cm_std = u["cl_std"], u["cd_std"], u["cm_std"]
+                    point.urans, point.status = True, "URANS"
+                    point.courant_max = float(u.get("courant_max", float("nan")))
+                    point.strouhal = float(u.get("strouhal", float("nan")))
+                    message(f"α = {alpha:+.1f}°: URANS CL = {point.cl:.4f} ± {point.cl_std:.4f}, "
+                            f"CD = {point.cd:.5f}, f·c/U = {point.strouhal:.2f}, "
+                            f"Courant máx. {point.courant_max:.1f}")
+            except Exception as exc:  # noqa: BLE001 - fica o resultado permanente
+                info["urans_error"] = str(exc)
+                message(f"α = {alpha:+.1f}°: URANS falhou ({exc}); fica o permanente (oscilante).")
+        info["status"] = point.status
+        write_json(case / "case_info.json", info)
         if export_dir is not None:
             try:
-                point.case_dir = str(export_case(case, Path(export_dir) / root.name / case.name,
+                point.case_dir = str(export_case(case, Path(export_dir) / rel_root / case.name,
                                                  alpha, f"{name} · Re = {cs.reynolds:,.0f}"))
             except Exception as exc:  # noqa: BLE001
                 message(f"α = {alpha:+.1f}°: não deu para salvar o cenário ({exc}).")
@@ -1214,14 +2355,25 @@ def run_polar(
             point.case_dir = str(case)
         st = log_status(case)
         report(alpha, state=point.status, point=point, iteration=n, max_iterations=cs.iterations,
-               residuals=st["residuals"], residual_targets=RESIDUAL_TARGETS,
-               elapsed=st["exec_time"], cl=cl, cd=cd)
+               residuals=st["residuals"], residual_targets=targets,
+               elapsed=st["exec_time"], cl=point.cl, cd=point.cd)
         return point
 
     for a in alphas:
         report(a, state="na fila", max_iterations=cs.iterations)
     with ThreadPoolExecutor(max_workers=max(int(workers), 1)) as pool:
         results = list(pool.map(one, list(alphas)))
+    if export_dir is not None:
+        dest = Path(export_dir) / rel_root
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(mesh_case / "constant", dest / "_malha" / "constant", dirs_exist_ok=True)
+            for f in ("mesh_info.json", "log.checkMesh"):
+                if (mesh_case / f).is_file():
+                    shutil.copy2(mesh_case / f, dest / "_malha" / f)
+            shutil.copy2(root / "run_info.json", dest / "run_info.json")
+        except OSError as exc:
+            message(f"Não deu para copiar a malha para {dest} ({exc}).")
     return sorted(results, key=lambda p: p.alpha)
 
 
@@ -1255,7 +2407,7 @@ def wsl_can_write(path: Path, launcher: str) -> Tuple[bool, str]:
     WSL); em algumas pastas do Windows, como ``AppData``, o WSL entra na pasta
     mas não consegue criar arquivos nela.
     """
-    probe = Path(path) / f"_teste_{os.getpid()}"
+    probe = Path(path) / f"_teste_{os.getpid()}_{threading.get_ident()}"
     try:
         probe.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -1315,6 +2467,56 @@ def _safe(name: str) -> str:
     return "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in name)[:80] or "perfil"
 
 
+#: Status de ângulos cujo resultado entra na polar.
+GOOD_STATUS = ("convergiu", "média estável", "limite de iterações", "URANS", "média (oscila)")
+
+
+def oscillation_level(cl: float, cl_std: float) -> str:
+    """``"forte"`` (σ(CL) > máx(0,1; 15% de CL): fora da polar), ``"moderada"``
+    (σ > máx(0,02; 5%): a média entra, marcada) ou ``""``."""
+    if not (np.isfinite(cl) and np.isfinite(cl_std)):
+        return ""
+    if cl_std > max(0.1, 0.15 * abs(cl)):
+        return "forte"
+    if cl_std > max(0.02, 0.05 * abs(cl)):
+        return "moderada"
+    return ""
+
+
+def window_drift(hist: Sequence[Sequence[float]], window: int, n_windows: int = 3) -> float:
+    """Faixa (máx. − mín.) das médias de CL nas últimas janelas de ``window``
+    iterações, até ``n_windows`` e só dentro da 2ª metade da rodada (``nan``
+    se não houver histórico suficiente)."""
+    h = np.asarray(hist if hist is not None else [], float)
+    if h.ndim != 2 or len(h) == 0:
+        return float("nan")
+    t_end = h[-1, 0]
+    means = []
+    # Só janelas da 2ª metade da rodada: a 1ª é o transitório inicial.
+    n_windows = max(min(n_windows, int((0.5 * t_end) // max(window, 1))), 2)
+    for k in range(n_windows):
+        sel = (h[:, 0] > t_end - (k + 1) * window) & (h[:, 0] <= t_end - k * window)
+        if sel.sum() < 3:
+            return float("nan") if len(means) < 2 else float(max(means) - min(means))
+        means.append(float(h[sel, 1].mean()))
+    return float(max(means) - min(means))
+
+
+def effective_status(status: str, cl: float, cl_std: float, drift: Optional[float] = None) -> str:
+    """Status reavaliado pela oscilação e pela deriva da média entre janelas
+    (casos salvos por versões anteriores marcavam "média estável" mesmo com o
+    CL oscilando muito)."""
+    if status in ("média estável", "convergiu", "limite de iterações", "média (oscila)"):
+        if drift is not None and np.isfinite(drift) and np.isfinite(cl) and drift > max(0.02, 0.05 * abs(cl)):
+            return "oscilante"
+        lvl = oscillation_level(cl, cl_std)
+        if lvl == "forte":
+            return "oscilante"
+        if lvl == "moderada":
+            return "média (oscila)"
+    return status
+
+
 def save_polar(points: Sequence[PolarPoint], name: str, reynolds: float, folder: Path | str,
                model: str = "kOmegaSSTLM", include_unconverged: bool = False) -> Optional[Path]:
     """Grava ``coef_<perfil>_Re<Re>.txt`` no formato que a seleção importa.
@@ -1324,7 +2526,7 @@ def save_polar(points: Sequence[PolarPoint], name: str, reynolds: float, folder:
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"coef_{_safe(name)}_Re{int(round(reynolds))}.txt"
-    ok = [p for p in points if np.isfinite(p.cl) and (include_unconverged or p.status in ("convergiu", "média estável", "limite de iterações"))]
+    ok = [p for p in points if np.isfinite(p.cl) and (include_unconverged or p.status in GOOD_STATUS)]
     if not ok:
         return None
     lines = [
@@ -1335,6 +2537,59 @@ def save_polar(points: Sequence[PolarPoint], name: str, reynolds: float, folder:
     lines += [f"{p.alpha:.3f} {p.cl:.6f} {p.cd:.6f} nan {p.cm:.6f} {p.cl_std:.6f}" for p in ok]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+def _saved_drift(case: Path, info: Dict[str, object]) -> Optional[float]:
+    """Deriva da média de CL entre janelas de um caso salvo (do ``case_info``
+    ou recalculada do ``monitors.csv``)."""
+    d = info.get("window_drift_cl")
+    if d is not None:
+        return float(d)
+    try:
+        from flow.cfd_post import read_monitors
+
+        m = read_monitors(Path(case) / "monitors.csv")
+        win = int((read_json(Path(case).parent / "run_info.json").get("case") or {}).get("average_window", 1000))
+        if m:
+            return window_drift(np.column_stack([m["iteracao"], m["CL"]]), win)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def saved_points(polar_dir: Path | str) -> List[PolarPoint]:
+    """Ângulos já salvos numa pasta de polar exportada (``case_info.json``)."""
+    pts = []
+    for d in sorted(Path(polar_dir).glob("a*")):
+        info = read_json(d / "case_info.json")
+        if not info or "alpha" not in info:
+            continue
+        st = str(info.get("status", ""))
+        src = info.get("urans") if st == "URANS" else info.get("steady", {})
+        src = src or {}
+        st = effective_status(st, float(src.get("cl", float("nan"))), float(src.get("cl_std", float("nan"))),
+                              _saved_drift(d, info))
+        pts.append(PolarPoint(alpha=float(info["alpha"]), cl=float(src.get("cl", float("nan"))),
+                              cd=float(src.get("cd", float("nan"))), cm=float(src.get("cm", float("nan"))),
+                              cl_std=float(src.get("cl_std", float("nan"))),
+                              iterations=int(info.get("iterations") or 0), status=st, case_dir=str(d),
+                              scheme=str(info.get("scheme", ""))))
+    return sorted(pts, key=lambda p: p.alpha)
+
+
+def save_polar_merged(points: Sequence[PolarPoint], polar_dir: Optional[Path | str], name: str,
+                      reynolds: float, folder: Path | str, model: str = "kOmegaSSTLM") -> Optional[Path]:
+    """Polar com os ângulos desta rodada mais os já salvos na mesma pasta
+    (rodadas anteriores do mesmo perfil e Reynolds). Os desta rodada valem
+    quando o ângulo se repete."""
+    merged: Dict[float, PolarPoint] = {}
+    if polar_dir is not None and Path(polar_dir).is_dir():
+        for p in saved_points(polar_dir):
+            merged[round(p.alpha, 4)] = p
+    for p in points:
+        if p.status not in ("cancelado",) and not (str(p.status).startswith("falhou") and round(p.alpha, 4) in merged):
+            merged[round(p.alpha, 4)] = p
+    return save_polar(sorted(merged.values(), key=lambda p: p.alpha), name, reynolds, folder, model=model)
 
 
 # --------------------------------------------------------------------------- #
@@ -1365,11 +2620,23 @@ def rans_fields(case: Path, time_dir: Optional[Path] = None) -> Dict[str, np.nda
         raise ValueError("malha gerada por uma versão anterior (sem os nós); rode a polar de novo")
     nodes = geo["nodes"]
     ni, nj = int(geo["ni"]), int(geo["nj"])
-    time_dir = time_dir or latest_time_dir(case)
-    if time_dir is None:
-        raise FileNotFoundError(f"nenhum instante gravado em {case}")
-    U = _read_internal_field(time_dir / "U")[:, :2].reshape(nj, ni, 2)
-    p = _read_internal_field(time_dir / "p").reshape(nj, ni)
+    mean_file = case / "campos_media.npz"
+    label = ""
+    if time_dir is None and mean_file.is_file():
+        z = np.load(mean_file)
+        U = z["U"][:, :2].reshape(nj, ni, 2)
+        p = z["p"].reshape(nj, ni)
+        t_value = float(z["t1"])
+        label = (f"média de {int(z['n'])} instantes, iterações {int(z['t0'])}–{int(z['t1'])}"
+                 if int(z["n"]) > 1 else f"iteração {int(z['t1'])}")
+    else:
+        time_dir = time_dir or latest_time_dir(case)
+        if time_dir is None:
+            raise FileNotFoundError(f"nenhum instante gravado em {case}")
+        U = _read_internal_field(time_dir / "U")[:, :2].reshape(nj, ni, 2)
+        p = _read_internal_field(time_dir / "p").reshape(nj, ni)
+        t_value = float(time_dir.name)
+        label = f"instantâneo, iteração {t_value:g}"
     X, Y = nodes[..., 0].T, nodes[..., 1].T
     xc = 0.25 * (X[:-1, :-1] + X[1:, :-1] + X[:-1, 1:] + X[1:, 1:])
     yc = 0.25 * (Y[:-1, :-1] + Y[1:, :-1] + Y[:-1, 1:] + Y[1:, 1:])
@@ -1392,7 +2659,7 @@ def rans_fields(case: Path, time_dir: Optional[Path] = None) -> Dict[str, np.nda
     wall = nodes[n_lw:i_te + 1, 0]
     return {"X": X, "Y": Y, "speed": np.hypot(u, v), "cp": 2.0 * p,
             "vorticity": ddx(v) - ddy(u), "wall_x": wall[:, 0], "wall_y": wall[:, 1],
-            "time": float(time_dir.name)}
+            "time": t_value, "label": label}
 
 
 def build_rans_fields_figure(case: Path, alpha: float, title: str = "",
@@ -1436,7 +2703,7 @@ def build_rans_fields_figure(case: Path, alpha: float, title: str = "",
         ax.set_xlabel("x/c")
         fig.colorbar(im, ax=ax, shrink=0.75, pad=0.02, extend="both" if k == 2 else "neither")
     axes[0].set_ylabel("y/c")
-    fig.suptitle(f"{title}  α = {alpha:+.1f}°  (iteração {int(f['time'])}; escoamento entrando "
+    fig.suptitle(f"{title}  α = {alpha:+.1f}°  ({f['label']}; escoamento entrando "
                  f"a {alpha:+.1f}° em relação à corda)", fontsize=10)
     fig.subplots_adjust(left=0.04, right=0.98, top=0.88, bottom=0.12, wspace=0.18)
     return fig
@@ -1455,10 +2722,14 @@ def export_case(case: Path, dest: Path, alpha: float, title: str = "") -> Path:
         shutil.copytree(case / "system", dest / "system")
         if (case / "0").is_dir():
             shutil.copytree(case / "0", dest / "0")
+        if (case / "steady").is_dir():
+            shutil.copytree(case / "steady", dest / "steady")
         last = latest_time_dir(case)
         if last is not None:
             shutil.copytree(last, dest / last.name)
-        for name in ("log.simpleFoam",):
+        for name in ("log.simpleFoam", "log.pimpleFoam", "log.potentialFoam", "monitors.csv",
+                     "urans_monitors.csv", "urans_wall_mean.npz", "wall_mean.npz", "case_info.json",
+                     "campos_media.npz"):
             if (case / name).is_file():
                 shutil.copy2(case / name, dest / name)
     (dest / "case.foam").write_text("", encoding="utf-8")

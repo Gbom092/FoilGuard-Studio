@@ -2153,7 +2153,8 @@ python main.py flow PERFIL.dat [--alpha 6] [--lbm] [--lbm-reynolds 3000] [--no-b
 python main.py crosscheck [--profiles PASTA] [--no-xfoil]
 python main.py flow PERFIL.dat --lbm --lbm-mesh fina --lbm-reynolds 200000 --backend cupy
 python main.py flow PERFIL.dat --lbm-mesh media --lbm-reynolds 1e5 --sweep -2 12 2 --gpus todas
-python main.py openfoam PERFIL.dat --re 200000 --alpha -2 14 2 [--to-selection]
+python main.py openfoam PERFIL.dat --re 200000 --alpha -2 14 2 [--to-selection] [--report]
+python main.py openfoam PERFIL.dat --re 200000 --gci 4 --gci-ratio 1.4      # estudo de malha
 ```
 
 Opções comuns:
@@ -2657,12 +2658,116 @@ O programa encontra o `etc/bashrc` sozinho (ou informe em
 `flow.openfoam_bashrc`) e chama `wsl -e bash -lc ...`. No Linux, roda nativo.
 *Verificar instalação* na aba 8, ou `python main.py openfoam X.dat --re 1 --check`.
 
-**Malha.** Gerada pelo próprio programa (sem blockMesh): malha estruturada em
-C, ~44 mil células (normal) ou ~100 mil (fina), domínio de 15 cordas, primeira
-célula dimensionada para y⁺ ≈ 1 no Reynolds pedido, linhas saindo da parede
-na normal (curvas de Hermite) e bordo de fuga fechado no ponto médio. Aferida
-com o `checkMesh` em NACA 0012, 2421, 4412, 6409 e no EDVMOD2: nenhuma célula
-invertida, não ortogonalidade máxima ~40–47°.
+**Malha.** Gerada pelo próprio programa (sem blockMesh): estruturada em C,
+linhas saindo da parede na normal (curvas de Hermite), bordo de fuga fechado
+no ponto médio. Tudo no quadro *Malha* da aba 8:
+
+- *y⁺ alvo*: o programa calcula e mostra na hora a altura da 1ª célula para o
+  Reynolds escolhido (Cf ≈ 0,026·Re^−1/7, u_τ = U∞·√(Cf/2), Δy = y⁺·ν/u_τ), em
+  cordas e em mm para a corda informada. Ex.: Re = 2·10⁵, y⁺ = 1 → 1,05·10⁻⁴ c.
+- *Domínio [cordas]* (padrão 30): raio da malha a partir do bordo de fuga; a
+  esteira vai até a mesma distância.
+- *Células na superfície*, *crescimento na normal* (≤ 1,1 para transição; o
+  nº de células na normal sai dele) e *crescimento na esteira*.
+- *Refino da transição*: faixa de x/c (padrão 0,05–0,80) com mais pontos por
+  comprimento (fator 2), onde a transição e a bolha laminar costumam ficar;
+  bordas suaves para não criar saltos entre células vizinhas. Na esteira o 1º
+  espaçamento é o do bordo de fuga, crescendo pela razão escolhida.
+- Antes de rodar aparece o nº de elementos (e das três malhas do GCI).
+- *Elementos desejados* + *Ajustar* (ou `--cells N`): calcula células na
+  superfície e crescimentos (normal e esteira) para chegar perto do número
+  pedido (±1%), escalando as três direções na mesma proporção e mantendo y⁺,
+  domínio e refino.
+- *Partir de: Fina* = 250 células por face, crescimento 1,05, y⁺ 0,5, refino
+  2,5 (~110 mil elementos), a recomendada para transição e bolha laminar.
+- *Limites de qualidade*: não ortogonalidade, assimetria equiangular, razão de
+  aspecto e crescimento entre células vizinhas, medidos célula a célula; com
+  *Não rodar se a malha reprovar*, a polar nem começa. O `checkMesh` do
+  OpenFOAM também roda e entra no relatório (ele avisa razão de aspecto > 1000,
+  normal com y⁺ ≈ 1).
+- *Ver malha e qualidade…* gera a malha sem rodar nada e mostra o domínio
+  inteiro, o campo próximo, zooms no bordo de ataque, bordo de fuga, região de
+  transição, camada limite junto à parede e esteira, histogramas e mapas de
+  qualidade e o espaçamento ao longo da corda.
+
+Padrão (NACA 0012/4412, Re = 2·10⁵): 50 mil elementos (160×2 na superfície,
+89×2 na esteira, 101 na normal), não ortogonalidade máx. 39–45°, assimetria
+máx. 0,45–0,51, crescimento máx. 1,23–1,25.
+
+**Solver e convergência** (quadro *Solver e convergência*):
+
+- Turbulência que chega ao perfil: sem fonte, k e ω do SST decaem da entrada
+  até o perfil. Com *Compensar o decaimento* (padrão), a entrada recebe k e ω
+  calculados pela solução analítica do decaimento para a Tu pedida chegar ao
+  bordo de ataque (Spalart & Rumsey, 2007); em Tu alta a razão de viscosidade
+  sobe quando não há outra solução, e o log avisa. O relatório compara a curva
+  teórica com a Tu medida na linha de estagnação.
+- Convecção de k, ω, Reθt e γ em 2ª ordem (linearUpwind / limitedLinear) por
+  padrão; se divergir, o ângulo é repetido em 1ª ordem e o esquema usado fica
+  registrado.
+- Resíduos-alvo (escalados) de p, U e turbulência editáveis.
+- Parada automática pelos monitores físicos: médias de CL, CD e CM entre as
+  duas últimas janelas, com tolerâncias, janela e mínimo de iterações editáveis.
+  CL, CD e CM são amostrados a cada 50 iterações e gravados em `monitors.csv`.
+- *URANS nos ângulos oscilantes* (desligado por padrão, `--urans`): roda o
+  `pimpleFoam` a partir da solução permanente, com passo ajustado para Courant
+  ≤ 5, média da 2ª metade do tempo, frequência f·c/U e Courant no relatório.
+  Com y⁺ ≈ 1 o passo fica ~10⁻³ c/U: horas por ângulo. Use numa polar só com os
+  ângulos perto do estol. Número de Courant não se aplica ao SIMPLE permanente.
+
+**Vários núcleos por ângulo (MPI).** *Núcleos por ângulo* (ou `--procs N`)
+divide a malha (`decomposePar`, método scotch; se faltar, simple) e roda o
+solver com `mpirun -np N … -parallel`. Durante a rodada o programa lê os
+campos direto dos `processor*`; no fim junta tudo (`reconstructPar`). O total
+de núcleos é *ângulos em paralelo × núcleos por ângulo*: num PC de 12 núcleos,
+2 × 5 deixa 2 livres. Vale principalmente para a malha *Fina* (~110 mil
+elementos), que em 1 núcleo fica lenta.
+
+**OpenFOAM mais novo (recomendado).** O pacote do Ubuntu (v1912) aborta com
+qualquer *function object*, então o programa integra CL/CD/CM sozinho a cada
+50 iterações. Com a versão da openfoam.com, dentro do Ubuntu do WSL:
+
+```
+curl -s https://dl.openfoam.com/add-debian-repo.sh | sudo bash
+sudo apt-get install -y openfoam2406-default
+```
+
+O programa passa a preferir a versão mais nova instalada e liga sozinho o
+`forceCoeffs` (CL, CD e CM a cada iteração, média e parada automática bem
+mais precisas) e o `yPlus`, conferindo a integração própria na parede
+(`wall_integration_check` em `case_info.json`). Se a instalação recusar os
+function objects, o ângulo segue sem eles.
+
+**Campos médios.** `campos.png` e a subaba *Campos* mostram a média dos
+instantes da janela da média (o título diz quantos), não um instante solto:
+com bolha laminar o SIMPLE oscila, e um instante mostra vórtices que não
+existem na média.
+
+**Polar acumulada.** O arquivo `coef_*.txt` junta os ângulos desta rodada com
+os já salvos na mesma pasta (rodadas anteriores do mesmo perfil e Reynolds).
+Dá para rodar 0° a 8° hoje e 9° a 14° amanhã.
+
+**Estudo de malha (GCI).** *Rodar estudo de malha (GCI)* (ou
+`--gci ALFA --gci-ratio 1.4`) roda o ângulo escolhido em três malhas com
+refinamento sistemático: a escolhida é a média, a fina tem ×r células em cada
+direção e 1ª célula ÷r, a grossa o inverso (Celik et al., 2008 pedem r > 1,3).
+Calcula, para CL, CD e CM: ordem aparente p (iteração de ponto fixo),
+extrapolação de Richardson, erros relativos, GCI da malha fina (fator de
+segurança 1,25), razão assintótica e tipo de convergência. Aferido com o
+exemplo do artigo (p = 1,53, φ_ext = 6,1685, GCI = 2,2%). O resultado fica em
+`outputs/openfoam/<perfil>_Re<Re>_gci/gci.json` e entra no relatório da polar.
+
+**Relatório completo da simulação.** *Relatório completo da simulação…* (ou
+`--report`) monta HTML + PDF com: configuração (física, turbulência na
+entrada e no bordo de ataque, condições de contorno, esquemas, solvers,
+relaxação, resíduos-alvo, critérios de parada), malha (parâmetros, nº de
+elementos, figuras, qualidade, `checkMesh`), y⁺ obtido por ângulo (máx.,
+médio, onde, % acima de 1) e ao longo da corda, Tu medida, convergência
+(resíduos escalados, monitores e sua estabilidade, URANS e Courant), polar
+× XFOIL (mesmos ângulos, Ncrit pela Tu, Mack 1977), Cp e Cf na superfície ×
+XFOIL, transição (intermitência γ) e bolhas (sinal de Cf) × XFOIL, GCI,
+campos, limitações e referências. Fica em
+`outputs/openfoam/<perfil>_Re<Re>/relatorio/`.
 
 **Pasta dos casos.** O OpenFOAM aborta quando o caminho do caso tem espaço
 (`fileName::stripInvalid`), como em "Área de Trabalho", e em algumas pastas do
@@ -2685,12 +2790,12 @@ Para comparar com voo, use turbulência de 0,1% a 0,5%; valores muito baixos
 
 **Velocidade.** Três ajustes encurtam cada ângulo:
 
-- *Parar quando a média estabilizar* (ligado por padrão; `openfoam_auto_stop`,
-  ou `--no-auto-stop` na linha de comando). A cada instante gravado (100
-  iterações) o programa compara a média de CL e CD das últimas 400 iterações
-  com a das 400 anteriores. Quando CL muda menos de 1,5% e CD menos de 3%
-  (depois de pelo menos 800 iterações), pede ao `simpleFoam` para gravar e
-  parar. O ponto sai como `média estável`. Em Re ≈ 2·10⁵ o SIMPLE quase nunca
+- *Parar quando as médias estabilizarem* (ligado por padrão; `openfoam_auto_stop`,
+  ou `--no-auto-stop` na linha de comando). A cada instante gravado (50
+  iterações) o programa compara a média de CL, CD e CM das últimas 500
+  iterações com a das 500 anteriores. Quando CL muda menos de 1,5%, CD menos de
+  3% e CM menos de 5% (depois de pelo menos 800 iterações), pede ao
+  `simpleFoam` para gravar e parar. O ponto sai como `média estável`. Em Re ≈ 2·10⁵ o SIMPLE quase nunca
   zera os resíduos, porque a bolha laminar oscila; sem essa parada, todo
   ângulo ia até o limite de iterações. *Iterações máx.* passa a ser só o teto.
 - O caso começa do escoamento potencial (`potentialFoam`) em vez do campo

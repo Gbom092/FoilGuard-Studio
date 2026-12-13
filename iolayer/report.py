@@ -76,6 +76,12 @@ footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--line);
 """
 
 
+_DEFAULT_FOOTER = """Relatório gerado automaticamente pelo <strong>aero_profile_tool</strong>.
+As análises aerodinâmicas foram obtidas com o XFOIL (método de painéis com
+camada limite integral, escoamento 2D); os resultados são comparativos entre
+perfis e não substituem ensaio em túnel de vento ou análise 3D da asa."""
+
+
 class ReportBuilder:
     """Constrói um relatório HTML autocontido, seção por seção.
 
@@ -84,9 +90,11 @@ class ReportBuilder:
         subtitle: Linha de subtítulo.
     """
 
-    def __init__(self, title: str, subtitle: str = "") -> None:
+    def __init__(self, title: str, subtitle: str = "", footer: Optional[str] = None) -> None:
         self.title = title
         self.subtitle = subtitle
+        #: Rodapé do HTML (``None`` = o texto padrão, sobre o XFOIL).
+        self.footer = footer
         self._parts: List[str] = []
         #: Os mesmos blocos numa forma neutra, para o PDF.
         self._blocks: List[tuple] = []
@@ -243,10 +251,7 @@ class ReportBuilder:
 </header>
 {''.join(self._parts)}
 <footer>
-Relatório gerado automaticamente pelo <strong>aero_profile_tool</strong>.
-As análises aerodinâmicas foram obtidas com o XFOIL (método de painéis com
-camada limite integral, escoamento 2D); os resultados são comparativos entre
-perfis e não substituem ensaio em túnel de vento ou análise 3D da asa.
+{self.footer if self.footer is not None else _DEFAULT_FOOTER}
 </footer>
 </div>
 </body>

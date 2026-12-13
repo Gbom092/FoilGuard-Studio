@@ -1736,7 +1736,8 @@ class FlowConfig:
     openfoam_launcher: str = "auto"
     openfoam_bashrc: Optional[str] = None
     openfoam_workers: int = 2
-    openfoam_iterations: int = 4000
+    openfoam_iterations: int = 6000
+    openfoam_procs: int = 1              # núcleos por ângulo (MPI)
     openfoam_auto_stop: bool = True
     openfoam_model: str = "kOmegaSSTLM"
     openfoam_turbulence: float = 0.001

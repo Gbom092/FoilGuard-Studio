@@ -29,9 +29,12 @@ from gui.widgets import PADDING, LabeledEntry, ScrollableFrame
 from plots.style import PALETTE
 from xfoil.geometry import Airfoil, GeometryError
 
-MESHES = {
-    "Normal (~44 mil células)": MeshSettings(),
-    "Fina (~100 mil células)": MeshSettings(n_surface=220, n_wake=80, n_normal=150),
+#: Pontos de partida da malha (preenchem os campos; tudo pode ser ajustado).
+MESH_PRESETS = {
+    "Grossa": {"n_surface": 120, "growth": 1.12, "y_plus": 1.0, "refine": 2.0},
+    "Normal": {"n_surface": 160, "growth": 1.08, "y_plus": 1.0, "refine": 2.0},
+    # Recomendada para transição e bolha laminar (~110 mil elementos).
+    "Fina": {"n_surface": 250, "growth": 1.05, "y_plus": 0.5, "refine": 2.5},
 }
 
 
@@ -85,30 +88,140 @@ class OpenFoamTab(ttk.Frame):
         self.a0 = LabeledEntry(g, "α inicial [°]", -2, width=6)
         self.a1 = LabeledEntry(g, "α final [°]", 14, width=6)
         self.da = LabeledEntry(g, "Passo [°]", 2, width=6)
-        self.iters = LabeledEntry(g, "Iterações máx.", 4000, "int", width=8)
-        self.tu = LabeledEntry(g, "Turbulência [%]", 0.1, width=6,
+        self.iters = LabeledEntry(g, "Iterações máx.", 6000, "int", width=8)
+        self.tu = LabeledEntry(g, "Turbulência no BA [%]", 0.1, width=6,
                                tooltip="Túnel de vento ~0,05–0,1%; ar livre com rajada ~0,5–1%.")
-        self.workers = LabeledEntry(g, "Ângulos em paralelo", 2, "int", width=6,
-                                    tooltip="Cada ângulo usa um núcleo.")
-        for i, w in enumerate((self.re, self.a0, self.a1, self.da, self.iters, self.tu, self.workers)):
+        self.workers = LabeledEntry(g, "Ângulos em paralelo", 2, "int", width=6)
+        self.procs = LabeledEntry(g, "Núcleos por ângulo (MPI)", 1, "int", width=6,
+                                  tooltip="Total = ângulos em paralelo × núcleos por ângulo; deixe "
+                                          "1–2 núcleos livres. Ex.: 12 núcleos → 2 ângulos × 5. "
+                                          "Malhas finas ganham mais com vários núcleos por ângulo.")
+        for i, w in enumerate((self.re, self.a0, self.a1, self.da, self.iters, self.tu, self.workers,
+                               self.procs)):
             w.grid(row=i, column=0, sticky="w")
-        self.auto_stop = tk.BooleanVar(value=True)
-        chk = ttk.Checkbutton(g, text="Parar quando a média estabilizar", variable=self.auto_stop)
-        chk.grid(row=7, column=0, sticky="w", padx=4)
-        try:
-            from gui.widgets import _attach_tooltip
-            _attach_tooltip(chk, "Cada ângulo para quando a média de CL (±1,5%) e de CD (±3%) das últimas "
-                         "400 iterações bate com a das 400 anteriores (mínimo 800 iterações). "
-                         "Iterações máx. vira só o teto.")
-        except Exception:  # noqa: BLE001
-            pass
+        self.tu_le = tk.BooleanVar(value=True)
+        self._checkbox(g, "Compensar o decaimento da Tu até o perfil", self.tu_le, 8,
+                    "Sem fonte, a turbulência do k-ω SST decai da entrada até o perfil. Ligado, a "
+                    "entrada recebe k e ω maiores para a Tu pedida chegar ao bordo de ataque.")
         self.model = tk.StringVar(value="kOmegaSSTLM")
         ttk.Label(box, text="Modelo").pack(anchor="w", padx=6)
         ttk.Combobox(box, textvariable=self.model, values=["kOmegaSSTLM", "kOmegaSST"],
                      state="readonly").pack(fill="x", padx=6)
-        self.mesh = tk.StringVar(value=list(MESHES)[0])
-        ttk.Label(box, text="Malha").pack(anchor="w", padx=6)
-        ttk.Combobox(box, textvariable=self.mesh, values=list(MESHES), state="readonly").pack(fill="x", padx=6)
+
+        # ---------------------------------------------------------- malha
+        box = ttk.LabelFrame(p, text="Malha")
+        box.pack(fill="x", padx=6, pady=6)
+        row = ttk.Frame(box)
+        row.pack(fill="x", padx=4, pady=2)
+        ttk.Label(row, text="Partir de:").pack(side="left")
+        for nm in MESH_PRESETS:
+            ttk.Button(row, text=nm, width=7, command=lambda n=nm: self._preset(n)).pack(side="left", padx=1)
+        row = ttk.Frame(box)
+        row.pack(fill="x", padx=4, pady=2)
+        self.target_cells = LabeledEntry(row, "Elementos desejados", 110000, "int", width=8,
+                                         tooltip="Ajusta células na superfície e crescimentos (normal e "
+                                                 "esteira) na mesma proporção, mantendo y⁺, domínio e "
+                                                 "refino, para chegar perto desse número.")
+        self.target_cells.pack(side="left")
+        ttk.Button(row, text="Ajustar", width=8, command=self._fit_cells).pack(side="left", padx=4)
+        g = ttk.Frame(box)
+        g.pack(fill="x")
+        self.yplus = LabeledEntry(g, "y⁺ alvo", 1.0, width=6)
+        self.chord = LabeledEntry(g, "Corda [mm] (só p/ mostrar)", 300, width=6)
+        self.radius = LabeledEntry(g, "Domínio [cordas]", 30, width=6,
+                                   tooltip="Raio da malha em C a partir do bordo de fuga; a esteira "
+                                           "vai até a mesma distância.")
+        self.n_surface = LabeledEntry(g, "Células na superfície (por face)", 160, "int", width=6)
+        self.growth = LabeledEntry(g, "Crescimento na normal", 1.08, width=6,
+                                   tooltip="Razão entre células vizinhas a partir da parede (≤ 1,1 "
+                                           "para transição). Define o nº de células na normal.")
+        self.wake_growth = LabeledEntry(g, "Crescimento na esteira", 1.08, width=6)
+        self.ref_x0 = LabeledEntry(g, "Refino transição de x/c", 0.05, width=6)
+        self.ref_x1 = LabeledEntry(g, "até x/c", 0.80, width=6)
+        self.ref_f = LabeledEntry(g, "Fator de refino", 2.0, width=6,
+                                  tooltip="Pontos por comprimento na faixa onde a transição e a bolha "
+                                          "laminar acontecem, em relação ao resto da superfície.")
+        for i, w in enumerate((self.yplus, self.chord, self.radius, self.n_surface, self.growth,
+                               self.wake_growth, self.ref_x0, self.ref_x1, self.ref_f)):
+            w.grid(row=i, column=0, sticky="w")
+        self.mesh_info = tk.StringVar(value="")
+        ttk.Label(box, textvariable=self.mesh_info, foreground="#0072B2", wraplength=250,
+                  justify="left", font=("", 8, "bold")).pack(fill="x", padx=6, pady=2)
+        q = ttk.LabelFrame(box, text="Limites de qualidade")
+        q.pack(fill="x", padx=4, pady=4)
+        self.lim_non = LabeledEntry(q, "Não ortogonalidade máx. [°]", 70, width=6)
+        self.lim_skew = LabeledEntry(q, "Assimetria máx.", 0.85, width=6)
+        self.lim_ar = LabeledEntry(q, "Razão de aspecto máx.", 50000, width=7)
+        self.lim_gr = LabeledEntry(q, "Crescimento máx.", 1.3, width=6)
+        for i, w in enumerate((self.lim_non, self.lim_skew, self.lim_ar, self.lim_gr)):
+            w.grid(row=i, column=0, sticky="w")
+        self.block_q = tk.BooleanVar(value=False)
+        self._checkbox(q, "Não rodar se a malha reprovar", self.block_q, 4, "")
+        ttk.Button(box, text="Ver malha e qualidade…", command=self._show_mesh).pack(fill="x", **PADDING)
+        for w in (self.re, self.yplus, self.chord, self.radius, self.n_surface, self.growth, self.wake_growth):
+            w.variable.trace_add("write", lambda *_a: self._update_mesh_info())
+
+        # ------------------------------------------------------ solver
+        box = ttk.LabelFrame(p, text="Solver e convergência")
+        box.pack(fill="x", padx=6, pady=6)
+        g = ttk.Frame(box)
+        g.pack(fill="x")
+        self.schemes = tk.StringVar(value="2ª ordem")
+        ttk.Label(g, text="Convecção de k, ω, Reθ, γ").grid(row=0, column=0, sticky="w", padx=4)
+        ttk.Combobox(g, textvariable=self.schemes, values=["2ª ordem", "1ª ordem"], state="readonly",
+                     width=10).grid(row=0, column=1, sticky="w")
+        self.res_p = LabeledEntry(g, "Resíduo alvo p", "1e-6", "float", width=7)
+        self.res_u = LabeledEntry(g, "Resíduo alvo U", "1e-7", "float", width=7)
+        self.res_t = LabeledEntry(g, "Resíduo alvo turbulência", "1e-6", "float", width=7)
+        for i, w in enumerate((self.res_p, self.res_u, self.res_t)):
+            w.grid(row=1 + i, column=0, columnspan=2, sticky="w")
+        self.auto_stop = tk.BooleanVar(value=True)
+        self._checkbox(g, "Parar quando as médias estabilizarem", self.auto_stop, 4,
+                    "Compara a média dos monitores nas duas últimas janelas. Iterações máx. vira só o teto.")
+        self.tol_cl = LabeledEntry(g, "Tolerância CL [%]", 1.5, width=6)
+        self.tol_cd = LabeledEntry(g, "Tolerância CD [%]", 3.0, width=6)
+        self.tol_cm = LabeledEntry(g, "Tolerância CM [%]", 5.0, width=6)
+        self.window = LabeledEntry(g, "Janela da média [it]", 1000, "int", width=6)
+        self.min_it = LabeledEntry(g, "Mínimo de iterações", 800, "int", width=6)
+        for i, w in enumerate((self.tol_cl, self.tol_cd, self.tol_cm, self.window, self.min_it)):
+            w.grid(row=5 + i, column=0, columnspan=2, sticky="w")
+        self.urans = tk.BooleanVar(value=False)
+        self._checkbox(g, "URANS nos ângulos oscilantes (demorado)", self.urans, 10,
+                    "Se o permanente oscilar (bolha que desprende, estol), roda o pimpleFoam a partir "
+                    "dele e usa a média da 2ª metade do tempo, com Courant ≤ 5 e o nº de Courant no "
+                    "relatório. Com y⁺ ≈ 1 o passo fica ~10⁻³ c/U: horas por ângulo. Use numa polar "
+                    "só com os ângulos perto do estol.")
+        self.dt = LabeledEntry(g, "Δt máx. URANS [c/U]", 0.005, width=7)
+        self.t_end = LabeledEntry(g, "Tempo URANS [c/U]", 15, width=7)
+        self.dt.grid(row=11, column=0, columnspan=2, sticky="w")
+        self.t_end.grid(row=12, column=0, columnspan=2, sticky="w")
+
+        # ------------------------------------------------------ GCI e relatório
+        box = ttk.LabelFrame(p, text="Estudo de malha e relatório")
+        box.pack(fill="x", padx=6, pady=6)
+        g = ttk.Frame(box)
+        g.pack(fill="x")
+        self.gci_alpha = LabeledEntry(g, "α do estudo [°]", 4, width=6)
+        self.gci_r = LabeledEntry(g, "Razão de refinamento r", 1.4, width=6,
+                                  tooltip="Celik et al. (2008): r > 1,3 em cada direção. A malha "
+                                          "escolhida é a média; a fina e a grossa saem dela.")
+        self.gci_alpha.grid(row=0, column=0, sticky="w")
+        self.gci_r.grid(row=1, column=0, sticky="w")
+        self.gci_info = tk.StringVar(value="")
+        ttk.Label(box, textvariable=self.gci_info, foreground="#555555", wraplength=250,
+                  justify="left", font=("", 8)).pack(fill="x", padx=6)
+        self.btn_gci = ttk.Button(box, text="Rodar estudo de malha (GCI)", command=self.start_gci)
+        self.btn_gci.pack(fill="x", **PADDING)
+        ttk.Button(box, text="Relatório completo da simulação…", command=self.report).pack(fill="x", **PADDING)
+        row = ttk.Frame(box)
+        row.pack(fill="x", padx=2, pady=2)
+        ttk.Button(row, text="Abrir relatório", command=self._open_report).pack(
+            side="left", expand=True, fill="x", padx=2)
+        ttk.Button(row, text="Abrir pasta do relatório", command=self._open_report_folder).pack(
+            side="left", expand=True, fill="x", padx=2)
+        for w in (self.gci_r,):
+            w.variable.trace_add("write", lambda *_a: self._update_mesh_info())
+        self.after(300, self._update_mesh_info)
 
         box = ttk.LabelFrame(p, text="OpenFOAM")
         box.pack(fill="x", padx=6, pady=6)
@@ -123,8 +236,11 @@ class OpenFoamTab(ttk.Frame):
         ttk.Label(box, textvariable=self.status, foreground="#333333", wraplength=230,
                   justify="left", font=("", 8)).pack(fill="x", padx=6)
         ttk.Label(
-            box, text="Windows: instale o WSL (wsl --install) e, dentro dele, o OpenFOAM "
-                      "(Ubuntu 22.04: sudo apt install openfoam, versão v1912, a testada).",
+            box, text="Windows: instale o WSL (wsl --install) e, dentro dele, o OpenFOAM. "
+                      "Recomendado v2406 (CL/CD a cada iteração e y⁺ do OpenFOAM): "
+                      "curl -s https://dl.openfoam.com/add-debian-repo.sh | sudo bash e "
+                      "sudo apt-get install -y openfoam2406-default. O v1912 do apt "
+                      "(sudo apt install openfoam) também funciona. Com as duas, usa a mais nova.",
             foreground="#666666", wraplength=230, justify="left", font=("", 8),
         ).pack(fill="x", padx=6)
 
@@ -152,6 +268,172 @@ class OpenFoamTab(ttk.Frame):
         bottom.add(log_frame, text="Log")
         self.log = tk.Text(log_frame, height=10, font=("Consolas", 9))
         self.log.pack(fill="both", expand=True)
+
+    # ------------------------------------------------------------------ #
+    # Ajustes
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _checkbox(parent, text: str, var: tk.BooleanVar, row: int, tip: str) -> None:
+        chk = ttk.Checkbutton(parent, text=text, variable=var)
+        chk.grid(row=row, column=0, columnspan=2, sticky="w", padx=4)
+        if tip:
+            try:
+                from gui.widgets import _attach_tooltip
+                _attach_tooltip(chk, tip)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _preset(self, name: str) -> None:
+        pr = MESH_PRESETS[name]
+        self.n_surface.set(pr["n_surface"])
+        self.growth.set(pr["growth"])
+        self.wake_growth.set(pr["growth"])
+        self.yplus.set(pr["y_plus"])
+        self.ref_f.set(pr["refine"])
+
+    def _fit_cells(self) -> None:
+        from flow.openfoam import mesh_counts, settings_for_cells
+
+        try:
+            target = int(self.target_cells.get())
+            ms = settings_for_cells(self._mesh_settings(), target, float(self.re.get()))
+        except (TypeError, ValueError, ZeroDivisionError) as exc:
+            messagebox.showerror("Malha", f"Valores inválidos ({exc}).")
+            return
+        self.n_surface.set(ms.n_surface)
+        self.growth.set(ms.growth_rate)
+        self.wake_growth.set(ms.wake_growth)
+        c = mesh_counts(ms, float(self.re.get()))
+        self._write(f"Malha ajustada para {c['cells']:,} elementos".replace(",", ".")
+                    + f" (pedido: {target:,}".replace(",", ".") + f"): {ms.n_surface} células por face, "
+                    f"crescimento {ms.growth_rate:g} na normal e {ms.wake_growth:g} na esteira.")
+        if ms.growth_rate > 1.1:
+            self._write("Atenção: crescimento na normal acima de 1,1; para transição o recomendado é ≤ 1,1.")
+
+    def _mesh_settings(self) -> MeshSettings:
+        return MeshSettings(
+            n_surface=int(self.n_surface.get(160)), radius=float(self.radius.get(30.0)),
+            y_plus=float(self.yplus.get(1.0)), growth_rate=float(self.growth.get(1.08)),
+            wake_growth=float(self.wake_growth.get(1.08)), refine_x0=float(self.ref_x0.get(0.05)),
+            refine_x1=float(self.ref_x1.get(0.8)), refine_factor=float(self.ref_f.get(2.0)),
+            max_non_orthogonality=float(self.lim_non.get(70.0)), max_skewness=float(self.lim_skew.get(0.85)),
+            max_aspect_ratio=float(self.lim_ar.get(5e4)), max_growth=float(self.lim_gr.get(1.3)),
+            block_on_quality=bool(self.block_q.get()))
+
+    def _case_settings(self) -> CaseSettings:
+        return CaseSettings(
+            reynolds=float(self.re.get()), model=self.model.get(),
+            turbulence_intensity=float(self.tu.get()) / 100.0, iterations=int(self.iters.get()),
+            auto_stop=bool(self.auto_stop.get()), tu_at_leading_edge=bool(self.tu_le.get()),
+            turbulence_schemes="second" if self.schemes.get().startswith("2") else "first",
+            residual_p=float(self.res_p.get(1e-6)), residual_u=float(self.res_u.get(1e-7)),
+            residual_turbulence=float(self.res_t.get(1e-6)),
+            stop_tol_cl=float(self.tol_cl.get(1.5)) / 100, stop_tol_cd=float(self.tol_cd.get(3.0)) / 100,
+            stop_tol_cm=float(self.tol_cm.get(5.0)) / 100, average_window=int(self.window.get(400)),
+            min_iterations=int(self.min_it.get(800)), urans_on_oscillation=bool(self.urans.get()),
+            procs=max(int(self.procs.get(1) or 1), 1),
+            urans_dt=float(self.dt.get(0.005)), urans_flow_throughs=float(self.t_end.get(15.0)))
+
+    def _update_mesh_info(self) -> None:
+        from flow.openfoam import mesh_counts
+
+        try:
+            ms = self._mesh_settings()
+            re = float(self.re.get())
+            c = mesh_counts(ms, re)
+        except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+            self.mesh_info.set("")
+            return
+        chord = self.chord.get(None)
+        mm = f" = {c['first_cell'] * float(chord):.4f} mm" if chord else ""
+        th = lambda v: f"{v:,.0f}".replace(",", ".")  # noqa: E731
+        self.mesh_info.set(
+            f"1ª célula para y⁺ = {ms.y_plus:g} em Re = {th(re)}: {c['first_cell']:.2e} c{mm}\n"
+            f"{th(c['cells'])} elementos ({c['n_surface']}×2 superfície, {c['n_wake']}×2 esteira, "
+            f"{c['n_normal']} na normal)")
+        try:
+            r = float(self.gci_r.get(1.4))
+            f, g = mesh_counts(ms.scaled(r), re), mesh_counts(ms.scaled(1 / r), re)
+            self.gci_info.set(f"Malhas do GCI: grossa {g['cells']:,} · média {c['cells']:,} · "
+                              f"fina {f['cells']:,} elementos".replace(",", "."))
+        except (TypeError, ValueError, ZeroDivisionError):
+            pass
+
+    def _show_mesh(self) -> None:
+        if self.airfoil is None:
+            messagebox.showinfo("Malha", "Escolha um perfil.")
+            return
+        try:
+            ms, re = self._mesh_settings(), float(self.re.get())
+        except (TypeError, ValueError):
+            messagebox.showerror("Malha", "Valores inválidos.")
+            return
+        foil = self.airfoil
+        self._write("Gerando a malha para visualização…")
+
+        def work() -> None:
+            import tempfile
+            from dataclasses import asdict
+
+            from flow.cfd_report import mesh_figures
+            from flow.openfoam import c_grid, mesh_quality, quality_verdict
+
+            try:
+                nodes, info = c_grid(foil.x, foil.y, re, ms)
+                tmp = Path(tempfile.mkdtemp(prefix="fg_malha_"))
+                (tmp / "constant").mkdir()
+                np.savez(tmp / "constant" / "wall_geometry.npz", nodes=nodes,
+                         n_lw=info["n_lower_wake"], i_te_up=info["i_te_up"])
+                q = mesh_quality(nodes)
+                figs = mesh_figures(tmp, tmp / "fig", {**asdict(ms), **info})
+                self._queue.put(("mesh", (info, q["summary"], quality_verdict(q["summary"], ms), figs)))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", f"Malha: {exc}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _mesh_window(self, info, summary, issues, figs) -> None:
+        top = tk.Toplevel(self)
+        top.title(f"Malha: {self.profile_var.get()}")
+        top.geometry("1250x820")
+        nb = ttk.Notebook(top)
+        nb.pack(fill="both", expand=True)
+        frame = ttk.Frame(nb)
+        nb.add(frame, text="Resumo")
+        names = {"non_ortho": "Não ortogonalidade [°]", "skewness": "Assimetria equiangular",
+                 "aspect": "Razão de aspecto", "growth": "Crescimento"}
+        lines = [f"Elementos: {info['cells']:,}".replace(",", "."),
+                 f"Superfície: {info['n_surface']} por face · esteira: {info['n_wake']} por lado · "
+                 f"normal: {info['n_normal']}",
+                 f"1ª célula: {info['first_cell']:.3e} c (y⁺ alvo {info['y_plus']:g}) · domínio "
+                 f"{info['radius']:g} c", ""]
+        for k, nm in names.items():
+            v = summary[k]
+            lines.append(f"{nm:26s} máx. {v['max']:10.4g}   média {v['mean']:9.4g}   p99 {v['p99']:9.4g}")
+        lines += ["", "Dentro dos limites." if not issues else "Fora dos limites:\n  " + "\n  ".join(issues)]
+        txt = tk.Text(frame, font=("Consolas", 10), height=20)
+        txt.insert("1.0", "\n".join(lines))
+        txt.configure(state="disabled")
+        txt.pack(fill="both", expand=True, padx=8, pady=8)
+        top._imgs = []  # type: ignore[attr-defined]
+        for path, cap in figs:
+            f = ttk.Frame(nb)
+            nb.add(f, text=Path(path).stem.replace("malha_", "").replace("_", " "))
+            cv = tk.Canvas(f, highlightthickness=0)
+            sy = ttk.Scrollbar(f, orient="vertical", command=cv.yview)
+            sx = ttk.Scrollbar(f, orient="horizontal", command=cv.xview)
+            cv.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
+            sy.pack(side="right", fill="y")
+            sx.pack(side="bottom", fill="x")
+            cv.pack(fill="both", expand=True)
+            try:
+                img = tk.PhotoImage(file=str(path))
+            except tk.TclError:
+                continue
+            top._imgs.append(img)  # type: ignore[attr-defined]
+            cv.create_image(0, 0, anchor="nw", image=img)
+            cv.create_text(8, img.height() + 6, anchor="nw", text=cap, width=1100)
+            cv.configure(scrollregion=(0, 0, img.width(), img.height() + 40))
 
     # ------------------------------------------------------------------ #
     # Progresso por ângulo
@@ -203,17 +485,34 @@ class OpenFoamTab(ttk.Frame):
     def _cases_root(self) -> Path:
         return Path(self.app.app_config.runtime.outputs_dir) / "openfoam"
 
-    def _scan_cases(self) -> None:
+    def _scan_cases(self, select: Optional[Path] = None) -> None:
+        """Lista os casos salvos: a polar mais recente primeiro, ângulos em ordem.
+
+        ``select`` escolhe um caso (ex.: o 1º ângulo da polar que acabou de
+        rodar) e mostra os campos dele.
+        """
         cases: Dict[str, Path] = {}
         root = self._cases_root()
         if root.is_dir():
-            for foam in sorted(root.glob("*/a*/case.foam")):
-                case = foam.parent
-                cases[f"{case.parent.name} / {case.name}"] = case
+            polars = [d for d in root.iterdir() if d.is_dir() and any(d.glob("a*/case.foam"))]
+
+            def stamp(d: Path) -> float:
+                return max((f.stat().st_mtime for f in d.glob("a*/case.foam")), default=0.0)
+
+            for polar in sorted(polars, key=stamp, reverse=True):
+                for foam in sorted(polar.glob("a*/case.foam"), key=lambda f: self._alpha_of(f.parent)):
+                    case = foam.parent
+                    cases[f"{polar.name} / {case.name}"] = case
         self._cases = cases
         self.field_combo.configure(values=list(cases))
+        if select is not None:
+            key = next((k for k, v in cases.items() if Path(v).resolve() == Path(select).resolve()), None)
+            if key:
+                self.field_case.set(key)
+                self._show_fields()
+                return
         if cases and self.field_case.get() not in cases:
-            self.field_case.set(list(cases)[-1])
+            self.field_case.set(list(cases)[0])
 
     @staticmethod
     def _alpha_of(case: Path) -> float:
@@ -264,6 +563,54 @@ class OpenFoamTab(ttk.Frame):
         canvas.get_tk_widget().pack(fill="both", expand=True)
         canvas.draw()
 
+    @staticmethod
+    def _open_path(path: Path) -> None:
+        import os
+        import subprocess
+        import sys
+
+        if sys.platform.startswith("win"):
+            os.startfile(str(path))  # noqa: S606
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+
+    def _find_report(self) -> Optional[Path]:
+        """Relatório mais recente: o desta sessão ou o da última polar/caso escolhido."""
+        last = getattr(self, "last_report", None)
+        if last is not None and Path(last).is_file():
+            return Path(last)
+        folders = []
+        if getattr(self, "last_export", None) is not None:
+            folders.append(Path(self.last_export) / "relatorio")
+        case = self._cases.get(self.field_case.get()) if hasattr(self, "_cases") else None
+        if case is not None:
+            folders.append(Path(case).parent / "relatorio")
+        root = self._cases_root()
+        if root.is_dir():
+            folders += [d for d in root.glob("*/relatorio") if d.is_dir()]
+        found = [f for d in folders if d.is_dir() for f in d.glob("relatorio_cfd_*.html")]
+        return max(found, key=lambda f: f.stat().st_mtime) if found else None
+
+    def _open_report(self) -> None:
+        rep = self._find_report()
+        if rep is None:
+            messagebox.showinfo("Relatório", "Nenhum relatório gerado ainda: use “Relatório completo da "
+                                             "simulação…”.")
+            return
+        pdf = rep.with_suffix(".pdf")
+        self._open_path(pdf if pdf.is_file() else rep)
+
+    def _open_report_folder(self) -> None:
+        rep = self._find_report()
+        if rep is None:
+            folder = Path(self.last_export) if getattr(self, "last_export", None) else self._cases_root()
+            if not folder.is_dir():
+                messagebox.showinfo("Relatório", "Nenhum relatório gerado ainda.")
+                return
+            self._open_path(folder)
+            return
+        self._open_path(rep.parent)
+
     def _open_case_folder(self) -> None:
         import os
         import subprocess
@@ -280,16 +627,18 @@ class OpenFoamTab(ttk.Frame):
     _STATE_COLORS = {"na fila": "#777777", "preparando": "#0072B2", "rodando": "#0072B2",
                      "convergiu": "#009E73", "média estável": "#009E73",
                      "limite de iterações": "#7A5C00",
-                     "oscilante": "#CC79A7", "falhou": "#D55E00", "cancelado": "#777777"}
+                     "oscilante": "#CC79A7", "falhou": "#D55E00", "cancelado": "#777777",
+                     "URANS": "#E69F00", "média (oscila)": "#56B4E9"}
 
-    def _reset_progress(self, alphas, max_it: int) -> None:
+    def _reset_progress(self, alphas, max_it: int, labels: Optional[List[str]] = None) -> None:
         for child in self.prog_rows_frame.winfo_children():
             child.destroy()
         self._prog_rows = {}
         self._prog_t0 = time.time()
         for i, a in enumerate(alphas):
             a = float(a)
-            ttk.Label(self.prog_rows_frame, text=f"α {a:+5.1f}°", font=("Consolas", 9)).grid(
+            ttk.Label(self.prog_rows_frame, text=labels[i] if labels else f"α {a:+5.1f}°",
+                      font=("Consolas", 9)).grid(
                 row=i, column=0, sticky="w", padx=(4, 6))
             bar = ttk.Progressbar(self.prog_rows_frame, length=180, maximum=max(int(max_it), 1))
             bar.grid(row=i, column=1, padx=4, pady=1)
@@ -327,7 +676,15 @@ class OpenFoamTab(ttk.Frame):
         res = info.get("residuals") or {}
         cl = info.get("cl")
         parts = []
-        if key == "rodando":
+        if key == "URANS" and not info.get("point"):
+            parts.append(f"t = {float(info.get('t') or 0):.2f}/{float(info.get('t_end') or 0):g} c/U")
+            parts.append(self._fmt_time(info.get("elapsed")))
+            co = info.get("courant")
+            if co is not None:
+                parts.append(f"Courant máx. {float(co):.1f}")
+            if cl is not None and math.isfinite(float(cl)):
+                parts.append(f"CL {float(cl):.4f}")
+        elif key == "rodando":
             parts.append(f"{it}/{mx}")
             parts.append(self._fmt_time(info.get("elapsed")))
             eta = info.get("eta")
@@ -339,18 +696,23 @@ class OpenFoamTab(ttk.Frame):
                 parts.append(f"resíduo máx. {res[worst]:.1e} ({worst}"
                              + (f", alvo {target:.0e})" if target else ")"))
             if cl is not None and math.isfinite(float(cl)):
-                parts.append(f"CL {float(cl):.4f} (it {info.get('cl_iteration')})")
+                c = float(cl)
+                parts.append(f"CL {c:.4f} (it {info.get('cl_iteration')})" if abs(c) < 1e3 else
+                             "CL explodindo: repetindo com SIMPLE clássico")
             if info.get("stopping"):
                 parts.append("média estável, gravando")
-        elif key in ("convergiu", "média estável", "limite de iterações", "oscilante"):
+        elif key in ("convergiu", "média estável", "limite de iterações", "oscilante", "URANS",
+                     "média (oscila)"):
             row["final"] = True
             row["bar"].configure(value=mx)
             p = info.get("point")
             parts.append(f"{it} it")
             if p is not None:
                 parts.append(f"CL {p.cl:.4f}  CD {p.cd:.5f}  CM {p.cm:.4f}")
-                if key in ("oscilante", "média estável"):
+                if key in ("oscilante", "média estável", "URANS", "média (oscila)"):
                     parts.append(f"σ(CL) {p.cl_std:.3f}")
+                if key == "URANS" and math.isfinite(p.courant_max):
+                    parts.append(f"Courant máx. {p.courant_max:.1f}")
             parts.append(self._fmt_time(info.get("elapsed")))
         elif key in ("falhou", "cancelado"):
             row["final"] = True
@@ -427,10 +789,8 @@ class OpenFoamTab(ttk.Frame):
         try:
             a0, a1, da = float(self.a0.get()), float(self.a1.get()), float(self.da.get())
             alphas = list(np.round(np.arange(a0, a1 + 0.5 * da, da), 4))
-            cs = CaseSettings(reynolds=float(self.re.get()), model=self.model.get(),
-                              turbulence_intensity=float(self.tu.get()) / 100.0,
-                              iterations=int(self.iters.get()),
-                              auto_stop=bool(self.auto_stop.get()))
+            cs = self._case_settings()
+            ms = self._mesh_settings()
         except (TypeError, ValueError):
             messagebox.showerror("OpenFOAM", "Valores inválidos.")
             return
@@ -438,7 +798,6 @@ class OpenFoamTab(ttk.Frame):
         self.btn_run.state(["disabled"])
         foil = self.airfoil
         workdir = Path(self.app.app_config.flow.openfoam_workdir)
-        ms = MESHES[self.mesh.get()]
         workers = int(self.workers.get(2) or 2)
         launcher, bashrc = self.launcher.get(), (self.bashrc.get("") or None)
         outputs = Path(self.app.app_config.runtime.outputs_dir) / "coefficients"
@@ -452,7 +811,11 @@ class OpenFoamTab(ttk.Frame):
                                 cancelled=self._cancel.is_set,
                                 progress=lambda a, info: self._queue.put(("prog", (a, info))),
                                 export_dir=export_dir)
-                path = save_polar(pts, foil.name, cs.reynolds, outputs, model=cs.model)
+                from flow.openfoam import save_polar_merged
+
+                saved = [p for p in pts if p.case_dir]
+                path = save_polar_merged(pts, Path(saved[0].case_dir).parent if saved else None,
+                                         foil.name, cs.reynolds, outputs, model=cs.model)
                 self._queue.put(("done", (pts, path, cs.reynolds)))
             except Exception as exc:  # noqa: BLE001 - relatado na interface
                 self._queue.put(("error", str(exc)))
@@ -474,6 +837,7 @@ class OpenFoamTab(ttk.Frame):
                     self._write("ERRO: " + payload)
                     messagebox.showerror("OpenFOAM", payload)
                     self.btn_run.state(["!disabled"])
+                    self.btn_gci.state(["!disabled"])
                 elif kind == "done":
                     pts, path, re = payload
                     self.points = pts
@@ -488,9 +852,28 @@ class OpenFoamTab(ttk.Frame):
                         self._write(f"Cenários salvos ({len(saved)} ângulos) em "
                                     f"{Path(saved[0].case_dir).parent}: case.foam (ParaView) e "
                                     "campos.png em cada pasta; veja a subaba Campos.")
-                        self._scan_cases()
+                        self._scan_cases(select=Path(saved[0].case_dir))
                     self._plot(pts, re)
                     self.btn_run.state(["!disabled"])
+                    if saved:
+                        self.last_export = Path(saved[0].case_dir).parent
+                        self._write("Relatório completo: botão “Relatório completo da simulação…”.")
+                elif kind == "mesh":
+                    self._write("Malha pronta.")
+                    self._mesh_window(*payload)
+                elif kind == "gci":
+                    from flow.cfd_gci import gci_summary_lines
+
+                    self.btn_gci.state(["!disabled"])
+                    for line in gci_summary_lines(payload):
+                        self._write("GCI " + line)
+                    self._write(f"Estudo gravado em {payload.get('path')}; entra no relatório da polar "
+                                "com o mesmo perfil e Reynolds.")
+                elif kind == "report":
+                    self.last_report = Path(payload["html"])
+                    self._write(f"Relatório: {payload['html']}" + (f" e {payload['pdf'].name}" if payload.get("pdf") else ""))
+                    import webbrowser
+                    webbrowser.open(Path(payload["html"]).resolve().as_uri())
         except queue.Empty:
             pass
         self.after(300, self._poll)
@@ -500,7 +883,9 @@ class OpenFoamTab(ttk.Frame):
         a = np.array([p.alpha for p in pts])
         cl = np.array([p.cl for p in pts])
         cd = np.array([p.cd for p in pts])
-        ok = np.array([p.status in ("convergiu", "média estável", "limite de iterações") for p in pts])
+        from flow.openfoam import GOOD_STATUS
+
+        ok = np.array([p.status in GOOD_STATUS for p in pts])
         ax1 = self.fig.add_subplot(121)
         ax2 = self.fig.add_subplot(122)
         ax1.plot(a[ok], cl[ok], color=PALETTE[0], marker="o", ms=4, label="convergido")
@@ -520,6 +905,90 @@ class OpenFoamTab(ttk.Frame):
         self.fig.tight_layout()
         self.canvas.draw_idle()
 
+    def start_gci(self) -> None:
+        if self.airfoil is None:
+            messagebox.showinfo("GCI", "Escolha um perfil.")
+            return
+        if (self._thread and self._thread.is_alive()):
+            messagebox.showinfo("GCI", "Há uma polar rodando.")
+            return
+        try:
+            cs, ms = self._case_settings(), self._mesh_settings()
+            alpha, r = float(self.gci_alpha.get()), float(self.gci_r.get(1.4))
+        except (TypeError, ValueError):
+            messagebox.showerror("GCI", "Valores inválidos.")
+            return
+        if r < 1.3 and not messagebox.askyesno(
+                "GCI", f"r = {r:g} < 1,3. Celik et al. (2008) recomendam r > 1,3. Rodar assim mesmo?"):
+            return
+        self._cancel.clear()
+        self.btn_gci.state(["disabled"])
+        self.btn_run.state(["disabled"])
+        foil = self.airfoil
+        workdir = Path(self.app.app_config.flow.openfoam_workdir)
+        launcher, bashrc = self.launcher.get(), (self.bashrc.get("") or None)
+        export_dir = Path(self.app.app_config.runtime.outputs_dir) / "openfoam"
+        levels = ["fina", "média", "grossa"]
+        self._reset_progress([0, 1, 2], cs.iterations, [f"malha {lv}" for lv in levels])
+
+        def work() -> None:
+            from flow.cfd_gci import run_gci_study
+
+            try:
+                study = run_gci_study(foil.x, foil.y, foil.name, alpha, workdir, cs, ms, ratio=r,
+                                      workers=int(self.workers.get(2) or 2), launcher=launcher,
+                                      bashrc=bashrc, message=lambda m: self._queue.put(("msg", m)),
+                                      cancelled=self._cancel.is_set,
+                                      progress=lambda lvl, info: self._queue.put(("prog", (float(levels.index(lvl)), info))),
+                                      export_dir=export_dir)
+                self._queue.put(("gci", study))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", f"GCI: {exc}"))
+            finally:
+                self._queue.put(("msg", "Estudo de malha terminado."))
+                self.after(0, lambda: self.btn_run.state(["!disabled"]))
+
+        self._write(f"— Estudo de malha (GCI) de {foil.name}, α = {alpha:+.1f}°, r = {r:g}")
+        self._thread = threading.Thread(target=work, daemon=True)
+        self._thread.start()
+
+    def report(self) -> None:
+        root = self._cases_root()
+        initial = getattr(self, "last_export", None)
+        if initial is None or not Path(initial).is_dir():
+            folder = filedialog.askdirectory(title="Pasta da polar (outputs/openfoam/<perfil>_Re<Re>)",
+                                             initialdir=str(root) if root.is_dir() else None)
+            if not folder:
+                return
+            initial = Path(folder)
+        elif not messagebox.askyesno("Relatório", f"Gerar o relatório da última polar?\n{initial}\n\n"
+                                                  "Não = escolher outra pasta."):
+            folder = filedialog.askdirectory(initialdir=str(root))
+            if not folder:
+                return
+            initial = Path(folder)
+        polar_dir = Path(initial)
+        if not (polar_dir / "run_info.json").is_file():
+            messagebox.showerror("Relatório", f"{polar_dir} não tem run_info.json: escolha a pasta de "
+                                              "uma polar rodada com esta versão.")
+            return
+        cfg = self.app.app_config
+        chord = self.chord.get(None)
+        self._write(f"Montando o relatório de {polar_dir.name}…")
+
+        def work() -> None:
+            from flow.cfd_report import build_cfd_report
+
+            try:
+                out = build_cfd_report(polar_dir, airfoil=None, xfoil_config=cfg.xfoil, runtime=cfg.runtime,
+                                       chord_m=float(chord) / 1000 if chord else None,
+                                       message=lambda m: self._queue.put(("msg", m)))
+                self._queue.put(("report", out))
+            except Exception as exc:  # noqa: BLE001
+                self._queue.put(("error", f"Relatório: {exc}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
     def to_selection(self) -> None:
         if self.last_polar is None:
             messagebox.showinfo("Polar", "Rode uma polar primeiro.")
@@ -536,6 +1005,7 @@ class OpenFoamTab(ttk.Frame):
         self.bashrc.set(fl.openfoam_bashrc or "")
         self.workers.set(fl.openfoam_workers)
         self.iters.set(fl.openfoam_iterations)
+        self.procs.set(getattr(fl, 'openfoam_procs', 1))
         self.auto_stop.set(bool(getattr(fl, "openfoam_auto_stop", True)))
         self.model.set(fl.openfoam_model)
         self.tu.set(fl.openfoam_turbulence * 100.0)
@@ -546,6 +1016,7 @@ class OpenFoamTab(ttk.Frame):
         fl.openfoam_bashrc = self.bashrc.get("") or None
         fl.openfoam_workers = int(self.workers.get(fl.openfoam_workers) or fl.openfoam_workers)
         fl.openfoam_iterations = int(self.iters.get(fl.openfoam_iterations) or fl.openfoam_iterations)
+        fl.openfoam_procs = max(int(self.procs.get(1) or 1), 1)
         fl.openfoam_model = self.model.get()
         fl.openfoam_auto_stop = bool(self.auto_stop.get())
         tu = self.tu.get(None)

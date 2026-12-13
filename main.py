@@ -317,9 +317,24 @@ def build_parser() -> argparse.ArgumentParser:
     ofm.add_argument("--no-auto-stop", action="store_true",
                      help="rodar até o máximo de iterações, sem parar quando a média estabiliza")
     ofm.add_argument("--workers", type=int, default=None, help="ângulos em paralelo")
+    ofm.add_argument("--procs", type=int, default=None, help="núcleos por ângulo (MPI)")
     ofm.add_argument("--model", default=None, choices=["kOmegaSSTLM", "kOmegaSST"])
     ofm.add_argument("--tu", type=float, default=None, help="intensidade de turbulência (fração)")
     ofm.add_argument("--fine-mesh", action="store_true", help="malha ~2x mais fina")
+    ofm.add_argument("--y-plus", type=float, default=1.0, help="y⁺ alvo da 1ª célula")
+    ofm.add_argument("--domain", type=float, default=30.0, help="raio do domínio em cordas")
+    ofm.add_argument("--growth", type=float, default=None, help="crescimento das células na normal")
+    ofm.add_argument("--cells", type=int, default=None,
+                     help="nº de elementos desejado (ajusta superfície e crescimentos)")
+    ofm.add_argument("--first-order", action="store_true",
+                     help="upwind (1ª ordem) em k, ω, Reθ e γ em vez de 2ª ordem")
+    ofm.add_argument("--urans", action="store_true",
+                     help="URANS (pimpleFoam) nos ângulos que oscilarem no permanente (demorado)")
+    ofm.add_argument("--gci", type=float, default=None, metavar="ALFA",
+                     help="estudo de malha (GCI, 3 malhas) nesse ângulo em vez da polar")
+    ofm.add_argument("--gci-ratio", type=float, default=1.4, help="razão de refinamento do GCI")
+    ofm.add_argument("--report", action="store_true",
+                     help="gera o relatório completo da simulação (HTML + PDF) no fim")
     ofm.add_argument("--to-selection", action="store_true",
                      help="copia a polar para a pasta de seleção (entra no TOPSIS)")
     ofm.add_argument("--check", action="store_true", help="só verifica a instalação")
@@ -945,8 +960,30 @@ def command_openfoam(args: argparse.Namespace) -> int:
         turbulence_intensity=args.tu if args.tu is not None else fl.openfoam_turbulence,
         iterations=args.iterations or fl.openfoam_iterations,
         auto_stop=fl.openfoam_auto_stop and not args.no_auto_stop,
+        turbulence_schemes="first" if args.first_order else "second",
+        urans_on_oscillation=bool(args.urans),
+        procs=args.procs or getattr(fl, "openfoam_procs", 1),
     )
-    ms = MeshSettings(n_surface=220, n_wake=80, n_normal=150) if args.fine_mesh else MeshSettings()
+    ms = MeshSettings(y_plus=args.y_plus, radius=args.domain)
+    if args.fine_mesh:
+        ms = MeshSettings(y_plus=args.y_plus, radius=args.domain, n_surface=230, growth_rate=1.05,
+                          wake_growth=1.05)
+    if args.growth:
+        ms.growth_rate = args.growth
+    if args.cells:
+        from flow.openfoam import settings_for_cells
+
+        ms = settings_for_cells(ms, args.cells, cs.reynolds)
+    if args.gci is not None:
+        from flow.cfd_gci import gci_summary_lines, run_gci_study
+
+        study = run_gci_study(foil.x, foil.y, foil.name, args.gci, Path(fl.openfoam_workdir), cs, ms,
+                              ratio=args.gci_ratio, workers=args.workers or 3,
+                              launcher=fl.openfoam_launcher, bashrc=fl.openfoam_bashrc, message=print,
+                              export_dir=Path(config.runtime.outputs_dir) / "openfoam")
+        print("\n".join(gci_summary_lines(study)))
+        print(f"Estudo: {study['path']}")
+        return 0
     workdir = Path(fl.openfoam_workdir)
     print(f"{foil.name}: {len(alphas)} ângulo(s), Re = {args.re:,.0f}, {cs.model}, "
           f"{args.workers or fl.openfoam_workers} em paralelo. Casos em {workdir}.")
@@ -962,6 +999,14 @@ def command_openfoam(args: argparse.Namespace) -> int:
     fig = plot_rans_polar(points, foil.name, args.re,
                           Path(config.runtime.outputs_dir) / "plots" / "openfoam" / f"{out.stem}.png")
     print(f"Polar: {out}\nGráfico: {fig}")
+    if args.report:
+        from flow.cfd_report import build_cfd_report
+
+        saved = [p for p in points if p.case_dir]
+        if saved:
+            rep_out = build_cfd_report(Path(saved[0].case_dir).parent, airfoil=foil,
+                                       xfoil_config=config.xfoil, runtime=config.runtime, message=print)
+            print(f"Relatório: {rep_out['html']}")
     if args.to_selection:
         target = Path(config.runtime.inputs_dir) / "profiles_selection" / out.name
         target.parent.mkdir(parents=True, exist_ok=True)
