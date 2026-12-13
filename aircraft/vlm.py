@@ -201,8 +201,13 @@ class VLMSolver:
         beta_deg: float = 0.0,
         rates: Tuple[float, float, float] = (0.0, 0.0, 0.0),
         deflections: Optional[Mapping[str, float]] = None,
+        strip_twist: Optional[np.ndarray] = None,
     ) -> VLMSolution:
         r"""Resolve para um ângulo de ataque e, opcionalmente, de derrapagem.
+
+        ``strip_twist`` (radianos, um por faixa) soma torção aos painéis da
+        faixa, girando as normais em torno do eixo do vórtice ligado: é por
+        onde entra a correção não linear do acoplamento viscoso.
 
         Com ``beta_deg`` não nulo o escoamento deixa de ser simétrico e as
         duas metades da aeronave passam a carregar diferente. É daí que saem
@@ -245,6 +250,13 @@ class VLMSolver:
         wake = np.array([math.cos(alpha), 0.0, math.sin(alpha)])
 
         normals = self._deflected_normals(deflections)
+        if strip_twist is not None and np.any(np.asarray(strip_twist) != 0.0):
+            twist = np.asarray(strip_twist, float)[mesh.strip]
+            axis = mesh.vortex_b - mesh.vortex_a
+            axis = axis / np.maximum(np.linalg.norm(axis, axis=1), 1e-12)[:, None]
+            moved = twist != 0.0
+            normals = np.array(normals, dtype=float, copy=True)
+            normals[moved] = _rotate_about_axis(normals[moved], axis[moved], twist[moved])
         influence = self._influence_matrix(wake, normals)
         onset = self._onset_velocity(mesh.control, freestream, rates)
         rhs = -np.sum(normals * onset, axis=1)
@@ -353,16 +365,27 @@ class VLMSolver:
         wake_direction: np.ndarray,
         normals: Optional[np.ndarray] = None,
     ) -> np.ndarray:
-        """Velocidade normal induzida em cada ponto de controle por cada ferradura."""
+        """Velocidade normal induzida em cada ponto de controle por cada ferradura.
+
+        O tensor de velocidades só depende da direção da esteira: fica em
+        cache, e a iteração não linear (que muda só as normais) e a trimagem
+        refazem apenas o produto com as normais.
+        """
         mesh = self.mesh
-        velocity = horseshoe_velocity(
-            mesh.control, mesh.vortex_a, mesh.vortex_b, wake_direction,
-            core_radius=self.core_radius,
-        )
-        if self.ground_z is not None:
-            velocity = velocity - self._image_velocity(
-                mesh.control, wake_direction
+        key = tuple(np.round(np.asarray(wake_direction, float), 12))
+        cache = getattr(self, "_velocity_cache", None)
+        if cache is not None and cache[0] == key:
+            velocity = cache[1]
+        else:
+            velocity = horseshoe_velocity(
+                mesh.control, mesh.vortex_a, mesh.vortex_b, wake_direction,
+                core_radius=self.core_radius, trail_a=mesh.trail_a, trail_b=mesh.trail_b,
             )
+            if self.ground_z is not None:
+                velocity = velocity - self._image_velocity(
+                    mesh.control, wake_direction
+                )
+            self._velocity_cache = (key, velocity)
         # (i, j, 3) · (i, 3) -> (i, j)
         normals = mesh.normal if normals is None else normals
         return np.einsum("ijk,ik->ij", velocity, normals)
@@ -385,6 +408,8 @@ class VLMSolver:
             _mirror(mesh.vortex_b, self.ground_z),
             np.array([wake_direction[0], wake_direction[1], -wake_direction[2]]),
             core_radius=self.core_radius,
+            trail_a=_mirror(mesh.trail_a, self.ground_z),
+            trail_b=_mirror(mesh.trail_b, self.ground_z),
         )
 
     # ------------------------------------------------------------------ #
@@ -446,7 +471,7 @@ class VLMSolver:
                 0.0,
             )
 
-        cdi, downwash = self._trefftz_drag(strip_gamma)
+        cdi, downwash = self._trefftz_drag(strip_gamma, alpha)
         with np.errstate(divide="ignore", invalid="ignore"):
             induced_angle = np.degrees(np.arctan2(-downwash, 1.0))
 
@@ -479,25 +504,27 @@ class VLMSolver:
         )
 
     # ------------------------------------------------------------------ #
-    def _trefftz_drag(self, strip_gamma: np.ndarray) -> Tuple[float, np.ndarray]:
+    def _trefftz_drag(self, strip_gamma: np.ndarray, alpha: float = 0.0) -> Tuple[float, np.ndarray]:
         r"""Arrasto induzido no plano de Trefftz.
 
-        .. math:: D_i = -\frac{\rho}{2}\oint \Gamma\,
-                  (\mathbf{v}\cdot\mathbf{n})\,ds
+        .. math:: D_i = -\frac{\rho}{2}\sum_s \Gamma_s\,(\mathbf{v}_s\cdot\mathbf{n}_s)\,\ell_s
 
-        A esteira é representada como uma **folha de vorticidade distribuída**,
-        e não como um conjunto de vórtices pontuais nas bordas das faixas. A
-        diferença é decisiva na ponta da asa. Com vórtices pontuais, a faixa
-        mais externa fica a meia largura de um vórtice de intensidade
-        :math:`\Gamma_{\text{ponta}}`, e a velocidade induzida diverge como
-        :math:`1/h` conforme a malha refina — numa asa retangular, que tem
-        circulação finita na ponta, isso destrói o resultado. Com a folha
-        distribuída, a autoindução de um trecho no seu próprio centro é
-        exatamente nula e o cálculo converge.
+        Cada faixa deixa na esteira dois vórtices livres, nas suas bordas, com
+        a circulação total dela (é a mesma ferradura do VLM vista de longe).
+        A velocidade normal é medida no centro de cada faixa, no plano
+        perpendicular à esteira, somando os vórtices de todas as superfícies
+        (e da imagem, com solo).
 
-        A circulação é tratada como **linear por trechos** entre os centros das
-        faixas, indo a zero nas pontas físicas. A vorticidade da esteira é
-        então constante em cada trecho e vale :math:`-d\Gamma/ds`.
+        É a forma clássica (Katz & Plotkin; a do XFLR5), coerente com a malha
+        de ferraduras. A versão anterior, com folha de esteira linear por
+        trechos que ia a zero meia faixa além da última, subestimava o
+        arrasto induzido em malhas usuais: fator de Oswald de 1,08 numa asa
+        retangular AR 6 com 16 faixas (impossível, o máximo é 1) contra 0,99
+        agora, convergindo para ~0,94 com a malha.
+
+        Os vórtices têm núcleo do mesmo raio dos filamentos 3D: a esteira do
+        profundor passa junto da da asa, e um vórtice pontual a milímetros do
+        centro de uma faixa criaria arrasto espúrio.
 
         Returns:
             Tupla ``(CDi, velocidade normal induzida por faixa)``.
@@ -506,34 +533,63 @@ class VLMSolver:
         if mesh.n_strips == 0:
             return 0.0, np.empty(0)
 
-        centers, normals, arcs = self._strip_geometry()
-        nodes, sheet_strength = self._wake_sheet(centers, strip_gamma)
+        a3, b3 = self._strip_edges()
+        project = lambda p: _trefftz_project(p, alpha)  # noqa: E731
+        a, b = project(a3), project(b3)
+        centers = 0.5 * (a + b)
+        edge = b - a
+        arcs = np.linalg.norm(edge, axis=1)
+        safe = np.maximum(arcs, 1e-12)
+        # Normal da folha coerente com o sentido do vórtice ligado: ``t × n``
+        # aponta para jusante (filamento em +y e normal +z na asa).
+        normals = np.column_stack([-edge[:, 1], edge[:, 0]]) / safe[:, None]
+
+        # Núcleo pequeno (o dos filamentos 3D), exceto quando um vórtice de
+        # outra superfície cai *dentro* da faixa-alvo (a menos de meia largura
+        # do centro, nas duas direções): aí o núcleo vira meia largura. Isso
+        # acontece com um *endplate* que cruza o plano da asa, em que o vórtice
+        # de ponta da asa fica no meio de uma faixa do endplate; fisicamente a
+        # circulação da asa continua no endplate, e o vórtice pontual ali é só
+        # artefato da discretização. Vórtices nas bordas (junções) não mudam.
+        t_hat = edge / safe[:, None]
+        half = 0.5 * arcs
+        # Núcleo-base bem menor que o das faixas mais estreitas: o vórtice da
+        # própria borda fica a meia largura, e um núcleo comparável a isso
+        # subestimaria a velocidade justamente na ponta (asa retangular AR 6
+        # com 16 faixas: Oswald 1,009 com núcleo de 1% da corda, 0,986 sem).
+        base_core2 = min(self.core_radius, 0.02 * float(np.min(arcs[arcs > 0])) if np.any(arcs > 0) else 0.0) ** 2
+        sources = [(a, -strip_gamma), (b, strip_gamma)]
+        if self.ground_z is not None:
+            # Imagem: extremidades espelhadas e circulação invertida.
+            sources.append((project(_mirror(a3, self.ground_z)), strip_gamma))
+            sources.append((project(_mirror(b3, self.ground_z)), -strip_gamma))
 
         velocity = np.zeros((mesh.n_strips, 2))
-        for start_point, end_point, strength in zip(
-            nodes[:-1], nodes[1:], sheet_strength
-        ):
-            velocity += _sheet_velocity(centers, start_point, end_point, strength)
-
-        if self.ground_z is not None:
-            # A esteira-imagem também atravessa o plano de Trefftz. Sem ela, o
-            # arrasto induzido sairia o de ar livre, e a redução que o solo
-            # provoca — o efeito mais conhecido de todos — simplesmente não
-            # apareceria.
-            for start_point, end_point, strength in zip(
-                nodes[:-1], nodes[1:], sheet_strength
-            ):
-                velocity += _sheet_velocity(
-                    centers,
-                    _mirror_2d(start_point, self.ground_z),
-                    _mirror_2d(end_point, self.ground_z),
-                    -strength,
-                )
+        for points, strength in sources:
+            d = centers[:, None, :] - points[None, :, :]          # (alvo, vórtice, 2)
+            xi = np.abs(np.einsum("tvk,tk->tv", d, t_hat))
+            eta = np.abs(np.einsum("tvk,tk->tv", d, normals))
+            inside = (xi < 0.999 * half[:, None]) & (eta < half[:, None])
+            r2 = np.sum(d * d, axis=-1) + np.where(inside, half[:, None] ** 2, base_core2)
+            factor = strength[None, :] / (2.0 * math.pi * r2)
+            velocity[:, 0] += np.sum(-d[..., 1] * factor, axis=1)
+            velocity[:, 1] += np.sum(d[..., 0] * factor, axis=1)
 
         normal_velocity = np.sum(velocity * normals, axis=1)
         drag = -0.5 * float(np.sum(strip_gamma * normal_velocity * arcs))
         cdi = drag / (0.5 * self.reference_area)
         return float(cdi), normal_velocity
+
+    def _strip_edges(self) -> Tuple[np.ndarray, np.ndarray]:
+        """Pontos de onde a esteira de cada faixa sai: o bordo de fuga, nas
+        estações interna e externa (todos os painéis da faixa saem dali)."""
+        mesh = self.mesh
+        last = np.full(mesh.n_strips, -1)
+        for k, s in enumerate(mesh.strip):
+            last[s] = k
+        if getattr(mesh, "trail_a", None) is not None and len(mesh.trail_a):
+            return mesh.trail_a[last], mesh.trail_b[last]
+        return mesh.vortex_a[last], mesh.vortex_b[last]
 
     # ------------------------------------------------------------------ #
     def _strip_geometry(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -677,6 +733,12 @@ def _mirror(points: np.ndarray, ground_z: float) -> np.ndarray:
     return mirrored
 
 
+def _trefftz_project(points: np.ndarray, alpha: float) -> np.ndarray:
+    """Coordenadas ``(y, ζ)`` no plano perpendicular à esteira (inclinada de α)."""
+    p = np.asarray(points, float)
+    return np.column_stack([p[:, 1], -p[:, 0] * math.sin(alpha) + p[:, 2] * math.cos(alpha)])
+
+
 def _mirror_2d(point: np.ndarray, ground_z: float) -> np.ndarray:
     """Espelha um ponto ``(y, z)`` do plano de Trefftz."""
     return np.array([point[0], 2.0 * ground_z - point[1]], dtype=float)
@@ -763,12 +825,19 @@ def horseshoe_velocity(
     vortex_b: np.ndarray,
     wake_direction: np.ndarray,
     core_radius: float = 0.0,
+    trail_a: Optional[np.ndarray] = None,
+    trail_b: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Velocidade induzida por ferraduras de circulação unitária.
 
-    A ferradura é composta de três filamentos: um vindo do infinito até ``a``,
-    o segmento ligado ``a → b`` e outro saindo de ``b`` para o infinito, ambos
-    os ramos livres alinhados com a esteira.
+    Sem ``trail_a``/``trail_b``: ferradura clássica, com os ramos livres
+    saindo de ``a`` e ``b`` direto na direção da esteira. Com eles, os ramos
+    correm **sobre a superfície** até o bordo de fuga (``a → t_a`` e
+    ``b → t_b``) e só então seguem a esteira. É o modelo do XFLR5: com os
+    ramos saindo inclinados de α já a 1/4 do painel, eles se afastam dos
+    pontos de controle dos painéis de trás conforme α cresce, e a inclinação
+    da curva de sustentação aumentava ~3 % entre 2° e 8° numa asa plana,
+    o que não existe na teoria linear.
 
     Args:
         points: Pontos de avaliação, ``(m, 3)``.
@@ -777,6 +846,7 @@ def horseshoe_velocity(
         wake_direction: Direção unitária da esteira, ``(3,)``.
         core_radius: Raio do núcleo dos filamentos. Zero recupera o vórtice
             ideal.
+        trail_a, trail_b: Pontos do bordo de fuga nas mesmas estações.
 
     Returns:
         Array ``(m, n, 3)`` com a velocidade induzida por unidade de
@@ -788,11 +858,24 @@ def horseshoe_velocity(
     u = np.asarray(wake_direction, float)
     u = u / np.linalg.norm(u)
 
-    core = max(float(core_radius), 0.0)
+    # Núcleo por ferradura (array ``(1, n)``) ou único.
+    core = np.maximum(np.asarray(core_radius, float), 0.0)
+    if core.ndim == 1:
+        core = core[None, :]
+    if trail_a is None or trail_b is None:
+        return (
+            _semi_infinite(p, a, u, incoming=True, core=core)
+            + _finite_segment(p, a, b, core=core)
+            + _semi_infinite(p, b, u, incoming=False, core=core)
+        ) / (4.0 * math.pi)
+    ta = np.asarray(trail_a, float)[None, :, :]
+    tb = np.asarray(trail_b, float)[None, :, :]
     return (
-        _semi_infinite(p, a, u, incoming=True, core=core)
+        _semi_infinite(p, ta, u, incoming=True, core=core)
+        + _finite_segment(p, ta, a, core=core)
         + _finite_segment(p, a, b, core=core)
-        + _semi_infinite(p, b, u, incoming=False, core=core)
+        + _finite_segment(p, b, tb, core=core)
+        + _semi_infinite(p, tb, u, incoming=False, core=core)
     ) / (4.0 * math.pi)
 
 

@@ -1319,6 +1319,12 @@ class Analysis3DConfig:
     elevator_min: float = -8.0
     elevator_max: float = 4.0
     camber_correction: bool = True
+    #: Sustentação não linear: a torção de cada faixa é corrigida até o cl do
+    #: VLM igualar o cl viscoso da polar no ângulo efetivo da seção (método
+    #: de correção de ângulo de van Dam). Dá a curva de CL curvando perto do
+    #: estol e o CLmax da asa com o estol se espalhando; desligado, o VLM é
+    #: linear como o VLM2 do XFLR5.
+    nonlinear_lift: bool = True
     trim_control: str = ""
     beta_max_deg: float = 15.0
     beta_step_deg: float = 2.5
@@ -1437,6 +1443,109 @@ class ConfigurationOptimizerConfig:
 
 
 @dataclass
+class WingletConfig:
+    """Otimizador e gerador de winglets e endplates (módulo 5).
+
+    Attributes:
+        objective: ``cdi`` (menor arrasto induzido no CL de projeto), ``cl``
+            (maior CL no α de projeto), ``cl_cd`` (maior CL/CD no CL de
+            projeto), ``cn_beta`` (maior estabilidade direcional), ``cl_beta``
+            (maior efeito diedro, Cl_beta mais negativo), ``cy_beta`` (maior
+            força lateral com a derrapagem) ou ``lateral`` (soma ponderada dos
+            três últimos).
+        lateral_weights: Pesos de Cn_beta, Cl_beta e Cy_beta no objetivo
+            ``lateral``.
+        layouts: Configurações testadas: ``up`` (acima da asa), ``down``
+            (abaixo) e ``both`` (as duas).
+        families: ``winglet`` (inclinação para fora livre, ``cant_range``) e/ou
+            ``endplate`` (perpendicular ao plano da asa na ponta).
+        design_cl: CL de projeto onde arrasto e CL/CD são comparados.
+        design_alpha: α de projeto para o objetivo ``cl`` [graus].
+        airfoil: Perfil do winglet (NACA de 4 dígitos é gerado se não houver
+            arquivo).
+        height_range: Altura do winglet superior, ao longo dele [m].
+        lower_ratio_range: Altura do inferior / superior, no ``both``.
+        root_chord_range: Corda na base / corda da ponta da asa.
+        taper_range: Corda do topo / corda da base do winglet.
+        sweep_range: Enflechamento do bordo de ataque [graus].
+        cant_range: Inclinação para fora a partir da vertical [graus].
+        toe_range: Ângulo de *toe-out* (bordo de ataque para fora) [graus].
+        x_position_range: Posição da base na corda da ponta: 0 alinha os bordos
+            de ataque, 1 alinha os bordos de fuga.
+        max_span_m: Envergadura total máxima, contando o winglet inclinado [m].
+            Zero desativa.
+        max_height_up_m: Altura vertical máxima acima da ponta [m]. Zero desativa.
+        max_height_down_m: Altura vertical máxima abaixo da ponta [m]. Zero desativa.
+        max_cd_increase: Aumento máximo de CD no CL de projeto nos objetivos
+            que não são de arrasto (fração). Zero desativa.
+        max_rbm_increase: Aumento máximo do momento fletor na raiz (fração).
+            Zero desativa.
+        min_cn_beta: Cn_beta mínimo nos objetivos laterais [1/rad]. O padrão
+            (zero) exige estabilidade direcional; −1 ou menos desativa.
+        max_cl_beta: Cl_beta máximo nos objetivos laterais [1/rad]. O padrão
+            (zero) exige efeito diedro estável; 1 ou mais desativa.
+        samples: Formatos sorteados (hipercubo latino).
+        refine_iterations: Avaliações da busca local em cada um dos melhores.
+        refine_top: Quantos dos melhores sorteados são refinados.
+        n_span: Faixas do winglet.
+        seed: Semente.
+    """
+
+    objective: str = "cdi"
+    lateral_weights: List[float] = field(default_factory=lambda: [1.0, 1.0, 0.5])
+    layouts: List[str] = field(default_factory=lambda: ["up", "down", "both"])
+    families: List[str] = field(default_factory=lambda: ["winglet"])
+    design_cl: float = 0.8
+    design_alpha: float = 6.0
+    airfoil: str = "NACA0009"
+    height_range: List[float] = field(default_factory=lambda: [0.04, 0.20])
+    lower_ratio_range: List[float] = field(default_factory=lambda: [0.3, 1.0])
+    root_chord_range: List[float] = field(default_factory=lambda: [0.4, 1.0])
+    taper_range: List[float] = field(default_factory=lambda: [0.3, 1.0])
+    sweep_range: List[float] = field(default_factory=lambda: [0.0, 40.0])
+    cant_range: List[float] = field(default_factory=lambda: [0.0, 45.0])
+    toe_range: List[float] = field(default_factory=lambda: [-4.0, 4.0])
+    x_position_range: List[float] = field(default_factory=lambda: [0.0, 1.0])
+    max_span_m: float = 0.0
+    max_height_up_m: float = 0.0
+    max_height_down_m: float = 0.0
+    max_cd_increase: float = 0.03
+    max_rbm_increase: float = 0.0
+    min_cn_beta: float = 0.0
+    max_cl_beta: float = 0.0
+    samples: int = 250
+    refine_iterations: int = 40
+    refine_top: int = 3
+    n_span: int = 6
+    seed: int = 20261213
+
+    OBJECTIVES = ("cdi", "cl", "cl_cd", "cn_beta", "cl_beta", "cy_beta", "lateral")
+
+    def validate(self) -> None:
+        if self.objective not in self.OBJECTIVES:
+            raise ConfigError(f"winglet.objective inválido ({self.objective}).")
+        if not self.layouts or any(x not in ("up", "down", "both") for x in self.layouts):
+            raise ConfigError("winglet.layouts deve conter up, down e/ou both.")
+        if not self.families or any(x not in ("winglet", "endplate") for x in self.families):
+            raise ConfigError("winglet.families deve conter winglet e/ou endplate.")
+        for name in ("height_range", "lower_ratio_range", "root_chord_range", "taper_range",
+                     "sweep_range", "cant_range", "toe_range", "x_position_range"):
+            value = getattr(self, name)
+            if len(value) != 2 or value[0] > value[1]:
+                raise ConfigError(f"winglet.{name} inválido.")
+        if self.height_range[0] <= 0 or self.root_chord_range[0] <= 0 or self.taper_range[0] <= 0:
+            raise ConfigError("winglet: altura e cordas devem ser positivas.")
+        if not 0.0 <= self.x_position_range[0] <= self.x_position_range[1] <= 1.0:
+            raise ConfigError("winglet.x_position_range deve ficar em [0, 1].")
+        if self.cant_range[0] < -30 or self.cant_range[1] > 80:
+            raise ConfigError("winglet.cant_range deve ficar em [-30°, 80°].")
+        if len(self.lateral_weights) != 3 or min(self.lateral_weights) < 0:
+            raise ConfigError("winglet.lateral_weights: três pesos não negativos.")
+        if self.samples < 1 or self.refine_iterations < 0 or self.refine_top < 0 or self.n_span < 2:
+            raise ConfigError("winglet: orçamento de busca inválido.")
+
+
+@dataclass
 class PerformanceConfig:
     """Configuração completa do módulo de desempenho de missão."""
 
@@ -1447,6 +1556,7 @@ class PerformanceConfig:
     configuration_optimizer: ConfigurationOptimizerConfig = field(
         default_factory=ConfigurationOptimizerConfig
     )
+    winglet: WingletConfig = field(default_factory=WingletConfig)
     #: Arquivo YAML da aeronave usada pelo módulo 5.
     aircraft_file: str = "config/aeronave.yaml"
 
@@ -1456,6 +1566,7 @@ class PerformanceConfig:
         self.mission.validate()
         self.analysis3d.validate()
         self.configuration_optimizer.validate()
+        self.winglet.validate()
 
 
 @dataclass
@@ -1918,6 +2029,7 @@ for _klass in (
     PerformanceConfig,
     Analysis3DConfig,
     ConfigurationOptimizerConfig,
+    WingletConfig,
     AircraftConfig,
     PropulsionConfig,
     MissionConfig,

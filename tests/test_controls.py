@@ -69,7 +69,10 @@ def plane_with_controls(
         ),
     )
     aircraft = Aircraft(
-        name="controles", surfaces=[wing, tail, fin], cg_x=0.18,
+        # CG a 20 % da corda: estável com folga. A 36 % (valor antigo) a
+        # aeronave era quase neutra e o sinal da trimagem dependia de detalhes
+        # da esteira do VLM.
+        name="controles", surfaces=[wing, tail, fin], cg_x=0.10,
     )
     aircraft.validate()
     return aircraft
@@ -375,7 +378,8 @@ def flying_wing(limit: float = 15.0) -> Aircraft:
             ControlSurface("elevon", 0.75, 0.3, 1.25, max_deflection=limit)
         ],
     )
-    aircraft = Aircraft(name="voadora", surfaces=[wing], cg_x=0.22)
+    # Ponto neutro em x ≈ 0,221 m: CG em 0,20 dá ~3 % de margem.
+    aircraft = Aircraft(name="voadora", surfaces=[wing], cg_x=0.20)
     aircraft.validate()
     return aircraft
 

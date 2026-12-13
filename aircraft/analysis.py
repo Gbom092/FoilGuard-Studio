@@ -444,7 +444,7 @@ class AircraftAnalyzer:
         Raises:
             VLMError: Solução singular ou fisicamente implausível.
         """
-        neutral = self.solver.solve(alpha_deg)
+        neutral = self._solve(alpha_deg)
         self._check_solution(neutral, alpha_deg)
         neutral_point = self._assemble(neutral)
         if not self.trim_control:
@@ -488,15 +488,95 @@ class AircraftAnalyzer:
             if limit > 0 and abs(deflection) > limit:
                 deflection = math.copysign(limit, deflection)
                 clamped = True
-            solution = self.solver.solve(
-                alpha_deg, deflections={self.trim_control: deflection}
-            )
+            solution = self._solve(alpha_deg, {self.trim_control: deflection})
             self._check_solution(solution, alpha_deg)
             point = self._assemble(solution)
             if clamped:
                 break
 
         return point, deflection, clamped
+
+    #: Iterações máximas da correção não linear por ponto.
+    NONLINEAR_ITERATIONS = 60
+
+    #: Tolerância em ``cl`` local da correção não linear.
+    NONLINEAR_TOLERANCE = 2e-4
+
+    def _nonlinear_enabled(self) -> bool:
+        return bool(self.bank is not None and self.config.viscous
+                    and getattr(self.config, "nonlinear_lift", False))
+
+    def _section_data(self) -> Dict[str, np.ndarray]:
+        """Ângulo de sustentação nula e do clmax de cada faixa [graus]."""
+        if getattr(self, "_sections", None) is None:
+            mesh = self.mesh
+            n = mesh.n_strips
+            zero = np.zeros(n)
+            amax = np.full(n, np.nan)
+            ok = np.zeros(n, bool)
+            for i in range(n):
+                if mesh.strip_vertical[i]:
+                    continue
+                inner, outer, blend = mesh.strip_airfoils[i]
+                if self.bank.blended(inner, outer, blend)[0] is None:
+                    continue
+                re = float(self._reynolds[i])
+                zero[i] = self.bank.zero_lift(inner, outer, blend, re)
+                amax[i] = self.bank.alpha_cl_max(inner, outer, blend, re)
+                ok[i] = True
+            self._sections = {"zero": zero, "alpha_max": amax, "ok": ok}
+        return self._sections
+
+    def _solve(self, alpha_deg: float, deflections: Optional[Mapping[str, float]] = None) -> VLMSolution:
+        r"""VLM, com a correção não linear quando ligada.
+
+        Correção de ângulo (van Dam): o ângulo efetivo de cada faixa é
+        :math:`\alpha_e = c_{l,VLM}/2\pi - \Delta\theta + \alpha_{L0}`; a
+        polar dá :math:`c_{l,visc}(\alpha_e)` e a torção extra é corrigida em
+        :math:`(c_{l,visc} - c_{l,VLM})/2\pi` até os dois baterem. No trecho
+        linear da polar isso só ajusta a inclinação à do perfil viscoso; perto
+        do clmax a seção satura e a carga passa para as vizinhas, que é como o
+        estol se espalha numa asa real. Depois do clmax a polar do XFOIL não
+        tem dados e a seção fica no patamar do clmax (otimista no pós-estol).
+        """
+        if not self._nonlinear_enabled():
+            return self.solver.solve(alpha_deg, deflections=deflections)
+        mesh = self.mesh
+        data = self._section_data()
+        ok = data["ok"]
+        twist = np.zeros(mesh.n_strips)
+        two_pi = 2.0 * math.pi
+        solution = self.solver.solve(alpha_deg, deflections=deflections)
+        relax = 1.0
+        error = float("inf")
+        iterations = 0
+        last_alpha_e = np.zeros(mesh.n_strips)
+        for iterations in range(1, self.NONLINEAR_ITERATIONS + 1):
+            cl_vlm = solution.strip_cl
+            alpha_e = np.degrees(cl_vlm / two_pi - twist) + data["zero"]
+            target = cl_vlm.copy()
+            for i in np.where(ok)[0]:
+                inner, outer, blend = mesh.strip_airfoils[i]
+                value = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]),
+                                              float(self._reynolds[i]))
+                if math.isfinite(value):
+                    target[i] = value
+            residual = target - cl_vlm
+            error = float(np.max(np.abs(residual[ok]))) if np.any(ok) else 0.0
+            last_alpha_e = alpha_e
+            if error < self.NONLINEAR_TOLERANCE:
+                break
+            if iterations > 20:
+                relax = 0.5
+            twist = twist + relax * residual / two_pi
+            solution = self.solver.solve(alpha_deg, deflections=deflections, strip_twist=twist)
+        solution.nonlinear_iterations = iterations
+        solution.nonlinear_error = error
+        solution.strip_alpha_effective = last_alpha_e
+        if error > 0.01:
+            logger.warning("α = %.1f°: correção não linear não convergiu (resíduo de cl %.3f).",
+                           alpha_deg, error)
+        return solution
 
     def _check_solution(self, solution: VLMSolution, alpha_deg: float) -> None:
         """Rejeita soluções que não descrevem escoamento nenhum.
@@ -553,6 +633,14 @@ class AircraftAnalyzer:
                 cl_max_local - cl_local
                 if math.isfinite(cl_max_local) else float("inf")
             )
+            alpha_e = getattr(solution, "strip_alpha_effective", None)
+            if alpha_e is not None and math.isfinite(cl_max_local):
+                # Não linear: o cl da faixa satura no clmax, então a margem
+                # passa a ser medida em ângulo (convertida em cl por 2π/rad):
+                # é negativa quando a seção passou do ângulo do clmax.
+                sec = self._section_data()
+                if sec["ok"][index] and math.isfinite(sec["alpha_max"][index]):
+                    margin = math.radians(sec["alpha_max"][index] - float(alpha_e[index])) * 2.0 * math.pi
             margins.append(margin)
             strips.append(
                 StripState(

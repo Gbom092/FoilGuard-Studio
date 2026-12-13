@@ -231,6 +231,10 @@ class LiftingSurface:
         n_chord: Painéis ao longo da corda.
         span_distribution: ``cosine`` (concentra na ponta) ou ``uniform``.
         controls: Comandos articulados nesta superfície.
+        tilt: Só em superfícies verticais: rotação em torno de ``x`` [graus].
+            0 = vertical para cima; positivo inclina o topo para fora (para o
+            lado da própria metade); 180 = vertical para baixo. É assim que se
+            descreve um winglet com *cant* ou um endplate inferior.
     """
 
     name: str
@@ -243,6 +247,7 @@ class LiftingSurface:
     n_chord: int = 6
     span_distribution: str = "cosine"
     controls: List[ControlSurface] = field(default_factory=list)
+    tilt: float = 0.0
 
     # -- validação ---------------------------------------------------------- #
     def validate(self) -> None:
@@ -257,6 +262,10 @@ class LiftingSurface:
             raise GeometryError(f"'{self.name}': malha pequena demais.")
         if self.n_span * self.n_chord > 4000:
             raise GeometryError(f"'{self.name}': malha grande demais (>4000 painéis).")
+        if self.kind != SURFACE_VTAIL and abs(self.tilt) > 1e-9:
+            raise GeometryError(f"'{self.name}': inclinação (tilt) só vale para superfícies verticais.")
+        if not -180.0 <= self.tilt <= 180.0:
+            raise GeometryError(f"'{self.name}': tilt fora de [-180°, 180°].")
         if self.span_distribution not in ("cosine", "uniform"):
             raise GeometryError(f"'{self.name}': distribuição '{self.span_distribution}' inválida.")
         for section in self.sections:
@@ -623,6 +632,7 @@ class Aircraft:
                     "n_span": s.n_span,
                     "n_chord": s.n_chord,
                     "span_distribution": s.span_distribution,
+                    **({"tilt": s.tilt} if s.tilt else {}),
                     **(
                         {"controls": [c.to_dict() for c in s.controls]}
                         if s.controls else {}
@@ -691,6 +701,7 @@ class Aircraft:
                     n_chord=int(raw.get("n_chord", 6)),
                     span_distribution=str(raw.get("span_distribution", "cosine")),
                     controls=controls,
+                    tilt=float(raw.get("tilt", 0.0)),
                 )
             )
 

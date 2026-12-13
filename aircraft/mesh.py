@@ -254,7 +254,8 @@ def build_mesh(
                 # superfície. Guardar a coordenada da seção aqui faria um
                 # *endplate* na ponta parecer estar junto à raiz.
                 if surface.kind == SURFACE_VTAIL:
-                    strip_y.append(float(mirror * surface.position[1]))
+                    lean = math.sin(math.radians(surface.tilt))
+                    strip_y.append(float(mirror * (surface.position[1] + y_mid * lean)))
                 else:
                     strip_y.append(float(mirror * y_mid))
                 strip_chord.append(float(c_mid))
@@ -517,7 +518,11 @@ def _point(
         # superfície simétrica. Ignorar o espelhamento aqui geraria duas cópias
         # exatamente sobrepostas, com pontos de controle coincidentes e matriz
         # de influência singular.
-        return np.array([x, mirror * y0, z0 + y], dtype=float)
+        # ``tilt`` gira a envergadura em torno de x: (0, ±sen t, cos t).
+        t = math.radians(surface.tilt)
+        return np.array(
+            [x, mirror * (y0 + y * math.sin(t)), z0 + y * math.cos(t)], dtype=float
+        )
 
     z = z0 + surface.dihedral_height(y)
     return np.array([x, y0 + mirror * y, z], dtype=float)
@@ -537,8 +542,16 @@ def _panel_normal(
     if surface.kind == SURFACE_VTAIL:
         # A normal de uma superfície vertical é horizontal; ao espelhar, ela
         # aponta para o outro lado.
+        # Com ``tilt`` a normal gira junto com a envergadura (continua
+        # perpendicular a ela): t = 0 recupera a deriva vertical.
+        t = math.radians(surface.tilt)
         return np.array(
-            [math.sin(twist), mirror * math.cos(twist), 0.0], dtype=float
+            [
+                math.sin(twist),
+                mirror * math.cos(twist) * math.cos(t),
+                -math.cos(twist) * math.sin(t),
+            ],
+            dtype=float,
         )
 
     dihedral = math.radians(dihedral_deg) * mirror

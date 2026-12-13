@@ -460,6 +460,7 @@ performance:
     # faixa. Sem isso toda seção vira placa plana e o CL sai baixo: num caso
     # real conferido contra o XFLR5, 24 % baixo em CL e 41 % em CDi.
     camber_correction: true
+    nonlinear_lift: true        # cl de cada faixa limitado pela polar viscosa (estol se espalhando)
     # Comando que equilibra a aeronave em cada ângulo da polar. "auto" escolhe
     # o de maior momento de arfagem, um nome escolhe aquele comando, e vazio
     # deixa os comandos neutros. Ligado, cada ponto da polar passa a ser de voo
@@ -496,6 +497,41 @@ performance:
     population: 8
     alpha_step: 2.0
     seed: 20260818
+
+  # Otimizador e gerador de winglets/endplates (botão na aba 5).
+  winglet:
+    # cdi | cl | cl_cd | cn_beta | cl_beta | cy_beta | lateral
+    objective: cdi
+    lateral_weights: [1.0, 1.0, 0.5]   # Cn_beta, Cl_beta, Cy_beta
+    layouts: [up, down, both]
+    # winglet: inclinação livre (cant_range) | endplate: perpendicular à asa
+    families: [winglet]
+    design_cl: 0.8
+    design_alpha: 6.0
+    airfoil: NACA0009
+    height_range: [0.04, 0.20]          # m, ao longo do winglet
+    lower_ratio_range: [0.3, 1.0]       # inferior / superior (both)
+    root_chord_range: [0.4, 1.0]        # base / corda da ponta da asa
+    taper_range: [0.3, 1.0]             # topo / base
+    sweep_range: [0.0, 40.0]
+    cant_range: [0.0, 45.0]             # 0 = vertical, + = para fora
+    toe_range: [-4.0, 4.0]              # + = bordo de ataque para fora
+    x_position_range: [0.0, 1.0]        # 0 = BA alinhados, 1 = BF alinhados
+    # Limites. Zero desativa.
+    max_span_m: 0.0
+    max_height_up_m: 0.0
+    max_height_down_m: 0.0
+    max_cd_increase: 0.03               # só nos objetivos que não são de arrasto
+    max_rbm_increase: 0.0
+    # Só nos objetivos laterais: Cn_beta mínimo (−1 desativa) e Cl_beta máximo
+    # (1 desativa). O padrão exige as duas estabilidades.
+    min_cn_beta: 0.0
+    max_cl_beta: 0.0
+    samples: 250
+    refine_iterations: 40
+    refine_top: 3
+    n_span: 6
+    seed: 20261213
 
   # Arquivo YAML da aeronave usada pelo módulo 5
   aircraft_file: config/aeronave.yaml

@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from aircraft.tail_wake import TailWakeResult, analyze_tail_wake, report_section as tail_wake_section
 from aircraft.analysis import AircraftAnalyzer, AircraftPolar, spanwise_table
 from aircraft.controls import TrimSolution
 from aircraft.vlm import VLMError
@@ -78,6 +79,7 @@ class AircraftPipelineResult:
         beta_sweep: Varredura em derrapagem, quando pedida.
         controls: Eficácia e autoridade dos comandos, quando declarados.
         crosswind: Caso de vento de través na corrida, quando pedido.
+        tail_wake: Esteira da asa no profundor, quando há profundor.
         bank: Banco de polares de seção.
         reynolds: Reynolds analisados.
         failures: Falhas ``(item, motivo)``.
@@ -95,6 +97,7 @@ class AircraftPipelineResult:
     beta_sweep: Optional[BetaSweep] = None
     controls: Optional[ControlAssessment] = None
     crosswind: Optional[CrosswindCase] = None
+    tail_wake: Optional[TailWakeResult] = None
     bank: Optional[SectionPolarBank] = None
     reynolds: List[float] = field(default_factory=list)
     failures: List[Tuple[str, str]] = field(default_factory=list)
@@ -258,6 +261,22 @@ def run_aircraft(
         logger.error("[ERROR] estabilidade lateral não calculada: %s", error)
 
     # ------------------------------------------------------------------ #
+    if plane.horizontal_tail is not None:
+        reporter.stage("Esteira da asa no profundor")
+        try:
+            outcome.tail_wake = _run_tail_wake(plane, polar, analyzer, settings, reporter)
+            tw = outcome.tail_wake
+            reporter.message(
+                f"dε/dα = {tw.depsilon:.3f} (clássico {tw.depsilon_classic:.3f}); "
+                f"eficiência do profundor {tw.efficiency:.2f}."
+            )
+            for note in tw.warnings:
+                reporter.message(f"Atenção: {note}")
+        except Exception as error:  # pragma: no cover - proteção de pipeline
+            outcome.failures.append(("esteira × profundor", str(error)))
+            logger.error("[ERROR] esteira × profundor não calculada: %s", error)
+
+    # ------------------------------------------------------------------ #
     if compute_payload and performance.aircraft.ground_effect:
         reporter.stage("Resolvendo a aeronave em várias alturas do solo")
         outcome.ground_set = build_ground_set(
@@ -401,6 +420,13 @@ def run_aircraft(
                 if outcome.lateral is not None else {}
             ),
             **(
+                {
+                    "esteira_profundor": outcome.tail_wake.rows(),
+                    "posicao_profundor": [c.to_row() for c in outcome.tail_wake.positions],
+                }
+                if outcome.tail_wake is not None else {}
+            ),
+            **(
                 {"derrapagem": outcome.beta_sweep.rows()}
                 if outcome.beta_sweep is not None else {}
             ),
@@ -462,6 +488,30 @@ def run_aircraft(
 # --------------------------------------------------------------------------- #
 # Auxiliares
 # --------------------------------------------------------------------------- #
+
+
+def _run_tail_wake(plane, polar, analyzer, settings, reporter) -> TailWakeResult:
+    """Esteira × profundor com o mesmo VLM (e correção não linear) da polar."""
+    top = settings.alpha_max
+    if math.isfinite(polar.stall_alpha):
+        top = min(top, polar.stall_alpha + 2.0)
+    step = max(1.0, settings.alpha_step)
+    alphas = list(np.arange(settings.alpha_min, top + 1e-9, step))
+    pts = sorted(polar.points, key=lambda p: p.alpha)
+    xs = np.array([p.alpha for p in pts])
+    cds = np.array([p.cd_viscous for p in pts])
+
+    def cd0(alpha: float) -> float:
+        return float(np.interp(alpha, xs, cds)) if xs.size else float("nan")
+
+    ref = polar.trim_alpha if math.isfinite(polar.trim_alpha) else (
+        polar.best_efficiency().alpha if polar.best_efficiency() else 4.0
+    )
+    return analyze_tail_wake(
+        plane, alphas, analyzer=analyzer, wing_cd0=cd0, reference_alpha=ref,
+        message=reporter.message,
+    )
+
 
 
 def _load_aircraft(path: Path | str, root: Path) -> Aircraft:
@@ -882,6 +932,9 @@ def build_aircraft_report(
             report.key_values(crosswind.summary())
             for note in crosswind.warnings():
                 report.note(note, "warning")
+
+    if outcome.tail_wake is not None:
+        tail_wake_section(report, outcome.tail_wake, outcome.aircraft, plots_dir, "5.5.")
 
     if outcome.payload is not None:
         report.heading("6. Carga útil com a aerodinâmica real")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 import tkinter as tk
 from pathlib import Path
@@ -127,6 +128,10 @@ class AircraftTab(BaseTab):
         ttk.Button(box, text="Aplicar à superfície", command=self._apply_surface).grid(
             row=4, column=0, sticky="w", **PADDING
         )
+        self.surface_tilt = LabeledEntry(
+            box, "Inclinação (só vertical) [°]", 0.0, "float", width=8,
+        )
+        self.surface_tilt.grid(row=4, column=1, columnspan=2, sticky="ew")
         for column in range(4):
             box.columnconfigure(column, weight=1)
 
@@ -424,6 +429,19 @@ class AircraftTab(BaseTab):
         ttk.Checkbutton(
             box, text="Acoplar as polares do XFOIL faixa a faixa", variable=self.viscous
         ).grid(row=5, column=0, columnspan=3, sticky="w", **PADDING)
+        self.nonlinear = tk.BooleanVar(value=True)
+        chk = ttk.Checkbutton(
+            box, text="Sustentação não linear (estol se espalhando)", variable=self.nonlinear
+        )
+        chk.grid(row=5, column=3, columnspan=2, sticky="w", **PADDING)
+        try:
+            from gui.widgets import _attach_tooltip
+            _attach_tooltip(chk, "Corrige a torção de cada faixa até o cl do VLM bater com o cl "
+                                 "viscoso da polar no ângulo efetivo (van Dam). A curva de CL "
+                                 "curva perto do estol e o CLmax sai do estol se espalhando. "
+                                 "Desligue para comparar com o VLM2 do XFLR5, que é linear.")
+        except Exception:  # noqa: BLE001
+            pass
 
         self.with_payload = tk.BooleanVar(value=True)
         ttk.Checkbutton(
@@ -445,8 +463,315 @@ class AircraftTab(BaseTab):
                  "geometria, não para decidir projeto.",
             foreground="#666666", font=("", 8), wraplength=560, justify="left",
         ).grid(row=8, column=0, columnspan=3, sticky="w", padx=6)
+
+        wake_row = ttk.Frame(box)
+        wake_row.grid(row=9, column=0, columnspan=4, sticky="w", **PADDING)
+        self.wake_button = ttk.Button(
+            wake_row, text="Esteira × profundor (VLM rápido)…",
+            command=self._quick_tail_wake,
+        )
+        self.wake_button.pack(side="left")
+        ttk.Button(
+            wake_row, text="Winglet / endplate…", command=self._open_winglet_dialog,
+        ).pack(side="left", padx=(6, 0))
+        ttk.Label(
+            wake_row,
+            text="downwash, dε/dα, eficiência e posição do profundor em relação à "
+                 "esteira, com estudo de altura e braço; a análise completa inclui "
+                 "isto com a correção viscosa",
+            foreground="#666666", font=("", 8), wraplength=420, justify="left",
+        ).pack(side="left", padx=8)
         for column in range(3):
             box.columnconfigure(column, weight=1)
+
+    # -- winglet / endplate ---------------------------------------------- #
+    def _open_winglet_dialog(self) -> None:
+        """Janela de configuração do otimizador de winglets."""
+        from aircraft.winglet import OBJECTIVE_LABEL
+
+        cfg = self.app.app_config.performance.winglet
+        win = tk.Toplevel(self)
+        win.title("Otimizador de winglet / endplate")
+        win.transient(self.winfo_toplevel())
+        frame = ttk.Frame(win, padding=8)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(frame, text="Objetivo").grid(row=0, column=0, sticky="w", **PADDING)
+        labels = list(OBJECTIVE_LABEL.values())
+        keys = list(OBJECTIVE_LABEL.keys())
+        objective = tk.StringVar(value=OBJECTIVE_LABEL.get(cfg.objective, labels[0]))
+        ttk.Combobox(frame, textvariable=objective, values=labels, state="readonly", width=52).grid(
+            row=0, column=1, columnspan=4, sticky="ew", **PADDING)
+
+        ttk.Label(frame, text="Tipo e posição").grid(row=1, column=0, sticky="nw", **PADDING)
+        choice = ttk.Frame(frame)
+        choice.grid(row=1, column=1, columnspan=4, sticky="w")
+        family_vars = {}
+        for k, (key, text) in enumerate((("winglet", "Winglet (inclinação para fora livre)"),
+                                         ("endplate", "Endplate (perpendicular à asa)"))):
+            family_vars[key] = tk.BooleanVar(value=key in cfg.families)
+            ttk.Checkbutton(choice, text=text, variable=family_vars[key]).grid(
+                row=0, column=k, sticky="w", **PADDING)
+        layout_row = ttk.Frame(choice)
+        layout_row.grid(row=1, column=0, columnspan=2, sticky="w")
+        layout_vars = {}
+        for k, (key, text) in enumerate((("up", "acima da asa"), ("down", "abaixo"), ("both", "acima e abaixo"))):
+            layout_vars[key] = tk.BooleanVar(value=key in cfg.layouts)
+            ttk.Checkbutton(layout_row, text=text, variable=layout_vars[key]).pack(side="left", padx=6)
+
+        entries = {}
+
+        def field(row, col, label, attr, value, width=8):
+            ttk.Label(frame, text=label).grid(row=row, column=col, sticky="w", **PADDING)
+            var = tk.StringVar(value=str(value))
+            ttk.Entry(frame, textvariable=var, width=width).grid(row=row, column=col + 1, sticky="w", **PADDING)
+            entries[attr] = var
+
+        field(2, 0, "CL de projeto", "design_cl", cfg.design_cl)
+        field(2, 2, "α de projeto (obj. CL) [°]", "design_alpha", cfg.design_alpha)
+        field(3, 0, "Perfil do winglet", "airfoil", cfg.airfoil, 12)
+        field(3, 2, "Pesos Cn_β, Cl_β, Cy_β", "lateral_weights",
+              ", ".join(f"{w:g}" for w in cfg.lateral_weights), 12)
+
+        ttk.Separator(frame).grid(row=4, column=0, columnspan=5, sticky="ew", pady=4)
+        ttk.Label(frame, text="Faixa de cada variável", font=("", 9, "bold")).grid(
+            row=5, column=0, columnspan=2, sticky="w", **PADDING)
+        ttk.Label(frame, text="mínimo").grid(row=5, column=1, sticky="w")
+        ttk.Label(frame, text="máximo").grid(row=5, column=2, sticky="w")
+        ranges = (
+            ("Altura do winglet (ao longo dele) [m]", "height_range"),
+            ("Inferior / superior (acima e abaixo)", "lower_ratio_range"),
+            ("Corda na base / corda da ponta", "root_chord_range"),
+            ("Afilamento (topo / base)", "taper_range"),
+            ("Enflechamento do BA [°]", "sweep_range"),
+            ("Inclinação para fora, só winglet (cant) [°]", "cant_range"),
+            ("Toe-out (BA para fora) [°]", "toe_range"),
+            ("Posição na corda (0 = BA, 1 = BF)", "x_position_range"),
+        )
+        range_vars = {}
+        for k, (text, attr) in enumerate(ranges):
+            ttk.Label(frame, text=text).grid(row=6 + k, column=0, sticky="w", **PADDING)
+            lo, hi = getattr(cfg, attr)
+            pair = (tk.StringVar(value=f"{lo:g}"), tk.StringVar(value=f"{hi:g}"))
+            ttk.Entry(frame, textvariable=pair[0], width=8).grid(row=6 + k, column=1, sticky="w", **PADDING)
+            ttk.Entry(frame, textvariable=pair[1], width=8).grid(row=6 + k, column=2, sticky="w", **PADDING)
+            range_vars[attr] = pair
+
+        row = 6 + len(ranges)
+        ttk.Separator(frame).grid(row=row, column=0, columnspan=5, sticky="ew", pady=4)
+        ttk.Label(frame, text="Restrições (0 desativa)", font=("", 9, "bold")).grid(
+            row=row + 1, column=0, sticky="w", **PADDING)
+        field(row + 2, 0, "Envergadura total máxima [m]", "max_span_m", cfg.max_span_m)
+        field(row + 2, 2, "Aumento máx. de CD (obj. não de arrasto) [%]", "max_cd_increase",
+              100 * cfg.max_cd_increase)
+        field(row + 3, 0, "Altura máx. acima da ponta [m]", "max_height_up_m", cfg.max_height_up_m)
+        field(row + 3, 2, "Aumento máx. do momento fletor na raiz [%]", "max_rbm_increase",
+              100 * cfg.max_rbm_increase)
+        field(row + 4, 0, "Altura máx. abaixo da ponta [m]", "max_height_down_m", cfg.max_height_down_m)
+        field(row + 5, 0, "Cn_β mínimo (obj. laterais; −1 desativa)", "min_cn_beta", cfg.min_cn_beta)
+        field(row + 5, 2, "Cl_β máximo (obj. laterais; 1 desativa)", "max_cl_beta", cfg.max_cl_beta)
+
+        ttk.Separator(frame).grid(row=row + 6, column=0, columnspan=5, sticky="ew", pady=4)
+        field(row + 7, 0, "Formatos sorteados", "samples", cfg.samples)
+        field(row + 7, 2, "Refinos por candidato", "refine_iterations", cfg.refine_iterations)
+        field(row + 8, 0, "Candidatos refinados", "refine_top", cfg.refine_top)
+        field(row + 8, 2, "Faixas no winglet", "n_span", cfg.n_span)
+        ttk.Label(
+            frame,
+            text="Usa os perfis da pasta e as polares do XFOIL (asa e winglet); o arrasto de perfil do "
+                 "winglet entra na conta. Comparação no mesmo CL e com a área da asa como referência.",
+            foreground="#666666", font=("", 8), wraplength=620, justify="left",
+        ).grid(row=row + 9, column=0, columnspan=5, sticky="w", padx=6)
+
+        def run() -> None:
+            try:
+                new = copy.deepcopy(cfg)
+                new.objective = keys[labels.index(objective.get())]
+                new.layouts = [k for k, v in layout_vars.items() if v.get()]
+                new.families = [k for k, v in family_vars.items() if v.get()]
+                for attr, var in entries.items():
+                    text = var.get().strip()
+                    if attr == "airfoil":
+                        new.airfoil = text
+                    elif attr == "lateral_weights":
+                        new.lateral_weights = [float(x) for x in text.replace(";", ",").split(",")]
+                    elif attr in ("samples", "refine_iterations", "refine_top", "n_span"):
+                        setattr(new, attr, int(float(text)))
+                    elif attr in ("max_cd_increase", "max_rbm_increase"):
+                        setattr(new, attr, float(text.replace(",", ".")) / 100.0)
+                    else:
+                        setattr(new, attr, float(text.replace(",", ".")))
+                for attr, (lo, hi) in range_vars.items():
+                    setattr(new, attr, [float(lo.get().replace(",", ".")), float(hi.get().replace(",", "."))])
+                new.validate()
+            except Exception as exc:  # noqa: BLE001
+                messagebox.showerror("Winglet", f"Valor inválido: {exc}", parent=win)
+                return
+            self.app.app_config.performance.winglet = new
+            win.destroy()
+            self._mode = "winglet"
+            self.start()
+            if not (self._thread and self._thread.is_alive()):
+                self._mode = "aircraft"
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=row + 10, column=0, columnspan=5, sticky="e", pady=(8, 0))
+        ttk.Button(buttons, text="Otimizar", command=run).pack(side="right", padx=4)
+        ttk.Button(buttons, text="Fechar", command=win.destroy).pack(side="right")
+
+    def _winglet_done(self, result) -> None:
+        study = result.study
+        self.tree.delete(*self.tree.get_children())
+        if study is None:
+            return
+        for key, value in study.summary().items():
+            self.tree.insert("", "end", values=(key, _fmt(value)))
+        for warning in study.warnings:
+            self.tree.insert("", "end", values=("atenção", warning[:80]))
+        if study.best is not None:
+            self._show_winglet_results(result)
+
+    def _show_winglet_results(self, result) -> None:
+        """Janela com o formato e a comparação sem/com winglet em α e β."""
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+
+        from aircraft.winglet import alpha_figure, beta_figure, geometry_figure
+
+        study = result.study
+        win = tk.Toplevel(self)
+        win.title(f"Winglet / endplate: {study.best.design.label()}")
+        win.geometry("1180x760")
+        notebook = ttk.Notebook(win)
+        notebook.pack(fill="both", expand=True)
+
+        def page(title, figure):
+            tab = ttk.Frame(notebook)
+            notebook.add(tab, text=title)
+            canvas = FigureCanvasTkAgg(figure, master=tab)
+            NavigationToolbar2Tk(canvas, tab).update()
+            canvas.get_tk_widget().pack(fill="both", expand=True)
+            canvas.draw()
+
+        try:
+            page("Formato", geometry_figure(result.aircraft, study.best.design))
+            if any(v.get("polar") is not None for v in result.comparison.values()):
+                page("CL, CD, Cm × α", alpha_figure(result.comparison))
+            if any(v.get("sweep") is not None for v in result.comparison.values()):
+                page("Cy, Cn, Cl × β", beta_figure(result.comparison))
+        except Exception as exc:  # noqa: BLE001 - a janela não deve derrubar a aba
+            logger.exception("figuras do winglet")
+            ttk.Label(win, text=f"Falha ao desenhar: {exc}").pack()
+
+        # Tabela: sem winglet, escolhido e melhor de cada tipo/posição.
+        tab = ttk.Frame(notebook)
+        notebook.add(tab, text="Comparação")
+        b = study.baseline
+        columns = ("formato", "ΔCDi %", "ΔCD %", "ΔCL/CD %", "ΔCL(α) %", "Cn_β", "Cl_β", "Cy_β", "ΔM raiz %",
+                   "envergadura m")
+        tree = ttk.Treeview(tab, columns=columns, show="headings", height=12)
+        for col in columns:
+            tree.heading(col, text=col)
+            tree.column(col, width=300 if col == "formato" else 80, anchor="w" if col == "formato" else "e")
+        tree.pack(fill="both", expand=True, padx=6, pady=6)
+        rows = [("sem winglet", b)] + [("★ " + study.best.design.label(), study.best)] + [
+            (m.design.label(), m) for m in study.best_by_layout().values() if m is not study.best]
+        for label, m in rows:
+            row = m.to_row(b)
+            tree.insert("", "end", values=(
+                label, *(f"{row[k]:+.1f}" for k in ("dCDi_%", "dCD_%", "dCL/CD_%", "dCL_%")),
+                f"{m.cn_beta:+.4f}", f"{m.cl_beta:+.4f}", f"{m.cy_beta:+.4f}", f"{row['dMfletor_%']:+.1f}",
+                f"{m.span:.3f}"))
+        for warning in study.warnings:
+            ttk.Label(tab, text="⚠ " + warning, wraplength=1100, justify="left",
+                      foreground="#8a5a00").pack(anchor="w", padx=6)
+
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", pady=4)
+
+        def apply() -> None:
+            self.aircraft = result.best_aircraft
+            self._refresh_all()
+            apply_button.state(["disabled"])
+            apply_button.configure(text="Aplicado ao editor (salve a aeronave para manter)")
+
+        apply_button = ttk.Button(bar, text="Aplicar à aeronave do editor", command=apply)
+        apply_button.pack(side="right", padx=6)
+        ttk.Button(bar, text="Fechar", command=win.destroy).pack(side="right")
+        ttk.Label(bar, text="Aplicar substitui um winglet aplicado antes.", foreground="#666666").pack(
+            side="left", padx=6)
+
+    # -- esteira × profundor --------------------------------------------- #
+    def _quick_tail_wake(self) -> None:
+        """Roda a análise da esteira no profundor só com o VLM (segundos)."""
+        import copy
+        import threading
+
+        if self.aircraft.horizontal_tail is None:
+            messagebox.showinfo("Esteira × profundor", "A aeronave não tem profundor.")
+            return
+        try:
+            self.aircraft.cg_x = self.cg_x.get(self.aircraft.cg_x)
+            self.aircraft.validate()
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("Geometria inválida", str(exc))
+            return
+        plane = copy.deepcopy(self.aircraft)
+        settings = self.app.app_config.performance.analysis3d
+        lo = max(-6.0, settings.alpha_min)
+        hi = min(16.0, settings.alpha_max)
+        alphas = [lo + i for i in range(int(hi - lo) + 1)]
+        out = (Path(self.app.app_config.runtime.outputs_dir) / "aircraft" / "esteira_profundor").resolve()
+        self.wake_button.state(["disabled"])
+        self.wake_button.configure(text="Calculando…")
+
+        def work() -> None:
+            from aircraft.tail_wake import analyze_tail_wake, save_report
+
+            try:
+                res = analyze_tail_wake(plane, alphas, reference_alpha=4.0)
+                files = save_report(res, plane, out)
+                self.after(0, lambda: self._tail_wake_done(res, files, None))
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("esteira × profundor")
+                self.after(0, lambda e=exc: self._tail_wake_done(None, {}, e))
+
+        threading.Thread(target=work, daemon=True, name="esteira").start()
+
+    def _tail_wake_done(self, res, files, error) -> None:
+        import os
+        import subprocess
+        import sys
+
+        self.wake_button.state(["!disabled"])
+        self.wake_button.configure(text="Esteira × profundor (VLM rápido)…")
+        if error is not None:
+            messagebox.showerror("Esteira × profundor", str(error))
+            return
+        lines = [
+            f"dε/dα = {res.depsilon:.3f} (clássico 2CLα/πA = {res.depsilon_classic:.3f})",
+            f"Eficiência do profundor = {res.efficiency:.2f}",
+            f"Ponto neutro perdido pelo downwash = {100 * res.np_shift:.1f} % da CMA",
+        ]
+        ref = res.reference_point()
+        if ref is not None:
+            lines.append(
+                f"A {ref.alpha:.0f}°: ε = {ref.epsilon:.2f}°, folga até a esteira "
+                f"{ref.clearance * 1000:+.0f} mm, q/q∞ = {ref.q_ratio:.2f}"
+            )
+        lines += [f"⚠ {w}" for w in res.warnings]
+        self.tree.delete(*self.tree.get_children())
+        for key, value in res.summary().items():
+            self.tree.insert("", "end", values=(key, _fmt(value)))
+        for w in res.warnings:
+            self.tree.insert("", "end", values=("atenção", w[:80]))
+        target = files.get("pdf") or files.get("html")
+        if target is not None and messagebox.askyesno(
+            "Esteira × profundor", "\n".join(lines) + "\n\nAbrir o relatório?"
+        ):
+            if sys.platform.startswith("win"):
+                os.startfile(str(target))  # noqa: S606
+            else:
+                subprocess.Popen(["xdg-open", str(target)])
 
 
     # -- estrutura: cargas, longarina e massa ----------------------------- #
@@ -1250,6 +1575,7 @@ class AircraftTab(BaseTab):
         self.alpha3d_max.set(settings.alpha_max)
         self.alpha3d_step.set(settings.alpha_step)
         self.viscous.set(settings.viscous)
+        self.nonlinear.set(getattr(settings, "nonlinear_lift", True))
         self.optimize_config.set(optimizer.enabled)
         self.opt_iterations.set(optimizer.max_iterations)
 
@@ -1343,6 +1669,7 @@ class AircraftTab(BaseTab):
         settings.alpha_max = self.alpha3d_max.get(settings.alpha_max)
         settings.alpha_step = self.alpha3d_step.get(settings.alpha_step)
         settings.viscous = bool(self.viscous.get())
+        settings.nonlinear_lift = bool(self.nonlinear.get())
 
         optimizer.enabled = bool(self.optimize_config.get())
         optimizer.max_iterations = max(1, self.opt_iterations.get(optimizer.max_iterations))
@@ -1443,6 +1770,14 @@ class AircraftTab(BaseTab):
 
     def execute(self, context: RunContext) -> AircraftPipelineResult:
         """Executa a análise e, se pedida, a otimização de configuração."""
+        mode, self._mode = getattr(self, "_mode", "aircraft"), "aircraft"
+        if mode == "winglet":
+            from pipelines.winglet import run_winglet
+
+            return run_winglet(
+                context, self.aircraft, profiles_folder=self.folder_var.get() or None,
+                generate_report=bool(self.generate_report.get()),
+            )
         result = run_aircraft(
             context,
             aircraft=self.aircraft,
@@ -1463,6 +1798,11 @@ class AircraftTab(BaseTab):
 
     def on_success(self, result: AircraftPipelineResult) -> None:
         """Popula o resumo do resultado."""
+        from pipelines.winglet import WingletPipelineResult
+
+        if isinstance(result, WingletPipelineResult):
+            self._winglet_done(result)
+            return
         self.tree.delete(*self.tree.get_children())
         if result.polar is None:
             return
@@ -1492,6 +1832,10 @@ class AircraftTab(BaseTab):
                     f"{result.crosswind.beta_deg:.1f}",
                 ),
             )
+        if result.tail_wake is not None:
+            tw = result.tail_wake
+            self.tree.insert("", "end", values=("dε/dα no profundor", f"{tw.depsilon:.3f}"))
+            self.tree.insert("", "end", values=("Eficiência do profundor", f"{tw.efficiency:.2f}"))
         if result.structure is not None:
             spar = result.structure.spar
             self.tree.insert("", "end", values=("Longarina", spar.section.label))
@@ -1511,6 +1855,7 @@ class AircraftTab(BaseTab):
         for source in (
             result.lateral.warnings() if result.lateral is not None else [],
             result.crosswind.warnings() if result.crosswind is not None else [],
+            result.tail_wake.warnings if result.tail_wake is not None else [],
             result.structure.warnings if result.structure is not None else [],
         ):
             for warning in source:
@@ -1628,6 +1973,9 @@ class AircraftTab(BaseTab):
         surface.n_span = max(2, self.n_span.get(surface.n_span))
         surface.n_chord = max(1, self.n_chord.get(surface.n_chord))
         surface.symmetric = bool(self.symmetric.get())
+        # 0 = vertical para cima, + = topo para fora, 180 = para baixo.
+        surface.tilt = (self.surface_tilt.get(surface.tilt)
+                        if surface.kind == SURFACE_VTAIL else 0.0)
         self._refresh_all()
 
     def _on_section_select(self, _event=None) -> None:
@@ -1743,6 +2091,7 @@ class AircraftTab(BaseTab):
         self.surface_incidence.set(surface.incidence)
         self.surface_x.set(surface.position[0])
         self.surface_z.set(surface.position[2])
+        self.surface_tilt.set(surface.tilt)
         self.n_span.set(surface.n_span)
         self.n_chord.set(surface.n_chord)
         self.symmetric.set(surface.symmetric)

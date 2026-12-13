@@ -1499,9 +1499,112 @@ nenhum arrasto de perfil. As polares do XFOIL entram faixa a faixa, cada uma no
 Reynolds da **corda local** — numa asa afilada a ponta opera com bem menos
 Reynolds que a raiz, e é justamente lá que o estol costuma começar.
 
-O acoplamento é **fraco**: a asa não é reresolvida com a faixa estolada
-removida. A polar é confiável até o início do estol e não descreve o pós-estol.
-O relatório marca explicitamente onde essa fronteira está.
+**Sustentação não linear** (ligada por padrão; `nonlinear_lift`, caixa
+*Sustentação não linear* na aba 5). Correção de ângulo de van Dam: em cada
+ângulo, a torção de cada faixa é ajustada até o `cl` do VLM igualar o `cl` da
+polar viscosa no ângulo efetivo da seção (`α_e = cl_VLM/2π − Δθ + α_L0`).
+No trecho linear isso só ajusta a inclinação à do perfil viscoso; perto do
+`clmax` a seção satura e a carga passa para as vizinhas, que é como o estol se
+espalha. O estol passa a ser marcado quando o ângulo efetivo de uma faixa passa
+do ângulo do `clmax` dela. Depois do `clmax` a polar do XFOIL não tem dados e a
+seção fica no patamar: a curva além do estol é otimista e o relatório continua
+marcando esses pontos como estolados. Desligada, o VLM é linear como o VLM2 do
+XFLR5 (útil para comparar).
+
+**Auditoria (dez/2026).** Aferições automáticas em `tests/test_vlm_audit.py`:
+
+| caso | antes | agora | referência |
+|---|---|---|---|
+| Oswald, asa retangular AR 6, 16 faixas | 1,08 | 1,01 | ≤ 1 (converge para ~0,95) |
+| CLα de 2° a 12°, asa plana AR 6 | +3 % | < 1 % | constante (teoria linear) |
+| CDi em solo, h/b = 0,1 / 0,2 / 0,4 | — | 0,52 / 0,71 / 0,87 | 0,51 / 0,71 / 0,88 (fórmula de Prandtl) |
+| Ponto neutro da asa voadora de teste, α de 0–2° e 8–10° | andava 2 % da CMA | constante | constante (teoria linear) |
+
+- **Arrasto induzido:** o plano de Trefftz usava uma folha de esteira linear
+  por trechos que ia a zero meia faixa além da última; em malhas usuais isso
+  subestimava o CDi (Oswald acima de 1). Agora são os vórtices livres de cada
+  faixa, saindo do bordo de fuga, no plano perpendicular à esteira (a forma
+  clássica, a do XFLR5).
+- **Ramos livres das ferraduras:** saíam de 1/4 do painel já inclinados de α
+  e se afastavam dos pontos de controle de trás conforme α crescia. Agora
+  correm sobre a superfície até o bordo de fuga e só então seguem a esteira.
+- **Limitação conhecida:** pontas quase pontudas (corda → 0) com muitas faixas
+  ainda podem dar `cl` local absurdo; o programa detecta e avisa.
+
+### Esteira da asa × profundor (`aircraft/tail_wake.py`)
+
+O VLM resolve asa e profundor juntos, então o downwash já está na polar; esta
+análise **separa** o efeito para projetar a cauda. Roda sozinha na análise
+completa (seção 5.5 do relatório, abas `esteira_profundor` e
+`posicao_profundor` da planilha) e pelo botão **Esteira × profundor (VLM
+rápido)…**, que usa só o VLM linear e gera um relatório próprio em
+`outputs/aircraft/esteira_profundor/` em poucos segundos.
+
+| saída | como é calculada |
+|---|---|
+| ε por faixa e médio | velocidade induzida **só pela asa** (circulação da aeronave inteira) nos pontos de controle do profundor, média pela área; núcleo de meia largura de faixa para representar a folha contínua |
+| dε/dα | regressão no trecho linear, comparada com `2CLα/(πA)` |
+| α efetivo do profundor | `α + i_h − ε` |
+| eficiência | CLα do profundor atrás da asa / isolado (potencial: `1 − dε/dα`) |
+| ponto neutro perdido | `V_H · CLα_h · (dε/dα) / CLα`, em % da CMA |
+| posição da esteira | centro saindo do BF da raiz com inclinação `α − ε`; meia espessura e perda de `q` pela esteira viscosa de Silverstein e Katzoff (NACA TR 648), com o `cd` viscoso da polar |
+| estudo de posição | profundor deslocado de −0,5 a +1,5 CMA na vertical e braço ×0,8/1/1,2 (deriva acompanha o braço): dε/dα, eficiência, margem estática, α de equilíbrio e folga |
+
+Avisa quando o profundor atravessa a esteira com perda de `q` acima de 5 %.
+Limites: esteira reta (sem enrolamento nem afundamento), bom para ângulos
+moderados; perto do estol o resultado é indicativo.
+
+### Winglets e endplates (`aircraft/winglet.py`, `pipelines/winglet.py`)
+
+Botão **Winglet / endplate…** na aba 5. Gera winglets na ponta da asa como
+superfícies verticais inclinadas (campo `tilt` da superfície: 0 = para cima,
+\+ = topo para fora, 180 = para baixo), testa centenas de formatos e entrega o
+melhor para o objetivo escolhido, com relatório, planilha e a aeronave com o
+winglet em YAML (e a opção de aplicá-lo no editor).
+
+Dois tipos, escolhidos na janela (um ou os dois): **winglet**, com inclinação
+para fora livre (*cant*), e **endplate**, sempre perpendicular ao plano da asa
+na ponta (`tilt = −Γ` em cima e `180° − Γ` embaixo, Γ = diedro da ponta).
+
+| variável | faixa padrão |
+|---|---|
+| posição | acima, abaixo, acima e abaixo |
+| altura (ao longo do winglet) | 40–200 mm |
+| inferior / superior (no "acima e abaixo") | 0,3–1,0 |
+| corda na base / corda da ponta da asa | 0,4–1,0 |
+| afilamento (topo / base) | 0,3–1,0 |
+| enflechamento do BA | 0–40° |
+| inclinação para fora (*cant*) | 0–45° |
+| *toe-out* | −4 a +4° |
+| posição da base na corda da ponta | 0 (BA alinhados) a 1 (BF alinhados) |
+
+Objetivos: menor **CDi** no CL de projeto, maior **CL** no α de projeto, maior
+**CL/CD** no CL de projeto, maior **Cn_β**, **Cl_β** mais negativo, maior
+**força lateral** (Cy_β) ou a soma ponderada dos três laterais (escalas fixas
+0,05 / 0,05 / 0,2 por rad). Nos objetivos laterais a busca exige Cn_β ≥ 0 e
+Cl_β ≤ 0 por padrão e limita o aumento de CD a 3 %.
+
+- Cada formato passa pelo VLM da aeronave inteira com faixas viscosas; o
+  arrasto de perfil do winglet sai da polar do XFOIL do perfil dele no
+  Reynolds local (NACA de 4 dígitos é gerado se não houver `.dat`). Sem
+  XFOIL, usa placa plana com transição e fator de forma.
+- Comparação no **mesmo CL** e com a **área da asa** como referência.
+- Restrições: envergadura total (o *cant* aumenta a envergadura; defina o
+  limite do regulamento), alturas acima/abaixo da ponta (folga no solo),
+  aumento de CD e de momento fletor na raiz.
+- Busca: casos de referência (endplate retangular, winglet vertical,
+  winglet inferior), hipercubo latino e busca por padrões nos melhores.
+- Ao terminar abre uma janela com o **formato** (perspectiva, três vistas
+  da ponta e cotas), **CL, CD e Cm × α** e **Cy, Cn e Cl × β** sem e com o
+  winglet, a tabela do melhor de cada tipo/posição e o botão para aplicar à
+  aeronave do editor. Os mesmos gráficos vão para o relatório e as curvas
+  para a planilha (abas `polar_*` e `beta_*`).
+- Aferição: endplate em asa retangular AR 6 segue Hoerner,
+  e/e₀ = 1 + 1,9 h/b, dentro de 2 % (h/b = 0,05 e 0,1).
+
+Limites: esteira reta; sem interferência viscosa na junção; a polar final
+(sem e com winglet) usa a configuração completa, a busca usa o VLM linear sem
+trimagem.
 
 ### Onde a asa estola — método da seção crítica
 

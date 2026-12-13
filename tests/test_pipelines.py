@@ -527,6 +527,11 @@ class TestAircraftPipeline:
             compute_payload=False,
         )
         assert result.outputs["tables"]
+        # Esteira × profundor entra sozinha quando há profundor.
+        assert result.tail_wake is not None and result.tail_wake.points
+        assert 0.2 < result.tail_wake.depsilon < 0.8
+        report = result.outputs["report"][0].read_text(encoding="utf-8")
+        assert "Esteira da asa no profundor" in report
         assert result.outputs["plots"]
         report = result.outputs["report"][0]
         assert report.is_file()

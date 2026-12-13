@@ -137,6 +137,22 @@ class SectionPolar:
             return 0.0
         return float(np.interp(0.0, self.cl, self.alpha))
 
+    def cl_at_alpha(self, alpha_deg: float) -> float:
+        """``cl`` no ângulo pedido [graus], no trecho convergido da polar.
+
+        Fora dele fica no valor da extremidade (``clmax`` depois do estol,
+        ``clmin`` antes do estol negativo): a polar do XFOIL não diz o que
+        acontece além, e um patamar é a hipótese menos arbitrária.
+        """
+        if self.alpha.size < 2:
+            return float("nan")
+        return float(np.interp(alpha_deg, self.alpha, self.cl))
+
+    @property
+    def alpha_cl_max(self) -> float:
+        """Ângulo do ``clmax`` [graus] (fim do trecho utilizável)."""
+        return float(self.alpha[-1]) if self.alpha.size else float("nan")
+
     def drag_at(self, cl_value: float) -> float:
         """Arrasto de perfil no ``cl`` pedido.
 
@@ -199,6 +215,23 @@ class SectionData:
         lower, upper, weight = self._weights(reynolds)
         a = self.polars[lower].moment_at(cl_value)
         b = self.polars[upper].moment_at(cl_value)
+        return float(a + weight * (b - a))
+
+    def cl_at_alpha(self, alpha_deg: float, reynolds: float) -> float:
+        """``cl`` no ângulo e Reynolds pedidos."""
+        if not self.polars:
+            return float("nan")
+        lower, upper, weight = self._weights(reynolds)
+        a = self.polars[lower].cl_at_alpha(alpha_deg)
+        b = self.polars[upper].cl_at_alpha(alpha_deg)
+        return float(a + weight * (b - a))
+
+    def alpha_cl_max_at(self, reynolds: float) -> float:
+        """Ângulo do ``clmax`` no Reynolds pedido [graus]."""
+        if not self.polars:
+            return float("nan")
+        lower, upper, weight = self._weights(reynolds)
+        a, b = self.polars[lower].alpha_cl_max, self.polars[upper].alpha_cl_max
         return float(a + weight * (b - a))
 
     def cl_max_at(self, reynolds: float) -> float:
@@ -305,6 +338,28 @@ class SectionPolarBank:
             return float("nan")
         first = a.cl_max_at(reynolds)
         second = b.cl_max_at(reynolds)
+        return float(first + weight * (second - first))
+
+    def cl_at_alpha(
+        self, inner: str, outer: str, fraction: float, alpha_deg: float, reynolds: float
+    ) -> float:
+        """``cl`` viscoso da faixa no ângulo de seção pedido [graus]."""
+        a, b, weight = self.blended(inner, outer, fraction)
+        if a is None:
+            return float("nan")
+        first = a.cl_at_alpha(alpha_deg, reynolds)
+        second = b.cl_at_alpha(alpha_deg, reynolds)
+        return float(first + weight * (second - first))
+
+    def alpha_cl_max(
+        self, inner: str, outer: str, fraction: float, reynolds: float
+    ) -> float:
+        """Ângulo de seção do ``clmax`` da faixa [graus]."""
+        a, b, weight = self.blended(inner, outer, fraction)
+        if a is None:
+            return float("nan")
+        first = a.alpha_cl_max_at(reynolds)
+        second = b.alpha_cl_max_at(reynolds)
         return float(first + weight * (second - first))
 
     def cl_min(
