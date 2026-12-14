@@ -227,7 +227,8 @@ class StallAnalyzer:
         self.parasite = parasite_cd
         self.airfoils = airfoils
         base = copy.deepcopy(settings)
-        base.trim_control = ""
+        if not getattr(cfg, "trimmed", True):
+            base.trim_control = ""
         base.viscous = True
         if cfg.velocity_ms > 0:
             base.velocity_ms = cfg.velocity_ms
@@ -242,9 +243,10 @@ class StallAnalyzer:
     def _analyzer(self, plane: Aircraft, nonlinear: bool):
         from aircraft.analysis import AircraftAnalyzer
 
-        return AircraftAnalyzer(plane, self.bank,
-                                self.nonlinear_settings if nonlinear else self.linear_settings,
-                                parasite_cd=self.parasite, ground_height=self.ground, airfoils=self.airfoils)
+        settings = self.nonlinear_settings if nonlinear else self.linear_settings
+        return AircraftAnalyzer(plane, self.bank, settings,
+                                parasite_cd=self.parasite, ground_height=self.ground, airfoils=self.airfoils,
+                                trim_control=getattr(settings, "trim_control", "") or "")
 
     def _selected(self, analyzer) -> List[int]:
         mesh = analyzer.mesh
@@ -262,16 +264,29 @@ class StallAnalyzer:
         o analisador linear e os pontos a 0 e 6°."""
         lin, sel, p0, p1 = self._linear(plane)
         half = plane.reference_span / 2
-        data = {}
-        best = (float("inf"), -1)
-        for i in sel:
-            s0, s1 = p0.strips[i], p1.strips[i]
-            k = (s1.cl - s0.cl) / LINEAR_ALPHA
-            cmax = s0.cl_max * self.cfg.clmax_factor
-            a = (cmax - s0.cl) / k if k > 1e-6 and math.isfinite(cmax) else float("inf")
-            data[i] = (s0.cl, k, cmax, a)
-            if a < best[0]:
-                best = (a, i)
+
+        def scan(ref):
+            data, best = {}, (float("inf"), -1)
+            for i in sel:
+                s0, s1 = p0.strips[i], p1.strips[i]
+                k = (s1.cl - s0.cl) / LINEAR_ALPHA
+                cmax = ref.strips[i].cl_max * self.cfg.clmax_factor
+                a = (cmax - s0.cl) / k if k > 1e-6 and math.isfinite(cmax) else float("inf")
+                data[i] = (s0.cl, k, cmax, a)
+                if a < best[0]:
+                    best = (a, i)
+            return data, best
+
+        data, best = scan(p0)
+        if getattr(lin, "trim_control", "") and math.isfinite(best[0]):
+            # Trimada, a deflexão do comando muda com α e, com as polares do
+            # perfil defletido, o clmax também: refaz com o clmax no ângulo
+            # estimado do início (duas passadas bastam).
+            for _ in range(2):
+                ref = lin.evaluate(float(best[0]))
+                data, best = scan(ref)
+                if not math.isfinite(best[0]):
+                    break
         cl_alpha = (p1.cl - p0.cl) / LINEAR_ALPHA
         a_on, crit = best
         if crit < 0 or not math.isfinite(a_on):

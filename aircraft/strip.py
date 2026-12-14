@@ -357,6 +357,67 @@ class SectionPolarBank:
 
     def __init__(self, data: Optional[Dict[str, SectionData]] = None) -> None:
         self.data: Dict[str, SectionData] = dict(data or {})
+        #: Polares do perfil com o comando defletido:
+        #: ``(perfil, dobradiça x/c) -> {deflexão [°]: nome no banco}``.
+        self.flap_variants: Dict[Tuple[str, float], Dict[float, str]] = {}
+
+    @staticmethod
+    def flap_name(name: str, hinge: float, delta: float) -> str:
+        return f"{name}~flap{delta:+g}@{hinge:.2f}"
+
+    def add_flap_variant(self, name: str, hinge: float, delta: float, variant: str) -> None:
+        key = (name, round(float(hinge), 3))
+        self.flap_variants.setdefault(key, {0.0: name})[float(delta)] = variant
+
+    def has_flaps(self) -> bool:
+        return bool(self.flap_variants)
+
+    def _flap_pairs(self, inner: str, outer: str, flap) -> List[Tuple[str, str, float]]:
+        """Pares (interno, externo, peso) que interpolam a deflexão pedida.
+
+        Sem polares defletidas dos perfis da faixa, devolve o par original: o
+        comando entra só pelo VLM (como um ângulo equivalente).
+        """
+        if not flap:
+            return [(inner, outer, 1.0)]
+        hinge, delta = flap
+        if abs(delta) < 1e-6:
+            return [(inner, outer, 1.0)]
+        h = round(float(hinge), 3)
+        vi = self.flap_variants.get((inner, h))
+        vo = self.flap_variants.get((outer, h))
+        if inner not in self.data:
+            vi = None
+        if outer not in self.data:
+            vo = None
+        if vi is None and vo is None:
+            return [(inner, outer, 1.0)]
+        # Perfil sem variantes (ou ausente do banco): fica sem deflexão.
+        vi = vi or {}
+        vo = vo or {}
+        deltas = sorted((set(vi) & set(vo)) if (vi and vo) else (set(vi) | set(vo)))
+        if len(deltas) < 2:
+            return [(inner, outer, 1.0)]
+        d = float(np.clip(delta, deltas[0], deltas[-1]))
+        k = min(max(int(np.searchsorted(deltas, d)), 1), len(deltas) - 1)
+        d0, d1 = deltas[k - 1], deltas[k]
+        w = 0.0 if d1 == d0 else (d - d0) / (d1 - d0)
+        return [(vi.get(d0, inner), vo.get(d0, outer), 1.0 - w),
+                (vi.get(d1, inner), vo.get(d1, outer), w)]
+
+    def _mix(self, method, inner: str, outer: str, flap, *args) -> float:
+        pairs = self._flap_pairs(inner, outer, flap)
+        if len(pairs) == 1:
+            return method(inner, outer, *args)
+        total = 0.0
+        for a, b, w in pairs:
+            if w <= 0.0:
+                continue
+            value = method(a, b, *args)
+            if not math.isfinite(value):
+                return method(inner, outer, *args)
+            total += w * value
+        return float(total)
 
     def __contains__(self, name: str) -> bool:
         return name in self.data
@@ -380,9 +441,11 @@ class SectionPolarBank:
         return a, b, float(np.clip(fraction, 0.0, 1.0))
 
     def zero_lift(
-        self, inner: str, outer: str, fraction: float, reynolds: float
+        self, inner: str, outer: str, fraction: float, reynolds: float, flap=None
     ) -> float:
         """Ângulo de sustentação nula da faixa, misturando os dois perfis."""
+        if flap:
+            return self._mix(lambda a, b, *x: self.zero_lift(a, b, *x), inner, outer, flap, fraction, reynolds)
         a, b, weight = self.blended(inner, outer, fraction)
         if a is None:
             return 0.0
@@ -391,9 +454,11 @@ class SectionPolarBank:
         return float(first + weight * (second - first))
 
     def drag(
-        self, inner: str, outer: str, fraction: float, cl_value: float, reynolds: float
+        self, inner: str, outer: str, fraction: float, cl_value: float, reynolds: float, flap=None
     ) -> float:
         """Arrasto de perfil da faixa, já misturando os dois perfis vizinhos."""
+        if flap:
+            return self._mix(lambda a, b, *x: self.drag(a, b, *x), inner, outer, flap, fraction, cl_value, reynolds)
         a, b, weight = self.blended(inner, outer, fraction)
         if a is None:
             return float("nan")
@@ -409,9 +474,11 @@ class SectionPolarBank:
                 polar.cd_max = cd_max
 
     def drag_at_alpha(
-        self, inner: str, outer: str, fraction: float, alpha_deg: float, reynolds: float
+        self, inner: str, outer: str, fraction: float, alpha_deg: float, reynolds: float, flap=None
     ) -> float:
         """Arrasto de perfil da faixa no ângulo efetivo (usado depois do estol)."""
+        if flap:
+            return self._mix(lambda a, b, *x: self.drag_at_alpha(a, b, *x), inner, outer, flap, fraction, alpha_deg, reynolds)
         a, b, weight = self.blended(inner, outer, fraction)
         if a is None:
             return float("nan")
@@ -420,9 +487,11 @@ class SectionPolarBank:
         return float(first + weight * (second - first))
 
     def moment(
-        self, inner: str, outer: str, fraction: float, cl_value: float, reynolds: float
+        self, inner: str, outer: str, fraction: float, cl_value: float, reynolds: float, flap=None
     ) -> float:
         """Momento de perfil da faixa."""
+        if flap:
+            return self._mix(lambda a, b, *x: self.moment(a, b, *x), inner, outer, flap, fraction, cl_value, reynolds)
         a, b, weight = self.blended(inner, outer, fraction)
         if a is None:
             return 0.0
@@ -431,9 +500,11 @@ class SectionPolarBank:
         return float(first + weight * (second - first))
 
     def cl_max(
-        self, inner: str, outer: str, fraction: float, reynolds: float
+        self, inner: str, outer: str, fraction: float, reynolds: float, flap=None
     ) -> float:
         """``clmax`` local da faixa."""
+        if flap:
+            return self._mix(lambda a, b, *x: self.cl_max(a, b, *x), inner, outer, flap, fraction, reynolds)
         a, b, weight = self.blended(inner, outer, fraction)
         if a is None:
             return float("nan")
@@ -442,9 +513,11 @@ class SectionPolarBank:
         return float(first + weight * (second - first))
 
     def cl_at_alpha(
-        self, inner: str, outer: str, fraction: float, alpha_deg: float, reynolds: float
+        self, inner: str, outer: str, fraction: float, alpha_deg: float, reynolds: float, flap=None
     ) -> float:
         """``cl`` viscoso da faixa no ângulo de seção pedido [graus]."""
+        if flap:
+            return self._mix(lambda a, b, *x: self.cl_at_alpha(a, b, *x), inner, outer, flap, fraction, alpha_deg, reynolds)
         a, b, weight = self.blended(inner, outer, fraction)
         if a is None:
             return float("nan")
@@ -453,9 +526,11 @@ class SectionPolarBank:
         return float(first + weight * (second - first))
 
     def alpha_cl_max(
-        self, inner: str, outer: str, fraction: float, reynolds: float
+        self, inner: str, outer: str, fraction: float, reynolds: float, flap=None
     ) -> float:
         """Ângulo de seção do ``clmax`` da faixa [graus]."""
+        if flap:
+            return self._mix(lambda a, b, *x: self.alpha_cl_max(a, b, *x), inner, outer, flap, fraction, reynolds)
         a, b, weight = self.blended(inner, outer, fraction)
         if a is None:
             return float("nan")
@@ -464,9 +539,11 @@ class SectionPolarBank:
         return float(first + weight * (second - first))
 
     def cl_min(
-        self, inner: str, outer: str, fraction: float, reynolds: float
+        self, inner: str, outer: str, fraction: float, reynolds: float, flap=None
     ) -> float:
         """``clmin`` local da faixa."""
+        if flap:
+            return self._mix(lambda a, b, *x: self.cl_min(a, b, *x), inner, outer, flap, fraction, reynolds)
         a, b, weight = self.blended(inner, outer, fraction)
         if a is None:
             return float("nan")
@@ -593,3 +670,111 @@ def build_polar_bank(
         data.polars.sort(key=lambda p: p.reynolds)
 
     return bank, failures
+
+
+#: Deflexões [°] das polares com o comando defletido (bordo de fuga para baixo
+#: positivo). Cobrem o curso usual de trimagem; fora delas o banco satura.
+FLAP_POLAR_DELTAS: Tuple[float, ...] = (-15.0, -10.0, -5.0, 5.0, 10.0, 15.0)
+
+
+def add_flap_polars(
+    bank: SectionPolarBank,
+    runner: XfoilRunner,
+    airfoils: Dict[str, Airfoil],
+    hinges: Dict[str, Sequence[float]],
+    reynolds_values: Sequence[float],
+    xfoil: XfoilConfig,
+    analysis: AnalysisConfig,
+    deltas: Sequence[float] = FLAP_POLAR_DELTAS,
+    n_workers: Optional[int] = None,
+    progress=None,
+) -> List[Tuple[str, str]]:
+    """Acrescenta ao banco as polares dos perfis com o comando defletido.
+
+    Para cada perfil que tem comando (``hinges``: perfil -> dobradiças x/c),
+    gera o perfil com o flape simples defletido em cada ``deltas`` (mesmo
+    tratamento do ``GDES › FLAP`` do XFOIL) e roda as polares. Na análise, a
+    faixa com o comando defletido interpola entre essas polares: o ``clmax`` e
+    o ângulo do pico passam a seguir a deflexão.
+
+    Returns:
+        Falhas ``(rótulo, motivo)``; uma deflexão que falha fica de fora e a
+        interpolação usa as vizinhas.
+    """
+    from xfoil.shapes import flapped
+
+    variants: Dict[str, Airfoil] = {}
+    owners: Dict[str, Tuple[str, float, float]] = {}
+    for name, hinge_list in hinges.items():
+        base = airfoils.get(name)
+        if base is None or name not in bank.data:
+            continue
+        for hinge in sorted({round(float(h), 3) for h in hinge_list}):
+            if not 0.05 < hinge < 0.98:
+                continue
+            for delta in deltas:
+                if abs(delta) < 1e-9:
+                    continue
+                vname = SectionPolarBank.flap_name(name, hinge, delta)
+                try:
+                    variants[vname] = flapped(base, hinge, float(delta), name=vname)
+                except ValueError as error:
+                    logger.warning("%s: flape de %+g° em x/c = %.2f não gerado (%s).", name, delta, hinge, error)
+                    continue
+                owners[vname] = (name, hinge, float(delta))
+    if not variants:
+        return []
+    extra, failures = build_polar_bank(runner, variants, reynolds_values, xfoil, analysis,
+                                       n_workers=n_workers, progress=progress)
+    for vname, data in extra.data.items():
+        if vname not in owners or not data.polars:
+            continue
+        bank.data[vname] = data
+        name, hinge, delta = owners[vname]
+        bank.add_flap_variant(name, hinge, delta, vname)
+    return failures
+
+
+def flap_hinges(aircraft) -> Dict[str, List[float]]:
+    """Perfis das seções cobertas por comando e as dobradiças (x/c) deles."""
+    out: Dict[str, List[float]] = {}
+    for surface in aircraft.surfaces:
+        if not surface.controls:
+            continue
+        sections = sorted(surface.sections, key=lambda sec: sec.y)
+        for item in surface.controls:
+            y0, y1 = float(item.y_start), float(item.y_end)
+            for k, sec in enumerate(sections):
+                nxt = sections[k + 1] if k + 1 < len(sections) else sec
+                lo, hi = min(sec.y, nxt.y), max(sec.y, nxt.y)
+                if hi >= y0 and lo <= y1 or (sec is nxt and y0 <= sec.y <= y1):
+                    for foil in (sec.airfoil, nxt.airfoil):
+                        if foil:
+                            out.setdefault(foil, [])
+                            if item.hinge_chord not in out[foil]:
+                                out[foil].append(float(item.hinge_chord))
+    return out
+
+
+def maybe_add_flap_polars(bank, runner, airfoils, aircraft, levels, settings, xfoil, analysis,
+                          n_workers=None, progress=None, message=None) -> List[Tuple[str, str]]:
+    """Acrescenta as polares defletidas quando a aeronave tem comandos e a opção está ligada.
+
+    Usa no máximo três níveis de Reynolds (pontas e meio) para limitar o
+    custo; entre eles a interpolação em Reynolds é a mesma das polares base.
+    """
+    if not getattr(settings, "flap_polars", True) or not getattr(settings, "viscous", True):
+        return []
+    hinges = {n: h for n, h in flap_hinges(aircraft).items() if n in airfoils}
+    if not hinges:
+        return []
+    lv = sorted(levels)
+    if len(lv) > 3:
+        lv = [lv[0], lv[len(lv) // 2], lv[-1]]
+    if message is not None:
+        n = sum(len(set(h)) for h in hinges.values()) * len(FLAP_POLAR_DELTAS) * len(lv)
+        message(f"Polares com o comando defletido: {', '.join(sorted(hinges))}; "
+                f"{', '.join(f'{d:+g}' for d in FLAP_POLAR_DELTAS)}° em {len(lv)} Reynolds ({n} polares).")
+    return add_flap_polars(bank, runner, airfoils, hinges, lv, xfoil, analysis,
+                           n_workers=n_workers, progress=progress)
+

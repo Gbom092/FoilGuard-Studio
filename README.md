@@ -2473,6 +2473,23 @@ Se o curso acabar antes de equilibrar, a deflexão é limitada ao curso real e o
 relatório avisa a partir de que ângulo isso acontece — entregar a deflexão que
 faltaria esconderia justamente o problema.
 
+**Polares com o comando defletido** (`analysis3d.flap_polars`, ligado por
+padrão; caixa *Polares do XFOIL com o comando defletido* em Análise 3D). O VLM
+já põe a deflexão na carga, mas o `clmax` e o ângulo do pico de cada faixa
+vinham da polar do perfil sem deflexão, e um elevon para cima também baixa o
+`clmax` da seção. Com a opção ligada, cada perfil coberto por comando ganha
+polares do XFOIL com o flape simples defletido em −15, −10, −5, +5, +10 e
++15° na dobradiça do comando (mesmo tratamento do `GDES › FLAP`), em até três
+Reynolds. Nas faixas com comando, o `clmax`, o ângulo do pico, o ângulo de
+sustentação nula da correção não linear e o arrasto de perfil passam a ser
+interpolados pela deflexão daquele ponto (fora de ±15° satura). O momento de
+perfil continua o da polar sem deflexão, porque o do comando já sai do VLM.
+Na primeira análise são mais polares no XFOIL; depois vêm do cache.
+
+A aba **Estol** também resolve a aeronave **trimada** pelo mesmo comando
+(caixa *Aeronave trimada*, `stall.trimmed`), com as polares defletidas: numa
+asa voadora o início e a ordem do estol mudam com o elevon de trimagem.
+
 Duas ressalvas que o programa avisa sozinho. Acima de uns **15°** girar a normal
 deixa de representar a física — a superfície real separa, a eficácia satura, e o
 modelo continua linear prometendo mais do que o comando entrega. E o **momento

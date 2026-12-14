@@ -1505,6 +1505,11 @@ class Analysis3DConfig:
     #: seção cai depois do estol; ``patamar`` mantém o clmax (otimista).
     post_stall: str = "viterna"
     trim_control: str = ""
+    #: Polares do XFOIL com o comando defletido (flape simples na dobradiça do
+    #: comando) para as faixas com elevon, aileron ou flape: o clmax e o
+    #: ângulo do pico seguem a deflexão de trimagem. Desligado, o comando
+    #: entra só pelo VLM, como um ângulo equivalente.
+    flap_polars: bool = True
     #: Etapas da análise completa que podem ser desligadas (Polar e
     #: estabilidade › Calculado junto com esta análise).
     lateral_derivatives: bool = True
@@ -1913,6 +1918,9 @@ class StallConfig:
     washout_max_deg: float = -6.0
     washout_step_deg: float = 1.0
     target_aileron_margin_deg: float = 2.0
+    #: Resolve o estol com a aeronave trimada pelo comando da análise completa
+    #: (essencial em asa voadora: o elevon de trimagem muda a carga e o clmax).
+    trimmed: bool = True
 
     def validate(self) -> None:
         if self.velocity_ms < 0:

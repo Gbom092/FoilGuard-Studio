@@ -51,6 +51,9 @@ class StallTab(BaseTab):
             row=2, column=0, sticky="w", **PADDING)
         self.ground_height = LabeledEntry(cond, "Altura da asa ao solo [m]", 0.2, "float")
         self.ground_height.grid(row=2, column=1, sticky="ew")
+        self.trimmed = tk.BooleanVar(value=True)
+        ttk.Checkbutton(cond, text="Aeronave trimada (comando de Polar e estabilidade)",
+                        variable=self.trimmed).grid(row=3, column=0, columnspan=2, sticky="w", **PADDING)
 
         prog = ttk.LabelFrame(parent, text="Progressão depois do início (não linear)")
         prog.pack(fill="x", padx=6, pady=6)
@@ -102,6 +105,7 @@ class StallTab(BaseTab):
         st.clmax_factor = self.clmax_factor.get(st.clmax_factor)
         st.include_tail = bool(self.include_tail.get())
         st.ground_effect = bool(self.ground_effect.get())
+        st.trimmed = bool(self.trimmed.get())
         st.ground_height_m = self.ground_height.get(st.ground_height_m)
         st.nonlinear = bool(self.nonlinear.get())
         st.sweep_start_deg = self.sweep_start.get(st.sweep_start_deg)
@@ -126,6 +130,7 @@ class StallTab(BaseTab):
         self.clmax_factor.set(st.clmax_factor)
         self.include_tail.set(st.include_tail)
         self.ground_effect.set(st.ground_effect)
+        self.trimmed.set(getattr(st, "trimmed", True))
         self.ground_height.set(st.ground_height_m)
         self.nonlinear.set(st.nonlinear)
         self.sweep_start.set(st.sweep_start_deg)

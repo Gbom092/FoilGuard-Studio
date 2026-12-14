@@ -315,6 +315,12 @@ class AircraftAnalyzer:
                 bank.set_post_stall(None)
         self.ground_height = ground_height
         self.cancelled = cancelled or (lambda: False)
+        # Correção não linear: torção extra do ângulo anterior (partida
+        # quente da varredura) e o registro dos ângulos que não convergiram,
+        # resumidos num aviso só ao fim de ``run``.
+        self._warm_twist: Optional[np.ndarray] = None
+        self._warm_alpha = float("nan")
+        self._nl_log: Optional[List[Tuple[float, float, bool, str]]] = None
 
         # A malha depende do Reynolds das faixas (para escolher a polar de
         # onde sai o alpha_L0), e o Reynolds depende da malha. O laço se
@@ -547,6 +553,9 @@ class AircraftAnalyzer:
     #: melhor solução encontrada.
     NONLINEAR_TIME_LIMIT = 20.0
 
+    #: Distância máxima em α [°] para reaproveitar a torção do ângulo anterior.
+    WARM_START_SPAN = 3.0
+
     def _span_laplacian(self, values: np.ndarray) -> np.ndarray:
         """Diferença segunda de ``values`` entre faixas vizinhas da mesma superfície e lado."""
         if getattr(self, "_neighbors", None) is None:
@@ -586,8 +595,12 @@ class AircraftAnalyzer:
         return bool(self.bank is not None and self.config.viscous
                     and getattr(self.config, "nonlinear_lift", False))
 
-    def _section_data(self) -> Dict[str, np.ndarray]:
-        """Ângulo de sustentação nula e do clmax de cada faixa [graus]."""
+    def _section_data(self, flaps: Optional[List[Any]] = None) -> Dict[str, np.ndarray]:
+        """Ângulo de sustentação nula e do clmax de cada faixa [graus].
+
+        Com ``flaps`` (por faixa: ``(dobradiça, deflexão)`` ou ``None``), as
+        faixas com comando defletido usam a polar do perfil defletido.
+        """
         if getattr(self, "_sections", None) is None:
             mesh = self.mesh
             n = mesh.n_strips
@@ -605,7 +618,72 @@ class AircraftAnalyzer:
                 amax[i] = self.bank.alpha_cl_max(inner, outer, blend, re)
                 ok[i] = True
             self._sections = {"zero": zero, "alpha_max": amax, "ok": ok}
-        return self._sections
+            self._flap_sections: Dict[Tuple, Dict[str, np.ndarray]] = {}
+        base = self._sections
+        if not flaps or not any(flaps):
+            return base
+        key = tuple((round(f[0], 3), round(f[1], 4)) if f else None for f in flaps)
+        cached = self._flap_sections.get(key)
+        if cached is not None:
+            return cached
+        zero, amax = base["zero"].copy(), base["alpha_max"].copy()
+        for i, flap in enumerate(flaps):
+            if not flap or not base["ok"][i]:
+                continue
+            inner, outer, blend = self.mesh.strip_airfoils[i]
+            re = float(self._reynolds[i])
+            zero[i] = self.bank.zero_lift(inner, outer, blend, re, flap=flap)
+            amax[i] = self.bank.alpha_cl_max(inner, outer, blend, re, flap=flap)
+        out = {"zero": zero, "alpha_max": amax, "ok": base["ok"]}
+        if len(self._flap_sections) > 64:
+            self._flap_sections.clear()
+        self._flap_sections[key] = out
+        return out
+
+    def _flap_layout(self) -> List[Any]:
+        """Por faixa: ``(dobradiça x/c, [(comando, sinal)])`` ou ``None``."""
+        if getattr(self, "_flaps_layout", None) is None:
+            mesh = self.mesh
+            layout: List[Any] = [None] * mesh.n_strips
+            hinge_of: Dict[str, float] = {}
+            for surf in self.aircraft.surfaces:
+                for item in surf.controls:
+                    hinge_of.setdefault(item.name.strip().lower(), float(item.hinge_chord))
+            for k, name in enumerate(mesh.control_names):
+                mask = np.asarray(mesh.control_masks[k], bool)
+                signs = np.asarray(mesh.control_signs[k], float)
+                for strip_index in mesh.control_strip_area[k]:
+                    panels = np.where((mesh.strip == strip_index) & mask)[0]
+                    if panels.size == 0:
+                        continue
+                    sign = float(signs[panels[0]])
+                    if sign == 0.0:
+                        continue
+                    entry = layout[strip_index] or (hinge_of.get(name.strip().lower(), 0.75), [])
+                    entry[1].append((name, sign))
+                    layout[strip_index] = entry
+            self._flaps_layout = layout
+        return self._flaps_layout
+
+    def _strip_flaps(self, deflections: Optional[Mapping[str, float]]) -> Optional[List[Any]]:
+        """``(dobradiça, deflexão)`` de cada faixa para estas deflexões (``None`` sem deflexão)."""
+        if not deflections or self.bank is None or not getattr(self.bank, "has_flaps", lambda: False)():
+            return None
+        wanted = {str(k).strip().lower(): float(v) for k, v in deflections.items()}
+        out: List[Any] = []
+        any_flap = False
+        for entry in self._flap_layout():
+            if entry is None:
+                out.append(None)
+                continue
+            hinge, items = entry
+            delta = sum(sign * wanted.get(name.strip().lower(), 0.0) for name, sign in items)
+            if abs(delta) < 1e-6:
+                out.append(None)
+            else:
+                out.append((hinge, delta))
+                any_flap = True
+        return out if any_flap else None
 
     def _solve(self, alpha_deg: float, deflections: Optional[Mapping[str, float]] = None) -> VLMSolution:
         r"""VLM, com a correção não linear quando ligada.
@@ -621,10 +699,13 @@ class AircraftAnalyzer:
         extrapolação de Viterna e Corrigan e a seção perde sustentação depois
         do estol; com ``"patamar"`` ela fica no clmax (otimista).
         """
+        flaps = self._strip_flaps(deflections)
         if not self._nonlinear_enabled():
-            return self.solver.solve(alpha_deg, deflections=deflections)
+            linear = self.solver.solve(alpha_deg, deflections=deflections)
+            linear.strip_flaps = flaps
+            return linear
         mesh = self.mesh
-        data = self._section_data()
+        data = self._section_data(flaps)
         ok = data["ok"]
         two_pi = 2.0 * math.pi
         post = self._post_stall
@@ -642,12 +723,13 @@ class AircraftAnalyzer:
             for i in np.where(ok)[0]:
                 inner, outer, blend = mesh.strip_airfoils[i]
                 re_i = float(self._reynolds[i])
-                value = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]), re_i)
+                fl = flaps[i] if flaps else None
+                value = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]), re_i, flap=fl)
                 if math.isfinite(value):
                     target[i] = value
                     if post:
-                        ahead = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]) + 0.05, re_i)
-                        behind = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]) - 0.05, re_i)
+                        ahead = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]) + 0.05, re_i, flap=fl)
+                        behind = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]) - 0.05, re_i, flap=fl)
                         if math.isfinite(ahead) and math.isfinite(behind):
                             slope[i] = (ahead - behind) / math.radians(0.1)
             residual = target - cl_vlm
@@ -663,6 +745,15 @@ class AircraftAnalyzer:
                     "norm": norm, "twist": twist}
 
         state = evaluate(np.zeros(mesh.n_strips))
+        warm = self._warm_twist
+        if (warm is not None and warm.shape == (mesh.n_strips,) and math.isfinite(self._warm_alpha)
+                and abs(alpha_deg - self._warm_alpha) <= self.WARM_START_SPAN and state["err"] > self.NONLINEAR_TOLERANCE):
+            # Partida quente: a torção que equilibrou o ângulo anterior é um
+            # chute muito melhor que zero perto do estol, e mantém a varredura
+            # no mesmo ramo de solução (o pós-estol tem várias).
+            trial = evaluate(np.clip(warm, -self.MAX_TWIST, self.MAX_TWIST))
+            if trial["norm"] < state["norm"]:
+                state = trial
         a_3d = None
         if post:
             # Resposta do cl de cada faixa a uma torção uniforme de 1°: a
@@ -758,17 +849,59 @@ class AircraftAnalyzer:
         solution.nonlinear_iterations = iterations
         solution.nonlinear_error = error
         solution.strip_alpha_effective = last_alpha_e
+        solution.strip_flaps = flaps
+        # Guarda também a dos solves com comando: na trimagem o mesmo α é
+        # resolvido várias vezes com deflexões vizinhas.
+        self._warm_twist = np.array(state["twist"], dtype=float)
+        self._warm_alpha = float(alpha_deg)
         stalled_now = post and bool(np.any(state["slope"][ok] < 0))
         if error > 0.01:
-            if stalled_now and error < 0.05:
+            accepted = stalled_now and error < 0.05
+            if self._nl_log is not None:
+                self._nl_log.append((float(alpha_deg), error, accepted, stop_reason))
+            elif accepted:
                 # Depois do pico a solução não é única (células de estol): o
                 # resíduo que sobra é pequeno e o CL integrado é estável.
-                logger.info("α = %.1f°: pós-estol, correção não linear com resíduo de cl %.3f.",
-                            alpha_deg, error)
+                logger.info("%sα = %.1f°: pós-estol, correção não linear com resíduo de cl %.3f.",
+                            self._where(), alpha_deg, error)
             else:
-                logger.warning("α = %.1f°: correção não linear não convergiu (resíduo de cl %.3f%s).",
-                               alpha_deg, error, f"; {stop_reason}" if stop_reason else "")
+                logger.warning("%sα = %.1f°: correção não linear não convergiu (resíduo de cl %.3f%s).",
+                               self._where(), alpha_deg, error, f"; {stop_reason}" if stop_reason else "")
         return solution
+
+    def _where(self) -> str:
+        return f"[solo {self.ground_height:.2f} m] " if self.ground_height else ""
+
+    def _flush_nonlinear_log(self, polar: "AircraftPolar") -> None:
+        """Um aviso por varredura, em vez de uma linha por ângulo."""
+        raw, self._nl_log = self._nl_log or [], None
+        if not raw:
+            return
+        # Com trimagem cada ângulo é resolvido várias vezes (comando neutro e
+        # deflexões de teste): fica um registro por ângulo, o do último solve,
+        # que é o ponto da polar.
+        by_alpha: Dict[float, Tuple[float, float, bool, str]] = {}
+        for item in raw:
+            by_alpha[round(item[0], 6)] = item
+        log = [by_alpha[k] for k in sorted(by_alpha)]
+        bad = [(a, e) for a, e, ok_, _r in log if not ok_]
+        post = [a for a, _e, ok_, _r in log if ok_]
+        where = self._where()
+        if post:
+            logger.info("%sPós-estol em %d ângulo(s) (%s°): resíduo pequeno, aceito (a solução depois do pico "
+                        "não é única).", where, len(post), _ranges(post))
+        if bad:
+            worst = max(e for _a, e in bad)
+            after = math.isfinite(polar.stall_alpha) and min(a for a, _e in bad) >= polar.stall_alpha - 0.5
+            text = (f"{where}Correção não linear sem convergir em {len(bad)} ângulo(s) ({_ranges([a for a, _e in bad])}°; "
+                    f"pior resíduo de cl {worst:.3f})")
+            if after:
+                text += ": todos depois do início do estol, onde o CL é só indicativo."
+                logger.info(text)
+            else:
+                text += ". Os pontos antes do estol com resíduo alto merecem desconfiança."
+                logger.warning(text)
+                polar.warnings.append(text.replace(where, "").strip())
 
     def _check_solution(self, solution: VLMSolution, alpha_deg: float) -> None:
         """Rejeita soluções que não descrevem escoamento nenhum.
@@ -807,27 +940,33 @@ class AircraftAnalyzer:
 
         q_ratio = (solution.strip_q_ratio if solution.strip_q_ratio is not None
                    else np.ones(mesh.n_strips))
+        flaps = getattr(solution, "strip_flaps", None)
         for index in range(mesh.n_strips):
             qr = float(q_ratio[index])
             cl_local = float(solution.strip_cl[index]) / qr
             reynolds = float(self._reynolds[index])
             inner, outer, blend = mesh.strip_airfoils[index]
+            fl = flaps[index] if flaps else None
 
             cd_local = float("nan")
             cl_max_local = float("nan")
             if self.bank is not None and self.config.viscous:
-                cd_local = self.bank.drag(inner, outer, blend, cl_local, reynolds)
+                cd_local = self.bank.drag(inner, outer, blend, cl_local, reynolds, flap=fl)
                 alpha_e = getattr(solution, "strip_alpha_effective", None)
                 if self._post_stall and alpha_e is not None and index < len(alpha_e):
                     # Depois do estol o cl volta a cair: pelo cl, a polar
                     # devolveria o arrasto de antes do estol. No pós-estol o
                     # arrasto sai do ângulo efetivo da seção.
-                    a_max = self.bank.alpha_cl_max(inner, outer, blend, reynolds)
+                    a_max = self.bank.alpha_cl_max(inner, outer, blend, reynolds, flap=fl)
                     if math.isfinite(a_max) and alpha_e[index] > a_max:
-                        cd_post = self.bank.drag_at_alpha(inner, outer, blend, float(alpha_e[index]), reynolds)
+                        cd_post = self.bank.drag_at_alpha(inner, outer, blend, float(alpha_e[index]), reynolds,
+                                                          flap=fl)
                         if math.isfinite(cd_post):
                             cd_local = cd_post
-                cl_max_local = self.bank.cl_max(inner, outer, blend, reynolds)
+                cl_max_local = self.bank.cl_max(inner, outer, blend, reynolds, flap=fl)
+                # Momento do perfil sem deflexão: o do comando já sai do VLM
+                # (painéis defletidos); somar o da polar defletida contaria
+                # o mesmo momento duas vezes.
                 cm_local = self.bank.moment(inner, outer, blend, cl_local, reynolds)
                 if math.isfinite(cd_local):
                     viscous_drag += cd_local * mesh.strip_area[index] * qr
@@ -846,7 +985,7 @@ class AircraftAnalyzer:
                 # Não linear: o cl da faixa satura no clmax, então a margem
                 # passa a ser medida em ângulo (convertida em cl por 2π/rad):
                 # é negativa quando a seção passou do ângulo do clmax.
-                sec = self._section_data()
+                sec = self._section_data(flaps)
                 if sec["ok"][index] and math.isfinite(sec["alpha_max"][index]):
                     margin = math.radians(sec["alpha_max"][index] - float(alpha_e[index])) * 2.0 * math.pi
             margins.append(margin)
@@ -908,7 +1047,10 @@ class AircraftAnalyzer:
             :class:`AircraftPolar` com estol, trimagem e margem estática.
         """
         angles = list(alphas) if alphas is not None else self.config.alphas()
+        angles = sorted(angles)
         interrupted = False
+        self._warm_twist, self._warm_alpha = None, float("nan")
+        self._nl_log = []
         polar = AircraftPolar(
             aircraft=self.aircraft.name, ground_height=self.ground_height
         )
@@ -928,6 +1070,7 @@ class AircraftAnalyzer:
 
         polar.points.sort(key=lambda p: p.alpha)
         self._detect_stall(polar)
+        self._flush_nonlinear_log(polar)
         self._solve_trim(polar)
         self._check_consistency(polar)
         return polar
@@ -1086,6 +1229,23 @@ class AircraftAnalyzer:
                 "Análise sem acoplamento viscoso: o arrasto não inclui a "
                 "parcela de perfil e não há detecção de estol."
             )
+
+
+def _ranges(values: Sequence[float]) -> str:
+    """``[7, 8, 9, 12]`` → ``"7–9, 12"`` (passos de até 1,5×o menor intervalo)."""
+    vals = sorted(values)
+    if not vals:
+        return ""
+    gaps = [b - a for a, b in zip(vals, vals[1:]) if b > a]
+    step = min(gaps) if gaps else 1.0
+    out, start, prev = [], vals[0], vals[0]
+    for v in vals[1:]:
+        if v - prev > 1.5 * step:
+            out.append(f"{start:g}" if start == prev else f"{start:g}–{prev:g}")
+            start = v
+        prev = v
+    out.append(f"{start:g}" if start == prev else f"{start:g}–{prev:g}")
+    return ", ".join(out)
 
 
 def spanwise_table(point: AeroPoint) -> List[Dict[str, object]]:

@@ -38,7 +38,7 @@ from aircraft.lateral import (
 from aircraft.ground_set import GroundPolarSet, build_ground_set
 from aircraft.geometry import Aircraft, GeometryError
 from aircraft.performance_link import Polar3DAerodynamics, sync_performance_config
-from aircraft.strip import SectionPolarBank, build_polar_bank, reynolds_levels
+from aircraft.strip import SectionPolarBank, build_polar_bank, maybe_add_flap_polars, reynolds_levels
 from core.logging_setup import get_logger
 from iolayer.csv_export import save_table
 from iolayer.file_manager import safe_filename
@@ -209,6 +209,12 @@ def run_aircraft(
     bank, failures = build_polar_bank(
         context.runner, airfoils, levels, config.xfoil, config.analysis,
         n_workers=config.runtime.resolved_workers(), progress=reporter.progress,
+    )
+    if reporter.cancelled():
+        raise PipelineCancelled("cancelado durante a análise XFOIL")
+    failures += maybe_add_flap_polars(
+        bank, context.runner, airfoils, plane, levels, settings, config.xfoil, config.analysis,
+        n_workers=config.runtime.resolved_workers(), progress=reporter.progress, message=reporter.message,
     )
     if reporter.cancelled():
         raise PipelineCancelled("cancelado durante a análise XFOIL")

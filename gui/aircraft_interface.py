@@ -499,6 +499,21 @@ class AircraftTab(BaseTab):
             foreground="#666666", font=("", 8), wraplength=560, justify="left",
         ).grid(row=9, column=0, columnspan=3, sticky="w", padx=6)
 
+        self.flap_polars = tk.BooleanVar(value=True)
+        flap_chk = ttk.Checkbutton(
+            box, text="Polares do XFOIL com o comando defletido (elevon, aileron, flape)",
+            variable=self.flap_polars,
+        )
+        flap_chk.grid(row=10, column=0, columnspan=3, sticky="w", **PADDING)
+        try:
+            from gui.widgets import _attach_tooltip
+            _attach_tooltip(flap_chk, "Roda as polares dos perfis com o flape simples defletido em −15 a +15° "
+                                      "na dobradiça do comando. Nas faixas com comando, o clmax e o ângulo do "
+                                      "pico passam a seguir a deflexão de trimagem. Mais polares na primeira "
+                                      "vez; depois vêm do cache.")
+        except Exception:  # noqa: BLE001
+            pass
+
         ttk.Label(
             box,
             text="Estol, polar de arrasto, hélice, winglet, charneira e voo têm subabas próprias, por área.",
@@ -1314,6 +1329,7 @@ class AircraftTab(BaseTab):
         self.alpha3d_step.set(settings.alpha_step)
         self.viscous.set(settings.viscous)
         self.nonlinear.set(getattr(settings, "nonlinear_lift", True))
+        self.flap_polars.set(getattr(settings, "flap_polars", True))
         self.post_stall.set(self.POST_STALL_LABELS.get(getattr(settings, "post_stall", "viterna"),
                                                        self.POST_STALL_LABELS["viterna"]))
         self.optimize_config.set(optimizer.enabled)
@@ -1442,6 +1458,7 @@ class AircraftTab(BaseTab):
         settings.alpha_step = self.alpha3d_step.get(settings.alpha_step)
         settings.viscous = bool(self.viscous.get())
         settings.nonlinear_lift = bool(self.nonlinear.get())
+        settings.flap_polars = bool(self.flap_polars.get())
         settings.post_stall = next((k for k, v in self.POST_STALL_LABELS.items()
                                     if v == self.post_stall.get()), "viterna")
 

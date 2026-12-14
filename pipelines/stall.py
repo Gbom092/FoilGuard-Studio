@@ -12,7 +12,7 @@ from typing import Dict, List, Optional, Tuple
 from aircraft.analysis import AircraftAnalyzer
 from aircraft.geometry import Aircraft
 from aircraft.stall import StallAnalyzer, StallResult, report_section
-from aircraft.strip import build_polar_bank, reynolds_levels
+from aircraft.strip import build_polar_bank, maybe_add_flap_polars, reynolds_levels
 from core.logging_setup import get_logger
 from iolayer.csv_export import save_table
 from iolayer.file_manager import safe_filename
@@ -65,6 +65,13 @@ def run_stall(context: RunContext, aircraft: Aircraft, profiles_folder: Optional
     out.failures.extend(failures)
     if reporter.cancelled():
         raise PipelineCancelled("cancelado durante a análise XFOIL")
+    if getattr(cfg, "trimmed", True):
+        out.failures.extend(maybe_add_flap_polars(
+            bank, context.runner, airfoils, plane, levels, settings, config.xfoil, config.analysis,
+            n_workers=config.runtime.resolved_workers(), progress=reporter.progress, message=reporter.message,
+        ))
+        if reporter.cancelled():
+            raise PipelineCancelled("cancelado durante a análise XFOIL")
     if not bank.names():
         raise ValueError("Nenhuma polar de seção foi obtida; sem clmax não há análise de estol.")
 
