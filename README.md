@@ -303,15 +303,16 @@ Para usar os seus próprios perfis, copie os arquivos `.dat` para
 
 ### Organização da interface
 
-As abas seguem a ordem em que um projeto anda, em dois níveis:
+As abas seguem a ordem em que um projeto anda; a Aeronave (3D) tem um nível a
+mais, por área:
 
 | grupo | subabas |
 |---|---|
 | **Início** | mapa clicável das etapas com o que já foi calculado na sessão, **parâmetros do projeto** (XFOIL, faixa de α das polares 2D, execução) e primeiros passos |
 | **1 · Perfil (2D)** | Seleção (TOPSIS) · Otimização · Sensibilidade construtiva · Escoamento 2D |
 | **2 · Pré-dimensionamento** | Pré-dimensionamento (usa o perfil escolhido na seleção) |
-| **3 · Aeronave (3D)** | Geometria · Peso e balanceamento · Polar e estabilidade · Polar de arrasto · Estol · Esteira × profundor · Hélice (esteira) · Winglet / endplate · Estabilidade dinâmica · Controle · Charneira e servos · Estrutura |
-| **4 · Missão** | Decolagem · Carga útil · Desempenho e V-n |
+| **3 · Aeronave (3D)** | **Geometria** · **Aerodinâmica** (Polar e estabilidade, Polar de arrasto, Estol, Hélice (esteira), Winglet / endplate) · **Estabilidade** (Estabilidade estática, Esteira × profundor, Estabilidade dinâmica) · **Controle** (Autoridade de controle, Charneira e servos) · **Desempenho** (Desempenho em voo) · **Cargas** (Peso e balanceamento, Diagrama V-n) · **Estruturas** (Estrutura) |
+| **4 · Missão** | Decolagem · Carga útil |
 | **5 · Validação** | CFD (OpenFOAM) |
 
 - Os parâmetros do XFOIL, a faixa de α e as opções de execução ficam **só no
@@ -1689,14 +1690,14 @@ crítica, ordem do estol, planta, CL e washout. Relatório em
 
 ### Voo: peso e balanceamento, desempenho, V-n, dinâmica e controle
 
-Uma análise só (**Missão › Desempenho e V-n**, ou o botão das subabas de
+Uma análise só (**Aeronave (3D) › Desempenho › Desempenho em voo**, ou o botão das subabas de
 Aeronave 3D) que parte da polar 3D da última análise completa da mesma
 geometria (roda uma se não houver) e calcula:
 
 | subaba | o que sai | como |
 |---|---|---|
 | **Peso e balanceamento** | CG vazio, com 25/50/75 % da carga e carregado; margem estática em cada um; limites traseiro (margem mínima) e dianteiro (rotação); Ixx, Iyy, Izz | planilha de massas (item, massa, x, z, carga útil); inércias medidas ou pelos raios de giração de Roskam |
-| **Desempenho e V-n** | empuxo e potência requeridos × disponíveis; Vs, Vmin, Vmax, V(L/D)max, V de mínima potência, Vx, Vy; razão e ângulo de subida; teto de serviço e absoluto; curva (n, raio, taxa) limitada por estol, estrutura ou empuxo; pouso (aproximação, toque, corrida) | polar 3D em CL; propulsão e missão da Decolagem |
+| **Desempenho em voo** (e Cargas › Diagrama V-n) | empuxo e potência requeridos × disponíveis; Vs, Vmin, Vmax, V(L/D)max, V de mínima potência, Vx, Vy; razão e ângulo de subida; teto de serviço e absoluto; curva (n, raio, taxa) limitada por estol, estrutura ou empuxo; pouso (aproximação, toque, corrida) | polar 3D em CL; propulsão e missão da Decolagem |
 | (V-n) | Vs1, VA, VC, VD; manobra positiva e negativa; rajadas de Pratt em VC e VD; n de projeto | FAR 23.333 a 23.341 (rajadas editáveis: as de 15,24 e 7,62 m/s são de avião tripulado) |
 | **Estabilidade dinâmica** | período curto, fugoide, dutch roll, espiral e rolamento: ωn, ζ, período, constante de tempo, tempo para dobrar; respostas livres | matrizes de estado de Nelson; CLα, Cmα, CLq, Cmq do VLM (q̂), Cmα̇ pela cauda com o dε/dα do VLM, derivadas laterais do módulo lateral, amortecimento da hélice dT/dV; critérios MIL-F-8785C classe I nível 1 como referência |
 | **Controle** | aceleração angular de rotação em torno do trem principal (CG carregado e vazio), menor V de rotação, limite dianteiro do CG; tempo para 30° de inclinação na aproximação e no cruzeiro; leme no vento de través e vento máximo; deflexão de trimagem do profundor no envelope | VLM em efeito solo com o profundor no curso máximo; momentos de sustentação, arrasto, peso e tração no trem |

@@ -1667,7 +1667,7 @@ class HingeConfig:
 
     Attributes:
         speed_ms: Velocidade de dimensionamento [m/s]; zero usa VD da aba
-            Desempenho e V-n (ou 1,25 × a de referência).
+            Desempenho em voo (ou 1,25 × a de referência).
         alpha_min_deg, alpha_max_deg: Faixa de ângulo de ataque varrida.
         viscous_factor: Fator sobre o Ch do VLM (potencial). 1 é conservador;
             medições em perfis finos a baixo Reynolds ficam em 0,6–0,9.
@@ -1763,7 +1763,7 @@ class MassItemConfig:
 @dataclass
 class FlightConfig:
     """Desempenho em voo, diagrama V-n, estabilidade dinâmica, controle e
-    peso e balanceamento (Missão › Desempenho e as subabas de Aeronave 3D).
+    peso e balanceamento (Aeronave 3D › Desempenho e as subabas que dependem dela).
 
     Attributes:
         items: Planilha de massas. Vazia usa a massa vazia da aeronave no CG

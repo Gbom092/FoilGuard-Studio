@@ -147,7 +147,8 @@ class MainWindow(tk.Tk):
     def _build_layout(self) -> None:
         """Abas em dois níveis, agrupadas pela etapa do projeto, e barras de estado."""
         from gui.aircraft3d_tabs import (
-            GeometryPage, SettingsPage, TailWakeTab, WingletTab, structure_rows, takeoff_rows,
+            GeometryPage, SettingsPage, TailWakeTab, WingletTab, static_rows, structure_rows, takeoff_rows,
+            vn_rows,
         )
         from gui.flight_tabs import FlightTab, ctrl_rows, dyn_rows, flight_figures, wb_rows
         from gui.home import HomePage
@@ -163,18 +164,29 @@ class MainWindow(tk.Tk):
         self.notebook = notebook
         notebook.grid(row=2, column=0, sticky="nsew")
         self._locations = {}
+        self._chains = {}
 
         def group(title):
             frame = ttk.Frame(notebook)
             notebook.add(frame, text=f"  {title}  ")
             sub = ttk.Notebook(frame)
             sub.pack(fill="both", expand=True)
+            self._chains[id(sub)] = [(notebook, frame)]
+            return frame, sub
+
+        def area(parent_nb, title):
+            """Terceiro nível: uma área (Aerodinâmica, Estabilidade…) dentro de um grupo."""
+            frame = ttk.Frame(parent_nb)
+            parent_nb.add(frame, text=f"  {title}  ")
+            sub = ttk.Notebook(frame)
+            sub.pack(fill="both", expand=True)
+            self._chains[id(sub)] = self._chains[id(parent_nb)] + [(parent_nb, frame)]
             return frame, sub
 
         def add(sub, frame, attr, widget, text):
             setattr(self, attr, widget)
             sub.add(widget, text=f"  {text}  ")
-            self._locations[attr] = (frame, sub, widget)
+            self._locations[attr] = self._chains[id(sub)] + [(sub, widget)]
 
         steps = [
             ("1 · Perfil (2D)", "Escolha e refino do perfil com o XFOIL.",
@@ -182,16 +194,20 @@ class MainWindow(tk.Tk):
               ("Sensibilidade construtiva", "sensitivity_tab"), ("Escoamento 2D", "flow_tab")]),
             ("2 · Pré-dimensionamento", "Dimensões iniciais da aeronave com o perfil escolhido.",
              [("Pré-dimensionamento", "design_tab")]),
-            ("3 · Aeronave (3D)", "Geometria da aeronave e as análises que a usam.",
-             [("Geometria", "geometry_page"), ("Peso e balanceamento", "wb_page"),
-              ("Polar e estabilidade", "aircraft_tab"), ("Polar de arrasto", "drag_tab"),
-              ("Estol", "stall_tab"), ("Esteira × profundor", "tail_wake_tab"),
-              ("Hélice (esteira)", "slipstream_tab"), ("Winglet / endplate", "winglet_tab"),
-              ("Estabilidade dinâmica", "dynamics_page"), ("Controle", "control_page"),
-              ("Charneira e servos", "hinge_tab"), ("Estrutura", "structure_page")]),
-            ("4 · Missão", "Decolagem, carga útil, desempenho em voo e diagrama V-n.",
-             [("Decolagem", "takeoff_page"), ("Carga útil", "mission_tab"),
-              ("Desempenho e V-n", "flight_tab")]),
+            ("3 · Aeronave (3D)", "Geometria da aeronave e as análises que a usam, por área.",
+             [("Geometria", [("Geometria", "geometry_page")]),
+              ("Aerodinâmica", [("Polar e estabilidade", "aircraft_tab"), ("Polar de arrasto", "drag_tab"),
+                                ("Estol", "stall_tab"), ("Hélice (esteira)", "slipstream_tab"),
+                                ("Winglet / endplate", "winglet_tab")]),
+              ("Estabilidade", [("Estabilidade estática", "static_page"),
+                                ("Esteira × profundor", "tail_wake_tab"),
+                                ("Estabilidade dinâmica", "dynamics_page")]),
+              ("Controle", [("Autoridade de controle", "control_page"), ("Charneira e servos", "hinge_tab")]),
+              ("Desempenho", [("Desempenho em voo", "flight_tab")]),
+              ("Cargas", [("Peso e balanceamento", "wb_page"), ("Diagrama V-n", "vn_page")]),
+              ("Estruturas", [("Estrutura", "structure_page")])]),
+            ("4 · Missão", "Decolagem e carga útil.",
+             [("Decolagem", "takeoff_page"), ("Carga útil", "mission_tab")]),
             ("5 · Validação", "CFD RANS para conferir o perfil.",
              [("CFD (OpenFOAM)", "openfoam_tab")]),
         ]
@@ -201,7 +217,7 @@ class MainWindow(tk.Tk):
         self.home = HomePage(home_frame, self, steps, self.goto)
         self.home.pack(fill="both", expand=True)
         self.project_panel = self.home.project_panel
-        self._locations["home"] = (home_frame, None, None)
+        self._locations["home"] = [(notebook, home_frame)]
 
         frame, sub = group("1 · Perfil (2D)")
         add(sub, frame, "selection_tab", SelectionTab(sub, self), "Seleção (TOPSIS)")
@@ -214,48 +230,67 @@ class MainWindow(tk.Tk):
 
         frame3, sub3 = group("3 · Aeronave (3D)")
         frame4, sub4 = group("4 · Missão")
-        geometry = GeometryPage(sub3, self)
+        areas = {name: area(sub3, name) for name in
+                 ("Geometria", "Aerodinâmica", "Estabilidade", "Controle", "Desempenho", "Cargas", "Estruturas")}
+        geo_f, geo = areas["Geometria"]
+        aero_f, aero = areas["Aerodinâmica"]
+        stab_f, stab = areas["Estabilidade"]
+        ctrl_f, ctrl = areas["Controle"]
+        perf_f, perf = areas["Desempenho"]
+        load_f, load = areas["Cargas"]
+        struct_f, struct = areas["Estruturas"]
+        geometry = GeometryPage(geo, self)
         structure = SettingsPage(
-            sub3, self, "Estrutura: cargas, longarina e massa",
-            "Estes parâmetros entram na análise completa da aeronave (Polar e estabilidade). "
+            struct, self, "Estrutura: cargas, longarina e massa",
+            "Estes parâmetros entram na análise completa da aeronave (Aerodinâmica › Polar e estabilidade). "
             "O resultado da última análise aparece abaixo e no relatório.", structure_rows)
         takeoff = SettingsPage(
             sub4, self, "Decolagem: pista, atmosfera e propulsão",
             "Estes parâmetros entram na análise completa da aeronave (Polar e estabilidade, com "
             "'carga útil' marcada) e são os mesmos da subaba Carga útil.", takeoff_rows)
-        aircraft = AircraftTab(sub3, self, geometry_parent=geometry.inner,
+        aircraft = AircraftTab(aero, self, geometry_parent=geometry.inner,
                                structure_parent=structure.inner, takeoff_parent=takeoff.inner)
-        flight_note = ("Calculado pela análise de voo (Missão › Desempenho e V-n), que usa a polar 3D da "
-                       "análise completa. O botão roda a análise de voo.")
+        flight_note = ("Calculado pela análise de voo (Aeronave (3D) › Desempenho › Desempenho em voo), que usa "
+                       "a polar 3D da análise completa. O botão roda a análise de voo.")
         run_flight = "▶  Rodar a análise de voo"
-        wb_page = SettingsPage(sub3, self, "Peso e balanceamento", flight_note, wb_rows, source="flight_tab",
+        wb_page = SettingsPage(load, self, "Peso e balanceamento", flight_note, wb_rows, source="flight_tab",
                                figures=lambda r: flight_figures(r, "peso"), run_label=run_flight)
-        dyn_page = SettingsPage(sub3, self, "Estabilidade dinâmica", flight_note + (
+        vn_page = SettingsPage(load, self, "Diagrama V-n", flight_note + (
+            " Envelope de manobra e de rajada (FAR 23, rajadas de Pratt); os fatores de carga e as rajadas se "
+            "ajustam em Desempenho › Desempenho em voo."), vn_rows, source="flight_tab",
+            figures=lambda r: flight_figures(r, "vn"), run_label=run_flight)
+        static_page = SettingsPage(stab, self, "Estabilidade estática", (
+            "Calculado pela análise completa (Aerodinâmica › Polar e estabilidade): margem estática, ponto "
+            "neutro, equilíbrio e derivadas látero-direcionais."), static_rows)
+        dyn_page = SettingsPage(stab, self, "Estabilidade dinâmica", flight_note + (
             " Modos: período curto, fugoide, dutch roll, espiral e rolamento, com os critérios da MIL-F-8785C "
             "como referência."), dyn_rows, source="flight_tab",
             figures=lambda r: flight_figures(r, "dinamica"), run_label=run_flight)
         ttk.Label(dyn_page.inner, wraplength=560, justify="left", text=(
-            "As derivadas vêm do VLM da Geometria no CG carregado; as inércias, da página Peso e "
-            "balanceamento; a velocidade, do cruzeiro de Missão › Desempenho e V-n.")).pack(anchor="w", padx=8)
-        ctrl_page = SettingsPage(sub3, self, "Autoridade de controle", flight_note, ctrl_rows, source="flight_tab",
+            "As derivadas vêm do VLM da Geometria no CG carregado; as inércias, da página Cargas › Peso e "
+            "balanceamento; a velocidade, do cruzeiro de Desempenho em voo.")).pack(anchor="w", padx=8)
+        ctrl_page = SettingsPage(ctrl, self, "Autoridade de controle", flight_note, ctrl_rows, source="flight_tab",
                                  figures=lambda r: flight_figures(r, "controle"), run_label=run_flight)
-        flight = FlightTab(sub4, self, wb_parent=wb_page.inner, ctrl_parent=ctrl_page.inner)
-        add(sub3, frame3, "geometry_page", geometry, "Geometria")
-        add(sub3, frame3, "wb_page", wb_page, "Peso e balanceamento")
-        add(sub3, frame3, "aircraft_tab", aircraft, "Polar e estabilidade")
-        add(sub3, frame3, "drag_tab", DragPolarTab(sub3, self), "Polar de arrasto")
-        add(sub3, frame3, "stall_tab", StallTab(sub3, self), "Estol")
-        add(sub3, frame3, "tail_wake_tab", TailWakeTab(sub3, self), "Esteira × profundor")
-        add(sub3, frame3, "slipstream_tab", SlipstreamTab(sub3, self), "Hélice (esteira)")
-        add(sub3, frame3, "winglet_tab", WingletTab(sub3, self), "Winglet / endplate")
-        add(sub3, frame3, "dynamics_page", dyn_page, "Estabilidade dinâmica")
-        add(sub3, frame3, "control_page", ctrl_page, "Controle")
-        add(sub3, frame3, "hinge_tab", HingeTab(sub3, self), "Charneira e servos")
-        add(sub3, frame3, "structure_page", structure, "Estrutura")
+        flight = FlightTab(perf, self, wb_parent=wb_page.inner, ctrl_parent=ctrl_page.inner)
+
+        add(geo, geo_f, "geometry_page", geometry, "Geometria")
+        add(aero, aero_f, "aircraft_tab", aircraft, "Polar e estabilidade")
+        add(aero, aero_f, "drag_tab", DragPolarTab(aero, self), "Polar de arrasto")
+        add(aero, aero_f, "stall_tab", StallTab(aero, self), "Estol")
+        add(aero, aero_f, "slipstream_tab", SlipstreamTab(aero, self), "Hélice (esteira)")
+        add(aero, aero_f, "winglet_tab", WingletTab(aero, self), "Winglet / endplate")
+        add(stab, stab_f, "static_page", static_page, "Estabilidade estática")
+        add(stab, stab_f, "tail_wake_tab", TailWakeTab(stab, self), "Esteira × profundor")
+        add(stab, stab_f, "dynamics_page", dyn_page, "Estabilidade dinâmica")
+        add(ctrl, ctrl_f, "control_page", ctrl_page, "Autoridade de controle")
+        add(ctrl, ctrl_f, "hinge_tab", HingeTab(ctrl, self), "Charneira e servos")
+        add(perf, perf_f, "flight_tab", flight, "Desempenho em voo")
+        add(load, load_f, "wb_page", wb_page, "Peso e balanceamento")
+        add(load, load_f, "vn_page", vn_page, "Diagrama V-n")
+        add(struct, struct_f, "structure_page", structure, "Estrutura")
 
         add(sub4, frame4, "takeoff_page", takeoff, "Decolagem")
         add(sub4, frame4, "mission_tab", MissionTab(sub4, self), "Carga útil")
-        add(sub4, frame4, "flight_tab", flight, "Desempenho e V-n")
 
         frame, sub = group("5 · Validação")
         add(sub, frame, "openfoam_tab", OpenFoamTab(sub, self), "CFD (OpenFOAM)")
@@ -312,24 +347,21 @@ class MainWindow(tk.Tk):
                                      "secoes/ para incluir com \\input no relatório da equipe.")
 
     def goto(self, attr: str) -> None:
-        """Abre o grupo e a subaba de ``attr`` (ex.: ``"aircraft_tab"``)."""
-        frame, sub, widget = self._locations[attr]
-        self.notebook.select(frame)
-        if sub is not None:
-            sub.select(widget)
+        """Abre o grupo, a área e a subaba de ``attr`` (ex.: ``"aircraft_tab"``)."""
+        for nb, child in self._locations[attr]:
+            nb.select(child)
 
     def show_project(self) -> None:
         """Abre a tela de início, onde ficam os parâmetros do projeto."""
         self.goto("home")
 
     def _current_tab(self) -> Any:
-        try:
-            frame = self.nametowidget(self.notebook.select())
-        except (KeyError, tk.TclError):
-            return None
-        for f, sub, widget in self._locations.values():
-            if f is frame and sub is not None and str(sub.select()) == str(widget):
-                return widget
+        for chain in self._locations.values():
+            try:
+                if len(chain) > 1 and all(str(nb.select()) == str(child) for nb, child in chain):
+                    return chain[-1][1]
+            except tk.TclError:
+                continue
         return None
 
     def _refresh_context_bar(self) -> None:

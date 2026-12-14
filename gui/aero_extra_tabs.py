@@ -385,7 +385,7 @@ class HingeTab(_ResultsMixin, BaseTab):
         box = ttk.LabelFrame(parent, text="Dimensionamento")
         box.pack(fill="x", padx=6, pady=6)
         self.speed = LabeledEntry(box, "Velocidade [m/s] (0 = VD)", 0.0, "float",
-                                  tooltip="VD = (VD/VC) × V de cruzeiro, da aba Desempenho e V-n.")
+                                  tooltip="VD = (VD/VC) × V de cruzeiro, de Desempenho › Desempenho em voo.")
         self.a0 = LabeledEntry(box, "α mínimo [°]", -4.0, "float")
         self.a1 = LabeledEntry(box, "α máximo [°]", 14.0, "float")
         self.visc = LabeledEntry(box, "Fator viscoso sobre o Ch", 1.0, "float",

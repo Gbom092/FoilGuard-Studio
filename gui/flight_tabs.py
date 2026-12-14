@@ -1,6 +1,6 @@
 """Desempenho em voo, V-n, peso e balanceamento, dinâmica e controle (GUI).
 
-:class:`FlightTab` roda a análise (Missão › Desempenho e V-n) e é dona dos
+:class:`FlightTab` roda a análise (Aeronave (3D) › Desempenho › Desempenho em voo) e é dona dos
 campos; os formulários de peso e balanceamento e de controle são montados
 nas páginas da Aeronave (3D), como a estrutura e a decolagem.
 """
@@ -41,8 +41,8 @@ class FlightTab(BaseTab):
         ttk.Label(parent, text=(
             "Usa a aeronave da Geometria, a polar 3D da última análise completa (roda uma se não houver da "
             "mesma geometria), a propulsão e a missão (altitude, vento) de Missão › Decolagem e a planilha de "
-            "massas de Aeronave (3D) › Peso e balanceamento. Calcula também a estabilidade dinâmica e a "
-            "autoridade de controle, que aparecem nas subabas de Aeronave (3D)."),
+            "massas de Cargas › Peso e balanceamento. Calcula também o diagrama V-n, a estabilidade dinâmica e a "
+            "autoridade de controle, que aparecem nas áreas Cargas, Estabilidade e Controle."),
             foreground="#666666", wraplength=470, justify="left").pack(anchor="w", padx=8, pady=4)
         box = ttk.LabelFrame(parent, text="Condição")
         box.pack(fill="x", padx=6, pady=6)
@@ -287,6 +287,7 @@ class FlightTab(BaseTab):
 
 FIGURE_GROUPS = {
     "desempenho": ("desempenho_empuxo_potencia", "desempenho_subida_teto_curva", "diagrama_vn"),
+    "vn": ("diagrama_vn",),
     "peso": ("peso_balanceamento",),
     "dinamica": ("dinamica_modos",),
     "controle": ("controle_rotacao_trimagem",),

@@ -564,3 +564,39 @@ def show_winglet_results(owner, result) -> None:
     ttk.Label(bar, text="Aplicar substitui um winglet aplicado antes.", foreground="#666666").pack(
         side="left", padx=6)
 
+
+
+def static_rows(result) -> List[tuple]:
+    """Estabilidade estática da última análise completa."""
+    polar = getattr(result, "polar", None)
+    if polar is None:
+        return []
+    rows = [("Margem estática [% CMA]", f"{100 * polar.static_margin:.1f}"),
+            ("Ponto neutro x [m]", f"{polar.neutral_point:.4f}"),
+            ("α de equilíbrio [°]", f"{polar.trim_alpha:.2f}"),
+            ("CL de equilíbrio", f"{polar.trim_cl:.3f}")]
+    pts = [p for p in polar.points if not p.stalled]
+    if len(pts) >= 2:
+        import numpy as np
+
+        cma = float(np.polyfit([p.alpha for p in pts], [p.cm_neutral if p.cm_neutral == p.cm_neutral else p.cm
+                                                         for p in pts], 1)[0])
+        rows.append(("Cmα [/°] (comando fixo)", f"{cma:+.4f}"))
+    lat = getattr(result, "lateral", None)
+    if lat is not None:
+        rows += [("Cnβ [/rad] (positivo = estável)", f"{lat.cn_beta:+.4f}"),
+                 ("Clβ [/rad] (negativo = estável)", f"{lat.cl_beta:+.4f}"),
+                 ("Cyβ [/rad]", f"{lat.cy_beta:+.4f}")]
+        rows += [("atenção", w[:80]) for w in lat.warnings()]
+    return rows
+
+
+def vn_rows(result) -> List[tuple]:
+    """Diagrama V-n da última análise de voo."""
+    perf = getattr(result, "performance", None)
+    vn = getattr(perf, "vn", None)
+    if vn is None:
+        return []
+    rows = [(r["ponto"], f"V {r['V_ms']:.1f} m/s · n {r['n']:+.2f}") for r in vn.corner_rows()]
+    rows += [("n de projeto positivo", f"{vn.n_design_pos:.2f}"), ("n de projeto negativo", f"{vn.n_design_neg:.2f}")]
+    return rows

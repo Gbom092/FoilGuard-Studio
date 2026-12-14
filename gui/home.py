@@ -138,13 +138,22 @@ class HomePage(ttk.Frame):
             flow.columnconfigure(0, weight=1)
             ttk.Label(card, text=text, wraplength=600, justify="left", foreground="#555555").grid(
                 row=0, column=0, columnspan=3, sticky="w", padx=8, pady=(2, 4))
-            for j, (label, attr) in enumerate(items):
-                cell = ttk.Frame(card)
-                cell.grid(row=1 + j // 3, column=j % 3, sticky="w", padx=6, pady=2)
-                ttk.Button(cell, text=label, width=24, command=lambda a=attr: self.goto(a)).pack(anchor="w")
-                var = tk.StringVar(value="")
-                ttk.Label(cell, textvariable=var, foreground="#2E6B30", font=("", 8)).pack(anchor="w")
-                self._status_vars.append((var, attr))
+            nested = bool(items) and isinstance(items[0][1], (list, tuple))
+            groups = items if nested else [("", items)]
+            row = 1
+            for area_name, entries in groups:
+                if area_name:
+                    ttk.Label(card, text=area_name, font=("", 9, "bold")).grid(
+                        row=row, column=0, columnspan=3, sticky="w", padx=8, pady=(4, 0))
+                    row += 1
+                for j, (label, attr) in enumerate(entries):
+                    cell = ttk.Frame(card)
+                    cell.grid(row=row + j // 3, column=j % 3, sticky="w", padx=6, pady=2)
+                    ttk.Button(cell, text=label, width=24, command=lambda a=attr: self.goto(a)).pack(anchor="w")
+                    var = tk.StringVar(value="")
+                    ttk.Label(cell, textvariable=var, foreground="#2E6B30", font=("", 8)).pack(anchor="w")
+                    self._status_vars.append((var, attr))
+                row += (len(entries) + 2) // 3
 
         right_scroll = ScrollableFrame(self)
         right_scroll.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=10, pady=12)
@@ -159,10 +168,11 @@ class HomePage(ttk.Frame):
             "Otimização.\n"
             "3. No Pré-dimensionamento, importe o perfil escolhido e gere as dimensões iniciais; "
             "o botão de envio leva a aeronave para Aeronave (3D) › Geometria.\n"
-            "4. Em Aeronave (3D), ajuste a geometria e rode Polar e estabilidade; depois Estol, "
-            "Esteira × profundor e Winglet.\n"
-            "5. Em Missão, decolagem, carga útil e Desempenho e V-n (que também calcula peso e "
-            "balanceamento, estabilidade dinâmica e controle); em Validação, o CFD.\n"
+            "4. Em Aeronave (3D), as subabas estão por área: ajuste a Geometria e rode "
+            "Aerodinâmica › Polar e estabilidade (a análise completa); as demais partem dela. "
+            "Desempenho › Desempenho em voo calcula também peso e balanceamento, V-n, estabilidade "
+            "dinâmica e autoridade de controle.\n"
+            "5. Em Missão, decolagem e carga útil; em Validação, o CFD.\n"
             "6. Arquivo › Exportar relatório LaTeX junta tudo o que foi calculado.\n"
             "A barra no topo mostra sempre a aeronave e a pasta de perfis em uso."
         )).pack(anchor="w", padx=8, pady=6)
