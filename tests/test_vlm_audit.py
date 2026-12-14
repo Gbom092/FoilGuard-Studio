@@ -75,9 +75,63 @@ def test_sustentacao_nao_linear_satura_no_clmax():
     cl_nl = np.array([p.cl for p in nl.points])
     # A curva não linear curva para baixo e fica abaixo da linear no fim.
     assert cl_nl[-1] < cl_lin[-1] - 0.2
-    assert np.all(np.diff(cl_nl) > -1e-6)
+    # Com o pós-estol de Viterna a curva tem pico e cai depois dele.
+    peak = int(np.argmax(cl_nl))
+    assert 0 < peak < len(cl_nl) - 1
+    assert np.all(np.diff(cl_nl[:peak + 1]) > -1e-6)
+    assert cl_nl[-1] < cl_nl[peak] - 0.02
     # Cada faixa com polar respeita o clmax dela.
     for strip in nl.points[-1].strips:
         if math.isfinite(strip.cl_max):
             assert strip.cl <= strip.cl_max + 1e-3
     assert math.isfinite(nl.stall_alpha)
+
+
+def test_patamar_mantem_curva_monotona():
+    ac = example_aircraft("NACA4412")
+    nl = AircraftAnalyzer(ac, _bank(), Analysis3DConfig(alpha_min=0, alpha_max=18, alpha_step=2,
+                                                        nonlinear_lift=True, post_stall="patamar")).run()
+    cl_nl = np.array([p.cl for p in nl.points])
+    assert np.all(np.diff(cl_nl) > -1e-6)
+
+
+def test_viterna_continua_e_cai():
+    p = _bank().data["NACA4412"].polars[0]
+    p.cd_max = 1.11 + 0.018 * 8.0
+    a_end = float(p.alpha[-1])
+    before = p.cl_at_alpha(a_end - 1e-3)
+    after = p.cl_at_alpha(a_end + 1e-3)
+    assert abs(after - before) < 5e-3
+    far = [p.cl_at_alpha(a) for a in (a_end + 10, a_end + 25, 45.0)]
+    assert far[0] < before and far[-1] < far[0] + 0.3
+    assert 0.6 < p.cl_at_alpha(45.0) < 1.4
+    assert p.cd_at_alpha(60.0) > 0.8
+
+
+def test_malha_aumenta_corda_antes_de_cortar_faixas(caplog):
+    from aircraft.mesh import _limited_span_panels, MAX_PANEL_ASPECT
+    wing = example_aircraft("NACA4412").wing
+    wing.n_span, wing.n_chord = 60, 4
+    with caplog.at_level("WARNING"):
+        n_span, n_chord = _limited_span_panels(wing)
+    assert n_span == 60 and n_chord > 4
+    assert not any("Usando" in r.message for r in caplog.records)
+    chord = float(np.mean([s.chord for s in wing.sections]))
+    narrow = float(np.min(np.diff(wing.span_stations(60))))
+    assert chord / n_chord / narrow <= MAX_PANEL_ASPECT + 1e-9
+
+
+def test_numba_igual_ao_numpy():
+    from aircraft import vlm
+    from aircraft.mesh import build_mesh
+    from aircraft.vlm_kernels import HAS_NUMBA, horseshoe_velocity_fast
+    if not HAS_NUMBA:
+        import pytest
+        pytest.skip("numba ausente")
+    m = build_mesh(example_aircraft("NACA4412"))
+    u = np.array([math.cos(0.2), 0.0, math.sin(0.2)])
+    for core in (0.0, 1e-3):
+        for trails in ((m.trail_a, m.trail_b), (None, None)):
+            a = vlm._horseshoe_velocity_numpy(m.control, m.vortex_a, m.vortex_b, u, core, *trails)
+            b = horseshoe_velocity_fast(m.control, m.vortex_a, m.vortex_b, u, core, *trails)
+            assert np.allclose(a, b, rtol=1e-10, atol=1e-12 * np.max(np.abs(a)))

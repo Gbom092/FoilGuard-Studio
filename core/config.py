@@ -1325,6 +1325,10 @@ class Analysis3DConfig:
     #: estol e o CLmax da asa com o estol se espalhando; desligado, o VLM é
     #: linear como o VLM2 do XFLR5.
     nonlinear_lift: bool = True
+    #: Pós-estol das seções na sustentação não linear: ``viterna`` estende a
+    #: polar do XFOIL além do clmax (Viterna e Corrigan), e a sustentação da
+    #: seção cai depois do estol; ``patamar`` mantém o clmax (otimista).
+    post_stall: str = "viterna"
     trim_control: str = ""
     beta_max_deg: float = 15.0
     beta_step_deg: float = 2.5
@@ -1351,6 +1355,8 @@ class Analysis3DConfig:
             raise ConfigError("analysis3d.stall_margin fora de [0, 0.5).")
         if self.elevator_max <= self.elevator_min:
             raise ConfigError("analysis3d.elevator_max deve ser maior que elevator_min.")
+        if self.post_stall not in ("viterna", "patamar"):
+            raise ConfigError("analysis3d.post_stall deve ser 'viterna' ou 'patamar'.")
         if self.beta_max_deg < 0:
             raise ConfigError("analysis3d.beta_max_deg não pode ser negativo.")
         if self.beta_max_deg > 45:
@@ -1546,6 +1552,146 @@ class WingletConfig:
 
 
 @dataclass
+class SlipstreamConfig:
+    """Esteira da hélice sobre a aeronave (disco atuador).
+
+    Attributes:
+        enabled: Inclui a esteira na polar 3D (Polar e estabilidade e tudo
+            que a usa).
+        x_m, y_m, z_m: Centro do disco [m] (x negativo = à frente do bordo
+            de ataque da raiz, na origem da aeronave).
+        diameter_m: Diâmetro [m]; zero usa o da hélice do modelo elétrico.
+        thrust_n: Tração por hélice [N] na velocidade da análise; zero usa o
+            modelo de propulsão.
+        speed_ms: Velocidade da condição analisada na aba da hélice [m/s]; a
+            polar usa a velocidade de referência da análise 3D.
+        rpm: Rotação [rpm] para o swirl; zero usa o modelo elétrico, se houver.
+        rotation: ``horário`` ou ``anti-horário``, visto de trás.
+        swirl: Considera a rotação da esteira.
+        count: 1 (hélice única) ou 2 (bimotor espelhado em y).
+        counter_rotating: No bimotor, hélices girando em sentidos opostos.
+    """
+
+    enabled: bool = False
+    x_m: float = -0.20
+    y_m: float = 0.0
+    z_m: float = 0.0
+    diameter_m: float = 0.0
+    thrust_n: float = 0.0
+    speed_ms: float = 10.0
+    rpm: float = 0.0
+    rotation: str = "horário"
+    swirl: bool = True
+    count: int = 1
+    counter_rotating: bool = False
+
+    def validate(self) -> None:
+        if self.rotation not in ("horário", "anti-horário"):
+            raise ConfigError("slipstream.rotation deve ser 'horário' ou 'anti-horário'.")
+        if self.count not in (1, 2):
+            raise ConfigError("slipstream.count deve ser 1 ou 2.")
+        if self.diameter_m < 0 or self.thrust_n < 0 or self.rpm < 0:
+            raise ConfigError("slipstream: diâmetro, tração e rpm não podem ser negativos.")
+        if self.speed_ms <= 0:
+            raise ConfigError("slipstream.speed_ms deve ser positivo.")
+
+
+@dataclass
+class DragItemConfig:
+    """Um componente do arrasto parasita.
+
+    ``kind``: ``roda`` (a = diâmetro, b = largura), ``perna`` (trem: a =
+    comprimento, b = espessura frontal), ``cilindro`` (a = comprimento, b =
+    diâmetro, eixo perpendicular ao escoamento), ``carenagem`` (a = comprimento,
+    b = diâmetro, corpo alinhado), ``placa`` (a × b frontal) ou ``livre``
+    (``cd_area`` em m² direto). ``cd`` > 0 substitui o coeficiente típico.
+    """
+
+    name: str = "item"
+    kind: str = "livre"
+    a_m: float = 0.0
+    b_m: float = 0.0
+    count: int = 1
+    cd: float = 0.0
+    cd_area_m2: float = 0.0
+
+
+@dataclass
+class DragConfig:
+    """Arrasto parasita por componentes (build-up).
+
+    Attributes:
+        enabled: Usa o build-up no lugar do arrasto parasita da fuselagem
+            (``skin_friction`` + ``extra_cd0``) na polar 3D.
+        transition: Fração laminar do comprimento da fuselagem (0 = toda
+            turbulenta).
+        roughness_um: Rugosidade equivalente da superfície [µm] (Raymer:
+            tinta lisa 10, compensado/entelado 20–30).
+        fuselage_interference: Fator de interferência da fuselagem (Q).
+        interference_pct: Interferência e frestas sobre a soma [%].
+        protuberance_pct: Protuberâncias não listadas (chifres, pushrods,
+            parafusos) sobre a soma [%].
+        items: Componentes (trem, rodas, motor, etc.).
+    """
+
+    enabled: bool = False
+    transition: float = 0.1
+    roughness_um: float = 20.0
+    fuselage_interference: float = 1.0
+    interference_pct: float = 5.0
+    protuberance_pct: float = 5.0
+    items: List[DragItemConfig] = field(default_factory=lambda: [
+        DragItemConfig("roda do trem principal", "roda", 0.065, 0.025, 2),
+        DragItemConfig("perna do trem principal", "perna", 0.15, 0.004, 2),
+        DragItemConfig("bequilha", "roda", 0.045, 0.018, 1),
+        DragItemConfig("motor e spinner expostos", "livre", cd_area_m2=0.0006),
+    ])
+
+    def validate(self) -> None:
+        if not 0 <= self.transition <= 1:
+            raise ConfigError("drag.transition fora de [0, 1].")
+        if self.roughness_um < 0 or self.interference_pct < 0 or self.protuberance_pct < 0:
+            raise ConfigError("drag: rugosidade e porcentagens não podem ser negativas.")
+        if self.fuselage_interference <= 0:
+            raise ConfigError("drag.fuselage_interference deve ser positivo.")
+        kinds = ("roda", "perna", "cilindro", "carenagem", "placa", "livre")
+        for item in self.items:
+            kind = item["kind"] if isinstance(item, dict) else item.kind
+            if kind not in kinds:
+                raise ConfigError(f"drag.items: tipo '{kind}' inválido ({', '.join(kinds)}).")
+
+
+@dataclass
+class HingeConfig:
+    """Momento de charneira e torque de servo.
+
+    Attributes:
+        speed_ms: Velocidade de dimensionamento [m/s]; zero usa VD da aba
+            Desempenho e V-n (ou 1,25 × a de referência).
+        alpha_min_deg, alpha_max_deg: Faixa de ângulo de ataque varrida.
+        viscous_factor: Fator sobre o Ch do VLM (potencial). 1 é conservador;
+            medições em perfis finos a baixo Reynolds ficam em 0,6–0,9.
+        safety_factor: Fator de segurança do torque do servo.
+        linkage_ratio: Braço do servo / braço do horn (1 = iguais).
+    """
+
+    speed_ms: float = 0.0
+    alpha_min_deg: float = -4.0
+    alpha_max_deg: float = 14.0
+    viscous_factor: float = 1.0
+    safety_factor: float = 1.5
+    linkage_ratio: float = 1.0
+
+    def validate(self) -> None:
+        if self.alpha_max_deg <= self.alpha_min_deg:
+            raise ConfigError("hinge: alpha_max deve ser maior que alpha_min.")
+        if self.viscous_factor <= 0 or self.safety_factor <= 0 or self.linkage_ratio <= 0:
+            raise ConfigError("hinge: fatores devem ser positivos.")
+        if self.speed_ms < 0:
+            raise ConfigError("hinge.speed_ms não pode ser negativo.")
+
+
+@dataclass
 class StallConfig:
     """Progressão do estol pelo método da seção crítica (aba 9).
 
@@ -1596,6 +1742,109 @@ class StallConfig:
 
 
 @dataclass
+class MassItemConfig:
+    """Um item da planilha de massas.
+
+    Attributes:
+        name: Nome do item.
+        mass_kg: Massa [kg].
+        x_m: Posição longitudinal do CG do item, no eixo da aeronave [m].
+        z_m: Posição vertical [m].
+        payload: Faz parte da carga útil (entra só na condição carregada).
+    """
+
+    name: str = "item"
+    mass_kg: float = 0.0
+    x_m: float = 0.0
+    z_m: float = 0.0
+    payload: bool = False
+
+
+@dataclass
+class FlightConfig:
+    """Desempenho em voo, diagrama V-n, estabilidade dinâmica, controle e
+    peso e balanceamento (Missão › Desempenho e as subabas de Aeronave 3D).
+
+    Attributes:
+        items: Planilha de massas. Vazia usa a massa vazia da aeronave no CG
+            dela e a carga útil em ``payload_x_m``.
+        payload_kg: Carga útil da condição carregada [kg]. Zero usa a máxima
+            calculada na análise completa, quando houver.
+        payload_x_m: Posição da carga útil quando ``items`` não a define [m].
+            Zero usa o CG da aeronave.
+        payload_z_m: Altura da carga útil [m].
+        inertia_kgm2: Ixx, Iyy, Izz [kg·m²]; zero estima pelos raios de giração.
+        gyration_radii: Raios de giração adimensionais (Rx, Ry, Rz) de Roskam:
+            Ixx = m (b·Rx/2)², Iyy = m (L·Ry/2)², Izz = m ((b+L)/2·Rz/2)².
+        fuselage_length_m: Comprimento total L para as inércias; zero estima
+            pela posição da cauda.
+        min_static_margin: Margem estática mínima (limite traseiro do CG).
+        cruise_speed_ms: Velocidade de cruzeiro (dinâmica, V-n); zero usa a de
+            máxima eficiência, no mínimo 1,3 Vs.
+        n_max: Fator de carga limite positivo.
+        n_min: Fator de carga limite negativo.
+        vd_factor: VD = fator × VC.
+        gust_vc_ms: Rajada de projeto em VC [m/s] (FAR 23: 15,24).
+        gust_vd_ms: Rajada de projeto em VD [m/s] (FAR 23: 7,62).
+        cl_min: CL mínimo (voo invertido); zero usa −0,6 CLmax.
+        ceiling_max_m: Maior altitude da busca de teto [m].
+        service_climb_ms: Razão de subida que define o teto de serviço [m/s].
+        landing_friction: Atrito na corrida de pouso (sem freio ≈ 0,05–0,1).
+        approach_factor: V de aproximação / Vs.
+        touchdown_factor: V de toque / Vs.
+        landing_obstacle_m: Obstáculo a livrar na aproximação [m].
+        main_gear_x_m: Posição x do contato do trem principal [m]; zero usa
+            o CG + 0,15 corda média.
+        thrust_line_z_m: Altura da linha de tração [m].
+        rotation_accel_deg_s2: Aceleração angular mínima na rotação [°/s²].
+        roll_time_30_s: Tempo máximo para inclinar 30° [s] (MIL-F-8785C
+            classe I, nível 1: 1,3 s).
+    """
+
+    items: List[MassItemConfig] = field(default_factory=list)
+    payload_kg: float = 0.0
+    payload_x_m: float = 0.0
+    payload_z_m: float = 0.0
+    inertia_kgm2: List[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    gyration_radii: List[float] = field(default_factory=lambda: [0.25, 0.38, 0.39])
+    fuselage_length_m: float = 0.0
+    min_static_margin: float = 0.05
+    cruise_speed_ms: float = 0.0
+    n_max: float = 2.5
+    n_min: float = -1.0
+    vd_factor: float = 1.25
+    gust_vc_ms: float = 15.24
+    gust_vd_ms: float = 7.62
+    cl_min: float = 0.0
+    ceiling_max_m: float = 4000.0
+    service_climb_ms: float = 0.5
+    landing_friction: float = 0.08
+    approach_factor: float = 1.3
+    touchdown_factor: float = 1.15
+    landing_obstacle_m: float = 0.0
+    main_gear_x_m: float = 0.0
+    thrust_line_z_m: float = 0.0
+    rotation_accel_deg_s2: float = 10.0
+    roll_time_30_s: float = 1.3
+
+    def validate(self) -> None:
+        if self.n_max <= 1.0 or self.n_min > 0:
+            raise ConfigError("flight: n_max deve ser > 1 e n_min ≤ 0.")
+        if self.vd_factor < 1.0:
+            raise ConfigError("flight.vd_factor deve ser ≥ 1.")
+        if len(self.inertia_kgm2) != 3 or len(self.gyration_radii) != 3:
+            raise ConfigError("flight: inércias e raios de giração têm três valores.")
+        if min(self.gyration_radii) <= 0:
+            raise ConfigError("flight.gyration_radii devem ser positivos.")
+        if self.approach_factor <= 1.0 or self.touchdown_factor <= 1.0:
+            raise ConfigError("flight: fatores de aproximação e toque devem ser > 1.")
+        for it in self.items:
+            get = it.get if isinstance(it, dict) else (lambda k, d=None, it=it: getattr(it, k, d))
+            if float(get("mass_kg", 0.0)) < 0:
+                raise ConfigError(f"flight.items: massa negativa em '{get('name', 'item')}'.")
+
+
+@dataclass
 class PerformanceConfig:
     """Configuração completa do módulo de desempenho de missão."""
 
@@ -1608,6 +1857,10 @@ class PerformanceConfig:
     )
     winglet: WingletConfig = field(default_factory=WingletConfig)
     stall: StallConfig = field(default_factory=StallConfig)
+    flight: FlightConfig = field(default_factory=FlightConfig)
+    slipstream: SlipstreamConfig = field(default_factory=SlipstreamConfig)
+    drag: DragConfig = field(default_factory=DragConfig)
+    hinge: HingeConfig = field(default_factory=HingeConfig)
     #: Arquivo YAML da aeronave usada pelo módulo 5.
     aircraft_file: str = "config/aeronave.yaml"
 
@@ -1619,6 +1872,10 @@ class PerformanceConfig:
         self.configuration_optimizer.validate()
         self.winglet.validate()
         self.stall.validate()
+        self.flight.validate()
+        self.slipstream.validate()
+        self.drag.validate()
+        self.hinge.validate()
 
 
 @dataclass
@@ -1905,6 +2162,14 @@ class FlowConfig:
     openfoam_model: str = "kOmegaSSTLM"
     openfoam_turbulence: float = 0.001
     openfoam_workdir: str = "outputs/openfoam"
+    #: URANS: ``off``, ``oscilantes``, ``listados`` ou ``todos``.
+    openfoam_urans_mode: str = "off"
+    openfoam_urans_alphas: List[float] = field(default_factory=list)
+    openfoam_urans_scheme: str = "backward"     # ou Euler
+    openfoam_urans_preset: str = "preciso"      # ou rápido (Courant 4, 3 correctors)
+    openfoam_urans_auto_stop: bool = True
+    openfoam_urans_dt: float = 0.005            # Δt máximo [c/U]
+    openfoam_urans_time: float = 15.0           # tempo máximo [c/U]
 
     def validate(self) -> None:
         if self.lbm_mesh not in ("uniforme", "rapida", "media", "fina"):
@@ -1917,6 +2182,14 @@ class FlowConfig:
             raise ConfigError("flow.lbm_sgs inválido.")
         if self.openfoam_launcher not in ("auto", "wsl", "native"):
             raise ConfigError("flow.openfoam_launcher deve ser auto, wsl ou native.")
+        if self.openfoam_urans_mode not in ("off", "oscilantes", "listados", "todos"):
+            raise ConfigError("flow.openfoam_urans_mode deve ser off, oscilantes, listados ou todos.")
+        if self.openfoam_urans_scheme not in ("backward", "Euler"):
+            raise ConfigError("flow.openfoam_urans_scheme deve ser backward ou Euler.")
+        if self.openfoam_urans_preset not in ("preciso", "rápido"):
+            raise ConfigError("flow.openfoam_urans_preset deve ser preciso ou rápido.")
+        if self.openfoam_urans_dt <= 0 or self.openfoam_urans_time <= 0:
+            raise ConfigError("flow.openfoam_urans_dt e openfoam_urans_time devem ser positivos.")
         if self.openfoam_model not in ("kOmegaSSTLM", "kOmegaSST"):
             raise ConfigError("flow.openfoam_model deve ser kOmegaSSTLM ou kOmegaSST.")
         if self.report_mode not in ("none", "panel", "panel_lbm"):
@@ -2047,6 +2320,8 @@ def _coerce(hint: Any, value: Any) -> Any:
         return {k: _from_plain(MetricSpec, v) for k, v in (value or {}).items()}
     if text.startswith("List[ObjectiveTerm]"):
         return [_from_plain(ObjectiveTerm, v) for v in (value or [])]
+    if text.startswith("List[DragItemConfig]"):
+        return [_from_plain(DragItemConfig, v) if isinstance(v, dict) else v for v in (value or [])]
     if text.startswith("List[AeroConstraint]"):
         return [_from_plain(AeroConstraint, v) for v in (value or [])]
 
@@ -2083,6 +2358,12 @@ for _klass in (
     ConfigurationOptimizerConfig,
     WingletConfig,
     StallConfig,
+    FlightConfig,
+    MassItemConfig,
+    SlipstreamConfig,
+    DragItemConfig,
+    DragConfig,
+    HingeConfig,
     AircraftConfig,
     PropulsionConfig,
     MissionConfig,

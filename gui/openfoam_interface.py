@@ -22,7 +22,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 from flow.openfoam import (
-    CaseSettings, MeshSettings, PolarPoint, check_openfoam, run_polar, save_polar,
+    URANS_PRESETS, CaseSettings, MeshSettings, PolarPoint, check_openfoam, run_polar, save_polar,
     stop_all_solvers, stop_orphans,
 )
 from gui.widgets import PADDING, LabeledEntry, ScrollableFrame
@@ -40,6 +40,11 @@ MESH_PRESETS = {
 
 class OpenFoamTab(ttk.Frame):
     """Polares RANS pelo OpenFOAM."""
+
+    URANS_MODES = {"off": "desligado", "oscilantes": "nos oscilantes",
+                   "listados": "nos ângulos listados", "todos": "em todos"}
+    URANS_SCHEMES = {"backward": "backward (2ª ordem)", "Euler": "Euler (1ª ordem)"}
+    URANS_PRESETS_LABELS = {"preciso": "preciso (Co ≤ 1)", "rápido": "rápido (Co ≤ 4)"}
 
     def __init__(self, master: tk.Misc, app: Any) -> None:
         super().__init__(master)
@@ -185,16 +190,54 @@ class OpenFoamTab(ttk.Frame):
         self.min_it = LabeledEntry(g, "Mínimo de iterações", 800, "int", width=6)
         for i, w in enumerate((self.tol_cl, self.tol_cd, self.tol_cm, self.window, self.min_it)):
             w.grid(row=5 + i, column=0, columnspan=2, sticky="w")
-        self.urans = tk.BooleanVar(value=False)
-        self._checkbox(g, "URANS nos ângulos oscilantes (demorado)", self.urans, 10,
-                    "Se o permanente oscilar (bolha que desprende, estol), roda o pimpleFoam a partir "
-                    "dele e usa a média da 2ª metade do tempo, com Courant ≤ 5 e o nº de Courant no "
-                    "relatório. Com y⁺ ≈ 1 o passo fica ~10⁻³ c/U: horas por ângulo. Use numa polar "
-                    "só com os ângulos perto do estol.")
-        self.dt = LabeledEntry(g, "Δt máx. URANS [c/U]", 0.005, width=7)
-        self.t_end = LabeledEntry(g, "Tempo URANS [c/U]", 15, width=7)
-        self.dt.grid(row=11, column=0, columnspan=2, sticky="w")
-        self.t_end.grid(row=12, column=0, columnspan=2, sticky="w")
+        # ------------------------------------------------------ URANS
+        ub = ttk.LabelFrame(p, text="Transiente (URANS, pimpleFoam)")
+        ub.pack(fill="x", padx=6, pady=6)
+        u = ttk.Frame(ub)
+        u.pack(fill="x")
+
+        def combo(row: int, label: str, var: tk.StringVar, values, tip: str) -> None:
+            ttk.Label(u, text=label).grid(row=row, column=0, sticky="w", padx=4)
+            cb = ttk.Combobox(u, textvariable=var, values=list(values), state="readonly", width=16)
+            cb.grid(row=row, column=1, sticky="w")
+            try:
+                from gui.widgets import _attach_tooltip
+                _attach_tooltip(cb, tip)
+            except Exception:  # noqa: BLE001
+                pass
+
+        self.urans_mode = tk.StringVar(value=self.URANS_MODES["off"])
+        combo(0, "Rodar URANS", self.urans_mode, self.URANS_MODES.values(),
+              "Parte da solução permanente de cada ângulo escolhido. 'Nos oscilantes': só onde o "
+              "permanente não estabilizou (bolha que desprende, estol). 'Nos ângulos listados': os "
+              "da caixa abaixo. 'Em todos': a polar inteira (horas por ângulo com y⁺ ≈ 1).")
+        self.urans_alphas = LabeledEntry(u, "Ângulos do URANS [°]", "", "str", width=16,
+                                         tooltip="Separados por vírgula ou espaço, ex.: 12 14 16. "
+                                                 "Só no modo 'nos ângulos listados'.")
+        self.urans_alphas.grid(row=1, column=0, columnspan=2, sticky="w")
+        self.urans_scheme = tk.StringVar(value=self.URANS_SCHEMES["backward"])
+        combo(2, "Esquema temporal", self.urans_scheme, self.URANS_SCHEMES.values(),
+              "backward: 2ª ordem no tempo, menos amortecimento numérico da oscilação; é o "
+              "recomendado. Euler: 1ª ordem, mais robusto, amortece amplitude e frequência.")
+        self.urans_preset = tk.StringVar(value=self.URANS_PRESETS_LABELS["preciso"])
+        combo(3, "Velocidade", self.urans_preset, self.URANS_PRESETS_LABELS.values(),
+              "Preciso: Courant ≤ 1 com 1 corrector externo (modo PISO). Rápido: Courant ≤ 4 com 3 "
+              "correctors externos e relaxação (PIMPLE); passos ~4× maiores, cada um ~2× mais caro.")
+        self.urans_auto = tk.BooleanVar(value=True)
+        chk = ttk.Checkbutton(u, text="Parar quando a média estabilizar", variable=self.urans_auto)
+        chk.grid(row=4, column=0, columnspan=2, sticky="w", padx=4)
+        try:
+            from gui.widgets import _attach_tooltip
+            _attach_tooltip(chk, "Janela = max(2 c/U, 3 períodos da oscilação). Para quando as "
+                                 "médias de CL (±0,005) e CD (±2 %) das duas últimas janelas "
+                                 "baterem, depois de 6 c/U; o resultado é a média dessas duas "
+                                 "janelas. Desligado: roda até o tempo total e usa a 2ª metade.")
+        except Exception:  # noqa: BLE001
+            pass
+        self.dt = LabeledEntry(u, "Δt máx. URANS [c/U]", 0.005, width=7)
+        self.t_end = LabeledEntry(u, "Tempo máx. URANS [c/U]", 15, width=7)
+        self.dt.grid(row=5, column=0, columnspan=2, sticky="w")
+        self.t_end.grid(row=6, column=0, columnspan=2, sticky="w")
 
         # ------------------------------------------------------ GCI e relatório
         box = ttk.LabelFrame(p, text="Estudo de malha e relatório")
@@ -330,9 +373,27 @@ class OpenFoamTab(ttk.Frame):
             residual_turbulence=float(self.res_t.get(1e-6)),
             stop_tol_cl=float(self.tol_cl.get(1.5)) / 100, stop_tol_cd=float(self.tol_cd.get(3.0)) / 100,
             stop_tol_cm=float(self.tol_cm.get(5.0)) / 100, average_window=int(self.window.get(400)),
-            min_iterations=int(self.min_it.get(800)), urans_on_oscillation=bool(self.urans.get()),
+            min_iterations=int(self.min_it.get(800)),
             procs=max(int(self.procs.get(1) or 1), 1),
-            urans_dt=float(self.dt.get(0.005)), urans_flow_throughs=float(self.t_end.get(15.0)))
+            urans_dt=float(self.dt.get(0.005)), urans_flow_throughs=float(self.t_end.get(15.0)),
+            urans_mode=self._key(self.URANS_MODES, self.urans_mode.get(), "off"),
+            urans_alphas=tuple(self._urans_alpha_list()),
+            urans_time_scheme=self._key(self.URANS_SCHEMES, self.urans_scheme.get(), "backward"),
+            urans_auto_stop=bool(self.urans_auto.get()),
+            **URANS_PRESETS[self._key(self.URANS_PRESETS_LABELS, self.urans_preset.get(), "preciso")])
+
+    @staticmethod
+    def _key(table: Dict[str, str], label: str, default: str) -> str:
+        return next((k for k, v in table.items() if v == label), default)
+
+    def _urans_alpha_list(self) -> List[float]:
+        out: List[float] = []
+        for tok in str(self.urans_alphas.get("") or "").replace(";", " ").replace(",", " ").split():
+            try:
+                out.append(float(tok))
+            except ValueError:
+                continue
+        return out
 
     def _update_mesh_info(self) -> None:
         from flow.openfoam import mesh_counts
@@ -747,7 +808,7 @@ class OpenFoamTab(ttk.Frame):
             self.profile_var.set(names[0])
             self._pick()
         else:
-            messagebox.showinfo("Perfis", "Rode a seleção (aba 1) ou abra um .dat.")
+            messagebox.showinfo("Perfis", "Rode a Seleção (Perfil 2D) ou abra um .dat.")
 
     def _pick(self) -> None:
         foil = self._selection_airfoils().get(self.profile_var.get())
@@ -1009,6 +1070,15 @@ class OpenFoamTab(ttk.Frame):
         self.auto_stop.set(bool(getattr(fl, "openfoam_auto_stop", True)))
         self.model.set(fl.openfoam_model)
         self.tu.set(fl.openfoam_turbulence * 100.0)
+        self.urans_mode.set(self.URANS_MODES.get(getattr(fl, "openfoam_urans_mode", "off"), self.URANS_MODES["off"]))
+        self.urans_alphas.set(" ".join(f"{a:g}" for a in getattr(fl, "openfoam_urans_alphas", []) or []))
+        self.urans_scheme.set(self.URANS_SCHEMES.get(getattr(fl, "openfoam_urans_scheme", "backward"),
+                                                     self.URANS_SCHEMES["backward"]))
+        self.urans_preset.set(self.URANS_PRESETS_LABELS.get(getattr(fl, "openfoam_urans_preset", "preciso"),
+                                                            self.URANS_PRESETS_LABELS["preciso"]))
+        self.urans_auto.set(bool(getattr(fl, "openfoam_urans_auto_stop", True)))
+        self.dt.set(getattr(fl, "openfoam_urans_dt", 0.005))
+        self.t_end.set(getattr(fl, "openfoam_urans_time", 15.0))
 
     def apply_to_config(self, config: Any) -> None:
         fl = config.flow
@@ -1019,6 +1089,16 @@ class OpenFoamTab(ttk.Frame):
         fl.openfoam_procs = max(int(self.procs.get(1) or 1), 1)
         fl.openfoam_model = self.model.get()
         fl.openfoam_auto_stop = bool(self.auto_stop.get())
+        fl.openfoam_urans_mode = self._key(self.URANS_MODES, self.urans_mode.get(), "off")
+        fl.openfoam_urans_alphas = self._urans_alpha_list()
+        fl.openfoam_urans_scheme = self._key(self.URANS_SCHEMES, self.urans_scheme.get(), "backward")
+        fl.openfoam_urans_preset = self._key(self.URANS_PRESETS_LABELS, self.urans_preset.get(), "preciso")
+        fl.openfoam_urans_auto_stop = bool(self.urans_auto.get())
+        try:
+            fl.openfoam_urans_dt = float(self.dt.get(fl.openfoam_urans_dt))
+            fl.openfoam_urans_time = float(self.t_end.get(fl.openfoam_urans_time))
+        except (TypeError, ValueError):
+            pass
         tu = self.tu.get(None)
         if tu is not None:
             fl.openfoam_turbulence = float(tu) / 100.0

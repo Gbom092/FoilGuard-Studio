@@ -63,6 +63,52 @@ class StripError(ValueError):
     """Falta de dados viscosos para uma faixa."""
 
 
+def viterna(alpha_deg: float, alpha_s_deg: float, cl_s: float, cd_s: float, cd_max: float) -> Tuple[float, float]:
+    r"""Extrapolação pós-estol de Viterna e Corrigan (NASA CP-2230, 1982).
+
+    A partir do último ponto convergido :math:`(\alpha_s, c_{l,s}, c_{d,s})`
+    até 90°, com :math:`C_{D,max} = 1{,}11 + 0{,}018\,AR`:
+
+    .. math::
+        c_l = \tfrac{C_{D,max}}{2}\sin 2\alpha + A_2\frac{\cos^2\alpha}{\sin\alpha},\qquad
+        c_d = C_{D,max}\sin^2\alpha + B_2\cos\alpha
+
+    com :math:`A_2 = (c_{l,s} - C_{D,max}\sin\alpha_s\cos\alpha_s)\sin\alpha_s/\cos^2\alpha_s`
+    e :math:`B_2 = (c_{d,s} - C_{D,max}\sin^2\alpha_s)/\cos\alpha_s`; as duas
+    curvas partem exatamente do último ponto da polar.
+    """
+    a = math.radians(min(max(alpha_deg, alpha_s_deg), 90.0))
+    a_s = math.radians(alpha_s_deg)
+    if a_s <= 1e-6:
+        return cl_s, cd_s
+    a2 = (cl_s - cd_max * math.sin(a_s) * math.cos(a_s)) * math.sin(a_s) / math.cos(a_s) ** 2
+    b2 = (cd_s - cd_max * math.sin(a_s) ** 2) / math.cos(a_s)
+    cl = 0.5 * cd_max * math.sin(2 * a) + a2 * math.cos(a) ** 2 / max(math.sin(a), 1e-9)
+    cd = cd_max * math.sin(a) ** 2 + b2 * math.cos(a)
+    return float(cl), float(max(cd, cd_s))
+
+
+#: Faixa de transição [graus] entre o último ponto da polar e a curva de
+#: Viterna. A extrapolação pura muda a inclinação de zero para cerca de
+#: −4/rad de uma vez; a mistura suave (smoothstep) evita esse degrau, que não
+#: existe num estol de bordo de fuga e atrapalha a convergência do VLM.
+VITERNA_BLEND_DEG = 5.0
+
+
+def viterna_blended(alpha_deg: float, alpha_s_deg: float, cl_s: float, cd_s: float,
+                    cd_max: float) -> Tuple[float, float]:
+    """Viterna com transição suave a partir do último ponto da polar."""
+    cl_v, cd_v = viterna(alpha_deg, alpha_s_deg, cl_s, cd_s, cd_max)
+    x = min(max((alpha_deg - alpha_s_deg) / VITERNA_BLEND_DEG, 0.0), 1.0)
+    f = x * x * (3.0 - 2.0 * x)
+    return cl_s + f * (cl_v - cl_s), cd_s + f * (cd_v - cd_s)
+
+
+def viterna_cd_max(aspect_ratio: float) -> float:
+    """CDmax de placa plana da extrapolação, limitado a AR ≤ 50."""
+    return 1.11 + 0.018 * min(max(aspect_ratio, 0.0), 50.0)
+
+
 @dataclass
 class SectionPolar:
     """Polar viscosa de um perfil em um Reynolds.
@@ -76,6 +122,8 @@ class SectionPolar:
         cl_max: Sustentação máxima detectada pelo critério de estol.
         cl_min: Sustentação mínima (estol negativo).
         alpha: Ângulos correspondentes ao trecho utilizável [graus].
+        cd_max: ``CDmax`` da extrapolação pós-estol de Viterna; ``nan``
+            desliga a extrapolação (patamar no clmax, como antes).
     """
 
     airfoil: str
@@ -86,6 +134,11 @@ class SectionPolar:
     cl_max: float
     cl_min: float
     alpha: np.ndarray = field(default_factory=lambda: np.empty(0))
+    cd_max: float = float("nan")
+
+    @property
+    def post_stall(self) -> bool:
+        return math.isfinite(self.cd_max) and self.alpha.size >= 2
 
     @classmethod
     def from_polar(
@@ -146,7 +199,28 @@ class SectionPolar:
         """
         if self.alpha.size < 2:
             return float("nan")
+        if self.post_stall:
+            if alpha_deg > self.alpha[-1]:
+                return viterna_blended(alpha_deg, float(self.alpha[-1]), float(self.cl[-1]), float(self.cd[-1]),
+                               self.cd_max)[0]
+            if alpha_deg < self.alpha[0] and self.alpha[0] < 0:
+                # Lado negativo: o mesmo modelo, espelhado.
+                return -viterna_blended(-alpha_deg, -float(self.alpha[0]), -float(self.cl[0]), float(self.cd[0]),
+                                self.cd_max)[0]
         return float(np.interp(alpha_deg, self.alpha, self.cl))
+
+    def cd_at_alpha(self, alpha_deg: float) -> float:
+        """Arrasto no ângulo pedido; além do estol, pela extrapolação de Viterna."""
+        if self.alpha.size < 2:
+            return float("nan")
+        if self.post_stall:
+            if alpha_deg > self.alpha[-1]:
+                return viterna_blended(alpha_deg, float(self.alpha[-1]), float(self.cl[-1]), float(self.cd[-1]),
+                               self.cd_max)[1]
+            if alpha_deg < self.alpha[0] and self.alpha[0] < 0:
+                return viterna_blended(-alpha_deg, -float(self.alpha[0]), -float(self.cl[0]), float(self.cd[0]),
+                               self.cd_max)[1]
+        return float(np.interp(alpha_deg, self.alpha, self.cd))
 
     @property
     def alpha_cl_max(self) -> float:
@@ -224,6 +298,15 @@ class SectionData:
         lower, upper, weight = self._weights(reynolds)
         a = self.polars[lower].cl_at_alpha(alpha_deg)
         b = self.polars[upper].cl_at_alpha(alpha_deg)
+        return float(a + weight * (b - a))
+
+    def cd_at_alpha(self, alpha_deg: float, reynolds: float) -> float:
+        """Arrasto no ângulo e Reynolds pedidos (com o pós-estol, se ligado)."""
+        if not self.polars:
+            return float("nan")
+        lower, upper, weight = self._weights(reynolds)
+        a = self.polars[lower].cd_at_alpha(alpha_deg)
+        b = self.polars[upper].cd_at_alpha(alpha_deg)
         return float(a + weight * (b - a))
 
     def alpha_cl_max_at(self, reynolds: float) -> float:
@@ -316,6 +399,24 @@ class SectionPolarBank:
             return float("nan")
         first = a.drag_at(cl_value, reynolds)
         second = b.drag_at(cl_value, reynolds)
+        return float(first + weight * (second - first))
+
+    def set_post_stall(self, aspect_ratio: Optional[float]) -> None:
+        """Liga (``aspect_ratio``) ou desliga (``None``) a extrapolação de Viterna."""
+        cd_max = viterna_cd_max(aspect_ratio) if aspect_ratio is not None else float("nan")
+        for section in self.data.values():
+            for polar in section.polars:
+                polar.cd_max = cd_max
+
+    def drag_at_alpha(
+        self, inner: str, outer: str, fraction: float, alpha_deg: float, reynolds: float
+    ) -> float:
+        """Arrasto de perfil da faixa no ângulo efetivo (usado depois do estol)."""
+        a, b, weight = self.blended(inner, outer, fraction)
+        if a is None:
+            return float("nan")
+        first = a.cd_at_alpha(alpha_deg, reynolds)
+        second = b.cd_at_alpha(alpha_deg, reynolds)
         return float(first + weight * (second - first))
 
     def moment(

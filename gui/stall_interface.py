@@ -19,30 +19,30 @@ logger = get_logger(__name__)
 
 
 class StallTab(BaseTab):
-    """Progressão do estol da aeronave da aba 5."""
+    """Progressão do estol da aeronave da subaba Geometria."""
 
     def __init__(self, master: tk.Misc, app: Any) -> None:
-        super().__init__(master, app, "Progressão de estol (método da seção crítica)", "profiles_aircraft")
+        super().__init__(master, app, "Estol: progressão pelo método da seção crítica", "profiles_aircraft")
 
     # ------------------------------------------------------------------ #
     def build_specific_controls(self, parent: ttk.Frame) -> None:
-        box = ttk.LabelFrame(parent, text="Aeronave (vem da aba 5)")
+        box = ttk.LabelFrame(parent, text="Aeronave (da subaba Geometria)")
         box.pack(fill="x", padx=6, pady=6)
         self.aircraft_info = tk.StringVar(value="—")
         ttk.Label(box, textvariable=self.aircraft_info, justify="left", wraplength=460).grid(
             row=0, column=0, columnspan=2, sticky="w", **PADDING)
-        ttk.Button(box, text="Atualizar da aba 5", command=self._refresh_aircraft).grid(
+        ttk.Button(box, text="Atualizar", command=self._refresh_aircraft).grid(
             row=1, column=0, sticky="w", **PADDING)
-        ttk.Button(box, text="Usar a pasta de perfis da aba 5", command=self._use_aircraft_folder).grid(
+        ttk.Button(box, text="Usar a pasta de Polar e estabilidade", command=self._use_aircraft_folder).grid(
             row=1, column=1, sticky="w", **PADDING)
-        ttk.Label(box, text="A geometria (seções, torção, perfis, ailerons) é lida da aba 5 ao executar. "
+        ttk.Label(box, text="A geometria (seções, torção, perfis, ailerons) é lida da subaba Geometria ao executar. "
                             "Os ailerons são os comandos antissimétricos da asa.",
                   foreground="#666666", font=("", 8), wraplength=460, justify="left").grid(
             row=2, column=0, columnspan=2, sticky="w", padx=6)
 
         cond = ttk.LabelFrame(parent, text="Condição")
         cond.pack(fill="x", padx=6, pady=6)
-        self.velocity = LabeledEntry(cond, "Velocidade [m/s] (0 = a da aba 5)", 0.0, "float",
+        self.velocity = LabeledEntry(cond, "Velocidade [m/s] (0 = a da análise completa)", 0.0, "float",
                                      tooltip="Define o Reynolds de cada faixa. O estol é em baixa velocidade: "
                                              "use a de estol ou de decolagem.")
         self.clmax_factor = LabeledEntry(cond, "Fator sobre o clmax 2D", 1.0, "float",
@@ -116,7 +116,7 @@ class StallTab(BaseTab):
                 f"{', '.join(sorted({s.airfoil for s in wing.sections}))}; "
                 f"ailerons: {', '.join(ail) if ail else 'nenhum'}.")
         except Exception as exc:  # noqa: BLE001
-            self.aircraft_info.set(f"Aeronave da aba 5 inválida: {exc}")
+            self.aircraft_info.set(f"Aeronave inválida: {exc}")
 
     def _use_aircraft_folder(self) -> None:
         tab = self._aircraft_tab()
@@ -140,6 +140,13 @@ class StallTab(BaseTab):
         st.washout_max_deg = -abs(self.washout_max.get(st.washout_max_deg))
         st.washout_step_deg = abs(self.washout_step.get(st.washout_step_deg))
         st.target_aileron_margin_deg = self.aileron_margin.get(st.target_aileron_margin_deg)
+        tab = self._aircraft_tab()
+        if tab is not None:
+            # Lido aqui, na thread da interface: ``execute`` roda em outra thread.
+            plane = copy.deepcopy(tab.aircraft)
+            plane.cg_x = tab.cg_x.get(plane.cg_x)
+            self._params = dict(plane=plane, folder=self.folder_var.get() or tab.folder_var.get() or None,
+                                report=bool(self.generate_report.get()))
 
     def load_from_config(self, config: AppConfig) -> None:
         super().load_from_config(config)
@@ -162,12 +169,10 @@ class StallTab(BaseTab):
     def execute(self, context: RunContext):
         from pipelines.stall import run_stall
 
-        tab = self._aircraft_tab()
-        if tab is None:
-            raise RuntimeError("Aba 5 indisponível.")
-        plane = copy.deepcopy(tab.aircraft)
-        folder = self.folder_var.get() or tab.folder_var.get() or None
-        return run_stall(context, plane, folder, generate_report=bool(self.generate_report.get()))
+        p = getattr(self, "_params", None)
+        if p is None:
+            raise RuntimeError("Aeronave indisponível.")
+        return run_stall(context, p["plane"], p["folder"], generate_report=p["report"])
 
     def on_success(self, result) -> None:
         self.last_result = result

@@ -16,7 +16,6 @@ interface, que travaria. A comunicação de volta é feita por uma
 from __future__ import annotations
 
 import logging
-import os
 import queue
 import threading
 import time
@@ -25,11 +24,11 @@ import traceback
 import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from core.config import AppConfig
 from core.logging_setup import ROOT_LOGGER_NAME, CallbackHandler, get_logger
-from gui.widgets import PADDING, LabeledEntry, LogPanel, ProgressPanel, ScrollableFrame
+from gui.widgets import PADDING, LogPanel, ProgressPanel, ScrollableFrame
 from pipelines.context import PipelineCancelled, ProgressReporter, RunContext, build_context
 
 logger = get_logger(__name__)
@@ -40,6 +39,10 @@ POLL_INTERVAL = 120
 
 class BaseTab(ttk.Frame):
     """Aba genérica com execução em segundo plano.
+
+    Os parâmetros do XFOIL, a faixa de α e as opções de execução ficam no
+    painel **Projeto** da tela de início (``app.project_panel``), um só para
+    todas as abas; aqui fica apenas a pasta de perfis e as saídas.
 
     Subclasses devem implementar :meth:`build_specific_controls` e
     :meth:`execute`.
@@ -70,6 +73,7 @@ class BaseTab(ttk.Frame):
         self._failures = 0
         self._failed_items: set = set()
         self.last_result: Any = None
+        self.last_success_at: Optional[float] = None
         self._outputs: Dict[str, List[Path]] = {}
 
         self.folder_var = tk.StringVar()
@@ -94,6 +98,16 @@ class BaseTab(ttk.Frame):
         right = ttk.Frame(paned)
         paned.add(left, weight=3)
         paned.add(right, weight=2)
+
+        # A posição inicial do divisor sai da largura pedida pelos widgets da
+        # esquerda, que pode ser pequena; na primeira vez que a aba aparece,
+        # a coluna dos controles fica com 55 % da largura.
+        def place_sash(event, paned=paned):
+            if event.width > 200 and not getattr(paned, "_sash_done", False):
+                paned._sash_done = True
+                paned.after_idle(lambda: paned.sashpos(0, max(int(event.width * 0.55), 480)))
+
+        paned.bind("<Configure>", place_sash, add="+")
 
         self._build_common_controls(left.inner)
         self.build_specific_controls(left.inner)
@@ -124,90 +138,38 @@ class BaseTab(ttk.Frame):
         ).grid(row=3, column=0, columnspan=2, sticky="w", padx=6)
         folder_box.columnconfigure(0, weight=1)
 
-        xfoil_box = ttk.LabelFrame(parent, text="Parâmetros do XFOIL")
-        xfoil_box.pack(fill="x", padx=6, pady=6)
-        grid = ttk.Frame(xfoil_box)
-        grid.pack(fill="x")
+        if not self.uses_profiles:
+            folder_box.pack_forget()
 
-        self.reynolds = LabeledEntry(grid, "Reynolds", 500000, "float")
-        self.ncrit = LabeledEntry(grid, "Ncrit", 9.0, "float")
-        self.panels = LabeledEntry(grid, "Painéis", 220, "int")
-        self.iterations = LabeledEntry(grid, "Iterações", 500, "int")
-        self.mach = LabeledEntry(grid, "Mach", 0.0, "float")
-        self.timeout = LabeledEntry(grid, "Timeout [s]", 180, "float")
+        project = ttk.Frame(parent)
+        project.pack(fill="x", padx=6, pady=(0, 4))
+        self.project_summary = tk.StringVar(value="")
+        ttk.Label(project, textvariable=self.project_summary, foreground="#666666", font=("", 8),
+                  wraplength=420, justify="left").pack(side="left", fill="x", expand=True)
+        ttk.Button(project, text="Parâmetros do projeto…", command=self._goto_project).pack(side="right")
+        self.after(300, self._refresh_project_summary)
 
-        for i, widget in enumerate(
-            (self.reynolds, self.ncrit, self.panels, self.iterations, self.mach, self.timeout)
-        ):
-            widget.grid(row=i // 2, column=i % 2, sticky="ew", padx=2)
-        grid.columnconfigure(0, weight=1)
-        grid.columnconfigure(1, weight=1)
-
-        alpha_box = ttk.LabelFrame(parent, text="Faixa de ângulo de ataque")
-        alpha_box.pack(fill="x", padx=6, pady=6)
-        agrid = ttk.Frame(alpha_box)
-        agrid.pack(fill="x")
-
-        self.alpha_min = LabeledEntry(agrid, "Alpha inicial [°]", -10.0, "float")
-        self.alpha_max = LabeledEntry(agrid, "Alpha final [°]", 25.0, "float")
-        self.alpha_step = LabeledEntry(agrid, "Passo [°]", 0.25, "float")
-        self.alpha_ref_min = LabeledEntry(agrid, "Referência de [°]", 0.0, "float")
-        self.alpha_ref_max = LabeledEntry(agrid, "Referência até [°]", 8.0, "float")
-
-        for i, widget in enumerate(
-            (self.alpha_min, self.alpha_max, self.alpha_step,
-             self.alpha_ref_min, self.alpha_ref_max)
-        ):
-            widget.grid(row=i // 2, column=i % 2, sticky="ew", padx=2)
-
-        self.stall_criterion = tk.StringVar(value="hybrid")
-        ttk.Label(agrid, text="Critério de estol:").grid(row=3, column=0, sticky="w", **PADDING)
-        ttk.Combobox(
-            agrid, textvariable=self.stall_criterion,
-            values=["cl_max", "dcl_dalpha", "hybrid"], state="readonly", width=14,
-        ).grid(row=3, column=1, sticky="w", **PADDING)
-        agrid.columnconfigure(0, weight=1)
-        agrid.columnconfigure(1, weight=1)
-
-        runtime_box = ttk.LabelFrame(parent, text="Execução")
-        runtime_box.pack(fill="x", padx=6, pady=6)
-        self.workers = LabeledEntry(
-            runtime_box, "Processos paralelos", 0, "int",
-            tooltip=(
-                f"0 = automático: usa {max(1, (os.cpu_count() or 2) - 1)} de "
-                f"{os.cpu_count() or 2} núcleos detectados"
-            ),
-        )
-        self.workers.grid(row=0, column=0, sticky="ew")
-        self.use_cache = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            runtime_box,
-            text="Reaproveitar resultados quando os parâmetros forem idênticos (cache)",
-            variable=self.use_cache,
-        ).grid(row=1, column=0, columnspan=2, sticky="w", **PADDING)
-        self.quarantine = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            runtime_box,
-            text="Mover para subpasta os arquivos com erro e duplicados",
-            variable=self.quarantine,
-        ).grid(row=3, column=0, columnspan=2, sticky="w", **PADDING)
-        ttk.Label(
-            runtime_box,
-            text="Vão para '_com_erro/' e '_duplicados/' dentro da pasta de perfis, "
-                 "com um registro dos motivos. Nada é apagado, e eles deixam de ser "
-                 "lidos nas próximas execuções.",
-            foreground="#666666", font=("", 8), wraplength=460, justify="left",
-        ).grid(row=4, column=0, columnspan=2, sticky="w", padx=6)
-
+        out_box = ttk.Frame(parent)
+        out_box.pack(fill="x", padx=6)
         self.generate_plots = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            runtime_box, text="Gerar gráficos", variable=self.generate_plots
-        ).grid(row=5, column=0, sticky="w", **PADDING)
+        ttk.Checkbutton(out_box, text="Gerar gráficos", variable=self.generate_plots).pack(side="left", padx=4)
         self.generate_report = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            runtime_box, text="Gerar relatório HTML", variable=self.generate_report
-        ).grid(row=5, column=1, sticky="w", **PADDING)
-        runtime_box.columnconfigure(0, weight=1)
+        ttk.Checkbutton(out_box, text="Gerar relatório", variable=self.generate_report).pack(side="left", padx=4)
+
+    #: A aba lê perfis de uma pasta (mostra a caixa de pasta).
+    uses_profiles = True
+
+    def _goto_project(self) -> None:
+        goto = getattr(self.app, "show_project", None)
+        if goto is not None:
+            goto()
+
+    def _refresh_project_summary(self) -> None:
+        panel = getattr(self.app, "project_panel", None)
+        if panel is not None:
+            self.project_summary.set("Projeto: " + panel.summary())
+        if self.winfo_exists():
+            self.after(2000, self._refresh_project_summary)
 
     def _build_actions(self, parent: ttk.Frame) -> None:
         """Botões de execução."""
@@ -266,42 +228,13 @@ class BaseTab(ttk.Frame):
     # Configuração
     # ------------------------------------------------------------------ #
     def apply_common_to_config(self, config: AppConfig) -> None:
-        """Transfere os campos comuns da interface para a configuração."""
-        config.xfoil.reynolds = self.reynolds.get(config.xfoil.reynolds)
-        config.xfoil.ncrit = self.ncrit.get(config.xfoil.ncrit)
-        config.xfoil.panels = self.panels.get(config.xfoil.panels)
-        config.xfoil.max_iterations = self.iterations.get(config.xfoil.max_iterations)
-        config.xfoil.mach = self.mach.get(config.xfoil.mach)
-        config.xfoil.timeout = self.timeout.get(config.xfoil.timeout)
-
-        config.analysis.alpha_min = self.alpha_min.get(config.analysis.alpha_min)
-        config.analysis.alpha_max = self.alpha_max.get(config.analysis.alpha_max)
-        config.analysis.alpha_step = self.alpha_step.get(config.analysis.alpha_step)
-        config.analysis.alpha_ref_min = self.alpha_ref_min.get(config.analysis.alpha_ref_min)
-        config.analysis.alpha_ref_max = self.alpha_ref_max.get(config.analysis.alpha_ref_max)
-        config.analysis.stall_criterion = self.stall_criterion.get()
-
-        config.runtime.n_workers = self.workers.get(0) or 0
-        config.runtime.use_cache = bool(self.use_cache.get())
-        config.runtime.quarantine_failed = bool(self.quarantine.get())
+        """Parâmetros comuns vêm do painel Projeto (um só para todas as abas)."""
+        panel = getattr(self.app, "project_panel", None)
+        if panel is not None:
+            panel.apply(config)
 
     def load_from_config(self, config: AppConfig) -> None:
-        """Preenche os campos comuns a partir da configuração."""
-        self.reynolds.set(config.xfoil.reynolds)
-        self.ncrit.set(config.xfoil.ncrit)
-        self.panels.set(config.xfoil.panels)
-        self.iterations.set(config.xfoil.max_iterations)
-        self.mach.set(config.xfoil.mach)
-        self.timeout.set(config.xfoil.timeout)
-        self.alpha_min.set(config.analysis.alpha_min)
-        self.alpha_max.set(config.analysis.alpha_max)
-        self.alpha_step.set(config.analysis.alpha_step)
-        self.alpha_ref_min.set(config.analysis.alpha_ref_min)
-        self.alpha_ref_max.set(config.analysis.alpha_ref_max)
-        self.stall_criterion.set(config.analysis.stall_criterion)
-        self.workers.set(config.runtime.n_workers)
-        self.use_cache.set(config.runtime.use_cache)
-        self.quarantine.set(config.runtime.quarantine_failed)
+        """Preenche a pasta padrão a partir da configuração."""
         if not self.folder_var.get():
             self.folder_var.set(
                 str(Path(config.runtime.inputs_dir).resolve() / self.input_subfolder)
@@ -424,6 +357,7 @@ class BaseTab(ttk.Frame):
         elif kind == "done":
             self._finish()
             self.last_result = event[1]
+            self.last_success_at = time.time()
             self._outputs = dict(getattr(event[1], "outputs", {}) or {})
             if self._outputs.get("report"):
                 self.report_button.configure(state="normal")

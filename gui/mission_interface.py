@@ -97,7 +97,7 @@ class MissionTab(BaseTab):
             power,
             text="Esta aba usa o modelo quadrático ou a tabela de bancada. O modelo "
                  "eletromecânico completo (motor, hélice e bateria acoplados) fica na "
-                 "aba 5 · Aeronave completa, e é o mesmo conjunto de parâmetros.",
+                 "subaba Missão › Decolagem (análise completa da aeronave), e é o mesmo conjunto de parâmetros.",
             foreground="#B8860B", font=("", 8), wraplength=520, justify="left",
         ).grid(row=0, column=0, columnspan=2, sticky="w", padx=6, pady=(4, 0))
 

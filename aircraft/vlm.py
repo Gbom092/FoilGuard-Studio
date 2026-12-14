@@ -77,6 +77,8 @@ logger = get_logger(__name__)
 
 #: Distância abaixo da qual um ponto é considerado sobre o filamento.
 CORE_RADIUS = 1e-9
+#: A partir de quantos pares ponto–ferradura vale usar o núcleo numba.
+NUMBA_MIN_PAIRS = 4096
 
 #: Raio do núcleo dos filamentos, em frações da corda de referência.
 #:
@@ -135,6 +137,9 @@ class VLMSolution:
     cn: float = 0.0
     croll: float = 0.0
     panel_force: Optional[np.ndarray] = None
+    #: Razão entre a pressão dinâmica local de cada faixa e a do escoamento
+    #: livre (``None`` sem esteira de hélice).
+    strip_q_ratio: Optional[np.ndarray] = None
 
 
 class VLMError(RuntimeError):
@@ -193,6 +198,10 @@ class VLMSolver:
         )
         #: Cota do plano de solo. ``None`` em ar livre.
         self.ground_z = -self.ground_height if self.ground_height else None
+        #: Esteira de hélice nos pontos de controle e vórtices ligados.
+        self.slip_control: Optional[np.ndarray] = None
+        self.slip_bound: Optional[np.ndarray] = None
+        self.propellers: list = []
 
     # ------------------------------------------------------------------ #
     def solve(
@@ -259,6 +268,8 @@ class VLMSolver:
             normals[moved] = _rotate_about_axis(normals[moved], axis[moved], twist[moved])
         influence = self._influence_matrix(wake, normals)
         onset = self._onset_velocity(mesh.control, freestream, rates)
+        if self.slip_control is not None:
+            onset = onset + self.slip_control
         rhs = -np.sum(normals * onset, axis=1)
 
         try:
@@ -276,7 +287,124 @@ class VLMSolver:
         bound_onset = self._onset_velocity(
             0.5 * (mesh.vortex_a + mesh.vortex_b), freestream, rates
         )
-        return self._forces(gamma, bound_onset, alpha_deg, beta_deg)
+        if self.slip_bound is None:
+            return self._forces(gamma, bound_onset, alpha_deg, beta_deg)
+        bound_onset = bound_onset + self.slip_bound
+        solution = self._forces(gamma, bound_onset, alpha_deg, beta_deg)
+        solution.strip_q_ratio = self.strip_q_ratio(bound_onset)
+        # Com esteira de hélice o plano de Trefftz não vale (a esteira carrega
+        # a quantidade de movimento da hélice): arrasto induzido pelo campo
+        # próximo, Kutta–Joukowski com a velocidade induzida nos vórtices
+        # ligados mais a da esteira. Sem hélice os dois métodos batem em ~1 %.
+        cdi = self._near_field_cdi(gamma, wake, freestream, self.slip_bound)
+        solution.cdi = cdi
+        ar = self.reference_span ** 2 / self.reference_area if self.reference_area > 0 else 0.0
+        solution.oswald = (solution.cl ** 2 / (math.pi * ar * cdi)
+                           if cdi > 1e-12 and ar > 0 else float("nan"))
+        return solution
+
+    def _near_field_cdi(self, gamma: np.ndarray, wake: np.ndarray, freestream: np.ndarray,
+                        extra: Optional[np.ndarray] = None) -> float:
+        """Arrasto induzido pelo campo próximo (forças nos vórtices ligados)."""
+        mesh = self.mesh
+        key = tuple(np.round(np.asarray(wake, float), 12))
+        cache = getattr(self, "_mid_cache", None)
+        mid = 0.5 * (mesh.vortex_a + mesh.vortex_b)
+        if cache is not None and cache[0] == key:
+            velocity = cache[1]
+        else:
+            velocity = horseshoe_velocity(mid, mesh.vortex_a, mesh.vortex_b, wake,
+                                          core_radius=self.core_radius,
+                                          trail_a=mesh.trail_a, trail_b=mesh.trail_b)
+            if self.ground_z is not None:
+                velocity = velocity - self._image_velocity(mid, wake)
+            self._mid_cache = (key, velocity)
+        w = np.einsum("ijk,j->ik", velocity, gamma)
+        if extra is not None:
+            w = w + extra
+        span = mesh.vortex_b - mesh.vortex_a
+        force = gamma[:, None] * np.cross(w, span)
+        u = np.asarray(freestream, float) / max(float(np.linalg.norm(freestream)), 1e-12)
+        return float(np.sum(force @ u) / (0.5 * self.reference_area))
+
+    # ------------------------------------------------------------------ #
+    def set_slipstream(self, props) -> None:
+        """Liga a esteira de hélice (lista de :class:`aircraft.slipstream.Propeller`).
+
+        A velocidade da esteira não depende do ângulo de ataque (o eixo é a
+        linha de tração): fica calculada nos pontos de controle e nos vórtices
+        ligados, e entra somada ao escoamento incidente nos dois.
+        """
+        if not props:
+            self.slip_control = self.slip_bound = None
+            self.propellers = []
+            return
+        from aircraft.slipstream import slipstream_velocity
+
+        mesh = self.mesh
+        self.propellers = list(props)
+        self.slip_control = slipstream_velocity(props, mesh.control)
+        self.slip_bound = slipstream_velocity(props, 0.5 * (mesh.vortex_a + mesh.vortex_b))
+
+    def strip_q_ratio(self, bound_onset: np.ndarray) -> np.ndarray:
+        """Pressão dinâmica local / livre de cada faixa (média pela área dos painéis)."""
+        mesh = self.mesh
+        q = np.sum(np.broadcast_to(bound_onset, mesh.vortex_a.shape) ** 2, axis=1)
+        num = np.zeros(mesh.n_strips)
+        den = np.zeros(mesh.n_strips)
+        np.add.at(num, mesh.strip, q * mesh.area)
+        np.add.at(den, mesh.strip, mesh.area)
+        return np.where(den > 0, num / np.maximum(den, 1e-30), 1.0)
+
+    # ------------------------------------------------------------------ #
+    def twist_jacobian(
+        self,
+        alpha_deg: float,
+        deflections: Optional[Mapping[str, float]] = None,
+        strip_twist: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Matriz ``d cl_i / d θ_j`` (por radiano) da torção das faixas.
+
+        O sistema é linear em Γ: ``A(θ) Γ = b(θ)``. Girar as normais da faixa
+        *j* muda as linhas dos painéis dela; o resíduo muda de
+        ``-(dn·V)``, com ``V`` a velocidade no ponto de controle. Toma-se ``V``
+        pelo escoamento incidente (a velocidade induzida é uma perturbação), o
+        que dá uma Jacobiana quase exata com uma fatoração LU e uma solução de
+        lado direito múltiplo, em vez de um VLM inteiro por faixa.
+        """
+        mesh = self.mesh
+        alpha = math.radians(alpha_deg)
+        freestream = np.array([math.cos(alpha), 0.0, math.sin(alpha)])
+        wake = freestream.copy()
+        normals = self._deflected_normals(deflections)
+        axis = mesh.vortex_b - mesh.vortex_a
+        axis = axis / np.maximum(np.linalg.norm(axis, axis=1), 1e-12)[:, None]
+        if strip_twist is not None and np.any(np.asarray(strip_twist) != 0.0):
+            twist = np.asarray(strip_twist, float)[mesh.strip]
+            moved = twist != 0.0
+            normals = np.array(normals, dtype=float, copy=True)
+            normals[moved] = _rotate_about_axis(normals[moved], axis[moved], twist[moved])
+        influence = self._influence_matrix(wake, normals)
+        onset = self._onset_velocity(mesh.control, freestream, (0.0, 0.0, 0.0))
+        if self.slip_control is not None:
+            onset = onset + self.slip_control
+        d_normal = np.cross(axis, normals)
+        d_rhs = -np.sum(d_normal * onset, axis=1)
+        n_panels, n_strips = len(mesh.strip), mesh.n_strips
+        rhs = np.zeros((n_panels, n_strips))
+        rhs[np.arange(n_panels), mesh.strip] = d_rhs
+        d_gamma = np.linalg.solve(influence, rhs)
+        span_vector = mesh.vortex_b - mesh.vortex_a
+        lift_direction = np.array([-math.sin(alpha), 0.0, math.cos(alpha)])
+        bound = np.broadcast_to(freestream, span_vector.shape)
+        if self.slip_bound is not None:
+            bound = bound + self.slip_bound
+        factor = np.cross(bound, span_vector) @ lift_direction
+        jac = np.zeros((n_strips, n_strips))
+        np.add.at(jac, mesh.strip, factor[:, None] * d_gamma)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            jac = np.where(mesh.strip_area[:, None] > 0, jac / (0.5 * mesh.strip_area[:, None]), 0.0)
+        return jac
 
     # ------------------------------------------------------------------ #
     def _deflected_normals(
@@ -852,6 +980,20 @@ def horseshoe_velocity(
         Array ``(m, n, 3)`` com a velocidade induzida por unidade de
         circulação.
     """
+    if np.asarray(points).shape[0] * np.asarray(vortex_a).shape[0] >= NUMBA_MIN_PAIRS:
+        from aircraft.vlm_kernels import horseshoe_velocity_fast
+
+        fast = horseshoe_velocity_fast(points, vortex_a, vortex_b, wake_direction,
+                                       core_radius, trail_a, trail_b)
+        if fast is not None:
+            return fast
+    return _horseshoe_velocity_numpy(points, vortex_a, vortex_b, wake_direction,
+                                     core_radius, trail_a, trail_b)
+
+
+def _horseshoe_velocity_numpy(points, vortex_a, vortex_b, wake_direction, core_radius=0.0,
+                              trail_a=None, trail_b=None) -> np.ndarray:
+    """Implementação em numpy de :func:`horseshoe_velocity` (referência)."""
     p = np.asarray(points, float)[:, None, :]
     a = np.asarray(vortex_a, float)[None, :, :]
     b = np.asarray(vortex_b, float)[None, :, :]

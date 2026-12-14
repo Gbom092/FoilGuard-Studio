@@ -461,6 +461,7 @@ performance:
     # real conferido contra o XFLR5, 24 % baixo em CL e 41 % em CDi.
     camber_correction: true
     nonlinear_lift: true        # cl de cada faixa limitado pela polar viscosa (estol se espalhando)
+    post_stall: viterna         # viterna | patamar (pós-estol das seções)
     # Comando que equilibra a aeronave em cada ângulo da polar. "auto" escolhe
     # o de maior momento de arfagem, um nome escolhe aquele comando, e vazio
     # deixa os comandos neutros. Ligado, cada ponto da polar passa a ser de voo
@@ -548,6 +549,67 @@ performance:
     washout_max_deg: -6.0
     washout_step_deg: 1.0
     target_aileron_margin_deg: 2.0
+
+  # Desempenho em voo, V-n, estabilidade dinâmica, controle e peso e
+  # balanceamento. Zero nos campos opcionais = estimado pelo programa.
+  flight:
+    items: []                    # [{name, mass_kg, x_m, z_m, payload}]
+    payload_kg: 0.0              # 0 = a máxima da análise completa
+    payload_x_m: 0.0             # 0 = no CG da aeronave
+    payload_z_m: 0.0
+    inertia_kgm2: [0.0, 0.0, 0.0]
+    gyration_radii: [0.25, 0.38, 0.39]
+    fuselage_length_m: 0.0
+    min_static_margin: 0.05
+    cruise_speed_ms: 0.0
+    n_max: 2.5
+    n_min: -1.0
+    vd_factor: 1.25
+    gust_vc_ms: 15.24
+    gust_vd_ms: 7.62
+    cl_min: 0.0
+    ceiling_max_m: 4000.0
+    service_climb_ms: 0.5
+    landing_friction: 0.08
+    approach_factor: 1.3
+    touchdown_factor: 1.15
+    landing_obstacle_m: 0.0
+    main_gear_x_m: 0.0
+    thrust_line_z_m: 0.0
+    rotation_accel_deg_s2: 10.0
+    roll_time_30_s: 1.3
+  slipstream:                    # esteira da hélice (disco atuador)
+    enabled: false               # true = entra na polar 3D (Polar e estabilidade, Estol, decolagem)
+    x_m: -0.20                   # centro do disco (x negativo = à frente do BA da raiz)
+    y_m: 0.0
+    z_m: 0.0
+    diameter_m: 0.0              # 0 = o da hélice do modelo elétrico
+    thrust_n: 0.0                # por hélice; 0 = modelo de propulsão
+    speed_ms: 10.0               # condição da aba Hélice (esteira)
+    rpm: 0.0                     # swirl; 0 = modelo elétrico (ou sem swirl)
+    rotation: horário            # visto de trás
+    swirl: true
+    count: 1                     # 2 = bimotor espelhado em y
+    counter_rotating: false
+  drag:                          # arrasto parasita por componentes (build-up)
+    enabled: false               # true = substitui o parasita da fuselagem na polar 3D
+    transition: 0.1              # fração laminar da fuselagem
+    roughness_um: 20.0
+    fuselage_interference: 1.0
+    interference_pct: 5.0
+    protuberance_pct: 5.0
+    items:                       # kind: roda, perna, cilindro, carenagem, placa, livre
+      - {name: roda do trem principal, kind: roda, a_m: 0.065, b_m: 0.025, count: 2}
+      - {name: perna do trem principal, kind: perna, a_m: 0.15, b_m: 0.004, count: 2}
+      - {name: bequilha, kind: roda, a_m: 0.045, b_m: 0.018, count: 1}
+      - {name: motor e spinner expostos, kind: livre, cd_area_m2: 0.0006}
+  hinge:                         # momento de charneira e servos
+    speed_ms: 0.0                # 0 = VD
+    alpha_min_deg: -4.0
+    alpha_max_deg: 14.0
+    viscous_factor: 1.0
+    safety_factor: 1.5
+    linkage_ratio: 1.0           # braço do servo / braço do horn
 
   # Arquivo YAML da aeronave usada pelo módulo 5
   aircraft_file: config/aeronave.yaml
@@ -666,6 +728,13 @@ flow:
   openfoam_model: kOmegaSSTLM  # ou kOmegaSST (sem transição)
   openfoam_turbulence: 0.001   # intensidade de turbulência (0,1%)
   openfoam_workdir: outputs/openfoam
+  openfoam_urans_mode: "off"     # off, oscilantes, listados ou todos
+  openfoam_urans_alphas: []      # ângulos do modo "listados" [°]
+  openfoam_urans_scheme: backward  # backward (2ª ordem) ou Euler
+  openfoam_urans_preset: preciso   # preciso (Courant 1) ou rápido (Courant 4, 3 correctors)
+  openfoam_urans_auto_stop: true   # parar quando a média de CL/CD estabilizar
+  openfoam_urans_dt: 0.005       # Δt máximo [c/U]
+  openfoam_urans_time: 15.0      # tempo máximo [c/U]
 
 runtime:
   # 0 = automático (número de núcleos - 1)

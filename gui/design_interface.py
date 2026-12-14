@@ -77,7 +77,7 @@ class DesignTab(ttk.Frame):
         self.profile_combo = ttk.Combobox(box, textvariable=self.profile_var, state="readonly")
         self.profile_combo.pack(fill="x", **PADDING)
         self.profile_combo.bind("<<ComboboxSelected>>", lambda _e: self._fill_profile())
-        ttk.Button(box, text="Importar perfis da seleção (aba 1)", command=self.import_selection).pack(fill="x", **PADDING)
+        ttk.Button(box, text="Importar perfis da Seleção (Perfil 2D)", command=self.import_selection).pack(fill="x", **PADDING)
         g = ttk.Frame(box)
         g.pack(fill="x")
         self.cl_max = LabeledEntry(g, "CLmax", 1.6, width=8)
@@ -207,7 +207,7 @@ class DesignTab(ttk.Frame):
         # -- Saídas -------------------------------------------------------- #
         box = ttk.LabelFrame(p, text="Saídas")
         box.pack(fill="x", padx=6, pady=6)
-        ttk.Button(box, text="Enviar para a aba 5 (aeronave completa)",
+        ttk.Button(box, text="Enviar para Aeronave (3D) › Geometria",
                    command=self.send_to_aircraft).pack(fill="x", **PADDING)
         ttk.Button(box, text="Exportar relatório HTML…", command=self.export_report).pack(fill="x", **PADDING)
         ttk.Button(box, text="Limpar resultados", command=self.clear_results).pack(fill="x", **PADDING)
@@ -274,7 +274,7 @@ class DesignTab(ttk.Frame):
         result = getattr(getattr(self.app, "selection_tab", None), "last_result", None)
         metrics = getattr(result, "metrics", None) or {}
         if not metrics:
-            messagebox.showinfo("Perfis", "Rode a seleção (aba 1) primeiro.")
+            messagebox.showinfo("Perfis", "Rode a Seleção (Perfil 2D) primeiro.")
             return
         winners = list(getattr(result, "winners", []) or [])
         names = [n for n in winners if n in metrics] + sorted(n for n in metrics if n not in winners)
@@ -634,12 +634,12 @@ class DesignTab(ttk.Frame):
                 tab.altitude.set(mission.altitude_m)
                 tab.temp_offset.set(mission.temperature_offset_c)
                 tab._refresh_all()
-                self.app.notebook.select(tab)
-            self._write("Enviado para a aba 5", [
+                self.app.goto("geometry_page")
+            self._write("Enviado para Aeronave (3D) › Geometria", [
                 f"aeronave gravada em {target}",
                 f"perfil da asa: {wing_name} (copiado para {folder})",
                 f"CG a {cg * 1000:.0f} mm do BA, massa vazia {r.mass:.2f} kg",
-                "deriva por volume de cauda vertical 0,04; ajuste no editor da aba 5",
+                "deriva por volume de cauda vertical 0,04; ajuste em Aeronave (3D) › Geometria",
             ])
         self._guard(run)
 

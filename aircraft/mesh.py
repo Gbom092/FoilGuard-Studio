@@ -42,6 +42,9 @@ logger = get_logger(__name__)
 #: contorno e a solução deixa de ser confiável. É o caso típico de um
 #: *endplate* baixo com muitas faixas.
 MAX_PANEL_ASPECT = 6.0
+#: Teto de painéis na corda que a malha automática pode usar para preservar
+#: as faixas pedidas antes de começar a reduzir a envergadura.
+MAX_AUTO_CHORD = 16
 
 
 @dataclass
@@ -108,6 +111,10 @@ class PanelMesh:
     control_signs: List[np.ndarray] = field(default_factory=list)
     control_hinges: List[np.ndarray] = field(default_factory=list)
     control_limits: Dict[str, float] = field(default_factory=dict)
+    #: Ponto da linha de articulação na estação média da faixa, por painel.
+    control_hinge_points: List[np.ndarray] = field(default_factory=list)
+    #: Área da superfície móvel em cada faixa coberta (faixa -> m²), por comando.
+    control_strip_area: List[Dict[int, float]] = field(default_factory=list)
 
     @property
     def n_panels(self) -> int:
@@ -197,6 +204,8 @@ def build_mesh(
     # porque um painel pode obedecer a mais de um comando ao mesmo tempo.
     panel_signs: Dict[str, List[float]] = {}
     panel_hinges: Dict[str, List[np.ndarray]] = {}
+    panel_hinge_points: Dict[str, List[np.ndarray]] = {}
+    strip_flap_area: Dict[str, Dict[int, float]] = {}
 
     # Comandos de mesmo nome, ainda que em superfícies diferentes, são o
     # **mesmo** comando: é assim que um elevon presente nas duas semiasas, ou
@@ -216,18 +225,20 @@ def build_mesh(
     for name in control_names:
         panel_signs[name] = []
         panel_hinges[name] = []
+        panel_hinge_points[name] = []
+        strip_flap_area[name] = {}
 
     strip_counter = 0
 
     for surface_index, surface in enumerate(aircraft.surfaces):
-        n_span = _limited_span_panels(surface)
+        n_span, n_chord = _limited_span_panels(surface)
         mirrors = (1.0, -1.0) if surface.symmetric else (1.0,)
         if surface.kind == SURFACE_VTAIL and abs(surface.position[1]) < 1e-9:
             # Deriva na linha de centro: espelhar produziria duas cópias no
             # mesmo lugar. Uma deriva central é única por definição.
             mirrors = (1.0,)
         stations = surface.span_stations(n_span)
-        chord_fractions = surface.chord_stations()
+        chord_fractions = surface.chord_stations(n_chord)
 
         for mirror in mirrors:
             for i in range(n_span):
@@ -280,6 +291,14 @@ def build_mesh(
                     )
                     for item in active
                 }
+                hinge_points = {
+                    item.name: np.asarray(_point(surface, y_mid, c_mid, off_mid, item.hinge_chord, mirror), float)
+                    for item in active
+                }
+                flap_area = {
+                    item.name: float((1.0 - item.hinge_chord) * 0.5 * (c_in + c_out) * width)
+                    for item in active
+                }
                 signs = {}
                 for item in active:
                     sign = item.gain
@@ -287,7 +306,7 @@ def build_mesh(
                         sign = -sign
                     signs[item.name] = sign
 
-                for j in range(surface.n_chord):
+                for j in range(n_chord):
                     f0, f1 = chord_fractions[j], chord_fractions[j + 1]
                     # Vórtice ligado a 1/4 do painel; controle a 3/4.
                     f_vortex = f0 + 0.25 * (f1 - f0)
@@ -346,6 +365,11 @@ def build_mesh(
                         panel_hinges[name].append(
                             hinge_axes[item.name] if behind else np.zeros(3)
                         )
+                        panel_hinge_points[name].append(
+                            hinge_points[item.name] if behind else np.zeros(3)
+                        )
+                        if item is not None and j == 0:
+                            strip_flap_area[name][strip_counter] = flap_area[item.name]
 
                 strip_counter += 1
 
@@ -383,6 +407,10 @@ def build_mesh(
             np.asarray(panel_hinges[name], float) for name in control_names
         ],
         control_limits=control_limits,
+        control_hinge_points=[
+            np.asarray(panel_hinge_points[name], float).reshape(-1, 3) for name in control_names
+        ],
+        control_strip_area=[dict(strip_flap_area[name]) for name in control_names],
     )
 
 
@@ -432,8 +460,8 @@ def _hinge_axis(
     return axis
 
 
-def _limited_span_panels(surface: LiftingSurface) -> int:
-    """Número de faixas efetivo, limitado pela proporção dos painéis.
+def _limited_span_panels(surface: LiftingSurface) -> Tuple[int, int]:
+    """Faixas e painéis na corda efetivos, limitados pela proporção dos painéis.
 
     Um painel muito mais longo na corda do que largo na envergadura tem o
     vórtice ligado curto em relação à distância até o ponto de controle. A
@@ -443,47 +471,60 @@ def _limited_span_panels(surface: LiftingSurface) -> int:
 
     A verificação usa a **faixa mais estreita**, não a média. Com distribuição
     cossenoidal a largura mínima é várias vezes menor que a média, e é
-    exatamente essa faixa que estraga a solução — uma média confortável
-    esconderia o problema.
+    exatamente essa faixa que estraga a solução.
 
-    Args:
-        surface: Superfície a discretizar.
+    Para manter a resolução na envergadura pedida, primeiro se aumenta o
+    número de painéis na corda (até :data:`MAX_AUTO_CHORD`); só se isso não
+    bastar as faixas são reduzidas.
 
     Returns:
-        Número de faixas a usar, sempre >= 2.
+        ``(n_span, n_chord)`` a usar; ``n_span`` sempre >= 2.
     """
+    n_chord = max(1, int(surface.n_chord))
     extent = surface.sections[-1].y - surface.sections[0].y
     mean_chord = float(np.mean([section.chord for section in surface.sections]))
     if extent <= 0 or mean_chord <= 0:
-        return int(surface.n_span)
+        return int(surface.n_span), n_chord
 
-    panel_length = mean_chord / max(1, surface.n_chord)
+    requested = int(surface.n_span)
+    narrowest_req = float(np.min(np.diff(surface.span_stations(requested))))
+    if narrowest_req > 0:
+        needed = int(math.ceil(mean_chord / (MAX_PANEL_ASPECT * narrowest_req) - 1e-9))
+        auto_chord = min(max(n_chord, needed), max(n_chord, MAX_AUTO_CHORD))
+        if requested * auto_chord > 4000:
+            auto_chord = max(n_chord, 4000 // requested)
+        if auto_chord > n_chord:
+            logger.info(
+                "'%s': painéis na corda aumentados de %d para %d para manter %d "
+                "faixas com painéis de proporção aceitável.",
+                surface.name, n_chord, auto_chord, requested,
+            )
+            n_chord = auto_chord
 
-    for count in range(int(surface.n_span), 1, -1):
+    panel_length = mean_chord / n_chord
+
+    for count in range(requested, 1, -1):
         stations = surface.span_stations(count)
         narrowest = float(np.min(np.diff(stations)))
         if narrowest <= 0:
             continue
         if panel_length / narrowest <= MAX_PANEL_ASPECT:
-            if count < surface.n_span:
+            if count < requested:
                 logger.warning(
-                    "'%s': com %d faixas o painel mais estreito ficaria %.1f× "
-                    "mais longo na corda do que largo, o que degrada a solução. "
-                    "Usando %d faixas. Para mais resolução, aumente 'n_chord' "
-                    "junto.",
-                    surface.name, surface.n_span,
-                    panel_length / float(np.min(np.diff(
-                        surface.span_stations(surface.n_span)
-                    ))),
+                    "'%s': mesmo com %d painéis na corda, %d faixas deixariam o "
+                    "painel mais estreito %.1f× mais longo na corda do que "
+                    "largo. Usando %d faixas.",
+                    surface.name, n_chord, requested,
+                    panel_length / narrowest_req if narrowest_req > 0 else float("inf"),
                     count,
                 )
-            return count
+            return count, n_chord
 
     logger.warning(
         "'%s': a superfície é curta demais em relação à corda para a malha "
         "pedida; usando 2 faixas.", surface.name,
     )
-    return 2
+    return 2, n_chord
 
 
 def _dihedral_at(surface: LiftingSurface, y: float) -> float:

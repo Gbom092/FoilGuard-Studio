@@ -39,7 +39,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import yaml
@@ -415,9 +415,9 @@ class LiftingSurface:
         blended = CLUSTERING * clustered + (1.0 - CLUSTERING) * uniform
         return root + (tip - root) * blended
 
-    def chord_stations(self) -> np.ndarray:
+    def chord_stations(self, count: Optional[int] = None) -> np.ndarray:
         """Fronteiras dos painéis ao longo da corda, em fração de corda."""
-        theta = np.linspace(0.0, math.pi, self.n_chord + 1)
+        theta = np.linspace(0.0, math.pi, int(count or self.n_chord) + 1)
         return (1.0 - np.cos(theta)) / 2.0
 
 

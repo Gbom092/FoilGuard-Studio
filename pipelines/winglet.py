@@ -115,7 +115,9 @@ def run_winglet(
     if reporter.cancelled():
         raise PipelineCancelled("cancelado durante a análise XFOIL")
 
-    parasite = base.fuselage.parasite_cd(base.reference_area) if base.fuselage is not None else 0.0
+    from aircraft.drag_buildup import parasite_for_analysis
+
+    parasite = parasite_for_analysis(base, config.performance)
 
     # ------------------------------------------------------------------ #
     reporter.stage("Testando formatos de winglet")
@@ -189,7 +191,7 @@ def run_winglet(
         reporter.stage("Gerando relatório")
         report = ReportBuilder(f"Winglet / endplate: {base.name}",
                                f"{study.summary()['objetivo']} · {len(study.evaluated)} formatos",
-                               footer="Gerado pelo FoilGuard Studio (módulo 5, VLM + faixas viscosas).")
+                               footer="Gerado pelo FoilGuard Studio (Aeronave 3D › Winglet, VLM + faixas viscosas).")
         report_section(report, study, base, root / "figuras", cfg, comparison)
         if out.failures:
             report.heading("Falhas", 3)

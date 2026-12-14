@@ -115,7 +115,40 @@ def test_case_files_second_order_and_urans(tmp_path):
     cd = (tmp_path / "system" / "controlDict").read_text()
     assert "pimpleFoam" in cd and "adjustTimeStep  yes" in cd and "maxCo" in cd
     assert "PIMPLE" in (tmp_path / "system" / "fvSolution").read_text()
-    assert "Euler" in (tmp_path / "system" / "fvSchemes").read_text()
+    assert "default backward" in (tmp_path / "system" / "fvSchemes").read_text()
+    of.write_case(tmp_path, 4.0, of.CaseSettings(urans_time_scheme="Euler"), radius=30.0, transient=True)
+    assert "default Euler" in (tmp_path / "system" / "fvSchemes").read_text()
+    fast = of.CaseSettings(**of.URANS_PRESETS["rápido"])
+    of.write_case(tmp_path, 4.0, fast, radius=30.0, transient=True)
+    assert "maxCo           4" in (tmp_path / "system" / "controlDict").read_text()
+    assert "nOuterCorrectors 3" in (tmp_path / "system" / "fvSolution").read_text()
+
+
+def test_urans_modes():
+    assert not of.CaseSettings().urans_wanted(14.0, "oscilante")
+    assert of.CaseSettings(urans_on_oscillation=True).urans_wanted(14.0, "oscilante")
+    assert of.CaseSettings(urans_mode="oscilantes").urans_wanted(14.0, "oscilante")
+    assert not of.CaseSettings(urans_mode="oscilantes").urans_wanted(4.0, "convergiu")
+    listed = of.CaseSettings(urans_mode="listados", urans_alphas=(12.0, 14.0))
+    assert listed.urans_wanted(14.0, "convergiu") and not listed.urans_wanted(13.0, "oscilante")
+    assert of.CaseSettings(urans_mode="todos").urans_wanted(0.0, "convergiu")
+    assert not of.CaseSettings(urans_mode="off", urans_on_oscillation=True).urans_wanted(14.0, "oscilante")
+
+
+def test_urans_statistical_stop():
+    cs = of.CaseSettings()
+    st = 0.4  # f·c/U → janela de 3/St = 7,5 c/U
+    t = np.arange(0.1, 30.0, 0.1)
+    hist = [(ti, 1.0 + 0.2 * np.sin(2 * np.pi * st * ti), 0.05 + 0.01 * np.sin(2 * np.pi * st * ti), -0.1)
+            for ti in t]
+    early = of.urans_statistics([h for h in hist if h[0] < 10.0], cs)
+    assert not early["stable"]
+    full = of.urans_statistics(hist, cs)
+    assert full["window"] == pytest.approx(3.0 / st, rel=0.1)
+    assert full["stable"]
+    # Com deriva lenta na média não para.
+    drift = [(ti, cl + 0.01 * ti, cd, cm) for ti, cl, cd, cm in hist]
+    assert not of.urans_statistics(drift, cs)["stable"]
 
 
 def test_residual_and_courant_parsing(tmp_path):

@@ -614,7 +614,7 @@ def save_report(res: TailWakeResult, aircraft: Aircraft, out_dir: Path) -> Dict[
     out_dir = Path(out_dir)
     rb = ReportBuilder(f"Esteira × profundor: {aircraft.name}",
                        f"VLM · i_h = {res.incidence:+.1f}° · CG em x = {aircraft.cg_x:.3f} m",
-                       footer="Gerado pelo FoilGuard Studio (módulo 5, VLM).")
+                       footer="Gerado pelo FoilGuard Studio (Aeronave 3D, VLM).")
     report_section(rb, res, aircraft, out_dir / "figuras")
     html = rb.save(out_dir / f"esteira_profundor_{_safe(aircraft.name)}.html")
     pdf = rb.save_pdf(out_dir / f"esteira_profundor_{_safe(aircraft.name)}.pdf")

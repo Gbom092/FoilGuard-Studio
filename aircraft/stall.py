@@ -209,7 +209,7 @@ class StallAnalyzer:
     """Monta e roda a análise.
 
     Args:
-        aircraft: Aeronave (a da aba 5).
+        aircraft: Aeronave (a da subaba Geometria).
         bank: Polares de seção; sem elas não há ``clmax`` por faixa.
         settings: :class:`~core.config.Analysis3DConfig`.
         cfg: :class:`~core.config.StallConfig`.
@@ -343,7 +343,12 @@ class StallAnalyzer:
             res.cl_linear_curve = res.cl0 + res.cl_alpha * res.alphas
             res.strip_cl = np.array(rows_cl).reshape(n, len(sel))
             res.strip_ratio = np.array(rows_ratio).reshape(n, len(sel))
-            res.strip_stalled = np.array(rows_stall, bool).reshape(n, len(sel))
+            # Depois do pico o problema não linear admite mais de uma solução
+            # (células de estol) e uma faixa pode "desestolar" de um ângulo
+            # para o seguinte. Para o avanço do estol vale o primeiro ângulo em
+            # que ela estolou: daí em diante conta como estolada.
+            res.strip_stalled = np.logical_or.accumulate(
+                np.array(rows_stall, bool).reshape(n, len(sel)), axis=0)
             wing_cols = np.array([plane.surfaces[int(mesh.strip_surface[i])].kind == SURFACE_WING for i in sel])
             w_area = areas * wing_cols
             res.stalled_fraction = (res.strip_stalled * w_area).sum(axis=1) / max(w_area.sum(), 1e-12)
@@ -430,8 +435,8 @@ def _warnings(res: StallResult, cfg) -> None:
                             "início'.")
     elif res.cl_max_criterion.startswith("patamar"):
         res.warnings.append("A curva CL(α) não linear não tem pico: o CLmax não linear foi tomado onde ela "
-                            "achata. As polares do XFOIL raramente vão além do clmax da seção, então o "
-                            "pós-estol da seção vira patamar.")
+                            "achata. Com pós-estol 'patamar' a seção não perde sustentação depois do "
+                            "clmax; use 'viterna' (Polar e estabilidade) para ver a queda.")
     if res.onset_surface and res.onset_surface != "asa":
         res.warnings.append(f"A primeira superfície a estolar é '{res.onset_surface}', não a asa.")
     if res.washout and not math.isfinite(res.washout_recommended):
@@ -650,7 +655,7 @@ def figures(res: StallResult, out_dir: Path) -> List[Tuple[Path, str]]:
 def report_section(report, res: StallResult, plots_dir: Path) -> None:
     report.heading("1. Método")
     report.paragraph(
-        "Método da seção crítica com a distribuição de sustentação do VLM da aeronave (aba 5) e o clmax de cada "
+        "Método da seção crítica com a distribuição de sustentação do VLM da aeronave (Aeronave 3D) e o clmax de cada "
         "seção pela polar do XFOIL no Reynolds local. O início do estol é o ângulo em que a primeira faixa "
         "alcança o próprio clmax; o CL nesse ângulo é o CLmax pelo método. A progressão depois disso usa o "
         "acoplamento não linear (correção de ângulo de van Dam), em que cada faixa satura no clmax e a carga "

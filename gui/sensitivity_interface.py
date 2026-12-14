@@ -336,7 +336,7 @@ class SensitivityTab(BaseTab):
         ttk.Entry(rel_box, textvariable=self.extra_re).grid(row=3, column=0, columnspan=2,
                                                             sticky="ew", **PADDING)
         ttk.Label(rel_box,
-                  text="A carga útil usa a aeronave e a missão da aba 4. Cada Reynolds extra "
+                  text="A carga útil usa a aeronave e a missão de Missão › Carga útil. Cada Reynolds extra "
                        "recalcula o perfil ideal, o maior nível de cada defeito e o combinado. "
                        "Distribuições medidas dos defeitos vão em "
                        "construction.monte_carlo.distributions no arquivo de configuração.",

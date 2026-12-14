@@ -941,7 +941,7 @@ def command_openfoam(args: argparse.Namespace) -> int:
     """Polar RANS com o OpenFOAM."""
     import numpy as np
 
-    from flow.openfoam import CaseSettings, MeshSettings, check_openfoam, run_polar, save_polar
+    from flow.openfoam import URANS_PRESETS, CaseSettings, MeshSettings, check_openfoam, run_polar, save_polar
     from plots.flow_plots import plot_rans_polar
     from xfoil.geometry import Airfoil
 
@@ -961,7 +961,13 @@ def command_openfoam(args: argparse.Namespace) -> int:
         iterations=args.iterations or fl.openfoam_iterations,
         auto_stop=fl.openfoam_auto_stop and not args.no_auto_stop,
         turbulence_schemes="first" if args.first_order else "second",
-        urans_on_oscillation=bool(args.urans),
+        urans_mode="oscilantes" if args.urans else getattr(fl, "openfoam_urans_mode", "off"),
+        urans_alphas=tuple(getattr(fl, "openfoam_urans_alphas", []) or ()),
+        urans_time_scheme=getattr(fl, "openfoam_urans_scheme", "backward"),
+        urans_auto_stop=bool(getattr(fl, "openfoam_urans_auto_stop", True)),
+        urans_dt=float(getattr(fl, "openfoam_urans_dt", 0.005)),
+        urans_flow_throughs=float(getattr(fl, "openfoam_urans_time", 15.0)),
+        **URANS_PRESETS.get(getattr(fl, "openfoam_urans_preset", "preciso"), {}),
         procs=args.procs or getattr(fl, "openfoam_procs", 1),
     )
     ms = MeshSettings(y_plus=args.y_plus, radius=args.domain)

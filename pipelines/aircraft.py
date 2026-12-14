@@ -9,6 +9,8 @@ Fluxo::
 
 from __future__ import annotations
 
+import copy
+
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -135,7 +137,7 @@ def run_aircraft(
     workspace = context.workspace
     reporter = context.reporter
     performance = config.performance
-    settings = performance.analysis3d
+    settings = copy.deepcopy(performance.analysis3d)
     outcome = AircraftPipelineResult()
 
     root = workspace.aircraft
@@ -147,6 +149,9 @@ def run_aircraft(
     )
     plane.validate()
     outcome.aircraft = plane
+    from aircraft.slipstream import attach_to_settings
+
+    attach_to_settings(settings, performance, aircraft=plane)
     outcome.informed_empty_mass = float(plane.empty_mass_kg)
     reporter.message(
         f"'{plane.name}': {plane.reference_area:.4f} m², envergadura "
@@ -176,7 +181,8 @@ def run_aircraft(
         raise PipelineCancelled("cancelado antes da análise XFOIL")
 
     analyzer = AircraftAnalyzer(plane, None, settings, airfoils=airfoils)
-    chords = list(analyzer.mesh.strip_chord)
+    # Faixas sopradas pela hélice têm Reynolds maior: corda equivalente.
+    chords = list(analyzer.mesh.strip_chord * np.sqrt(analyzer._q0))
     levels = reynolds_levels(
         chords, settings.velocity_ms, settings.kinematic_viscosity,
         settings.n_reynolds,
@@ -203,10 +209,16 @@ def run_aircraft(
 
     # ------------------------------------------------------------------ #
     reporter.stage("Resolvendo a aeronave (VLM + faixas viscosas)")
-    parasite = (
-        plane.fuselage.parasite_cd(plane.reference_area)
-        if plane.fuselage is not None else 0.0
-    )
+    from aircraft.drag_buildup import parasite_for_analysis
+
+    parasite = parasite_for_analysis(plane, performance)
+    if performance.drag.enabled:
+        reporter.message(f"Arrasto parasita pelo build-up de componentes: CD0 = {parasite:.4f}.")
+    if settings.runtime_propellers:
+        p0 = settings.runtime_propellers[0]
+        reporter.message(
+            f"Esteira da hélice ligada: tração {p0.thrust:.1f} N a {p0.speed:.1f} m/s, "
+            f"q na esteira desenvolvida = {p0.far_wake_ratio():.2f}× o livre.")
     analyzer = AircraftAnalyzer(
         plane, bank, settings, parasite_cd=parasite,
         trim_control=settings.trim_control, airfoils=airfoils,

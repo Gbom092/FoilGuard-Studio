@@ -82,6 +82,8 @@ class StripState:
     reynolds: float
     margin: float
     surface: int
+    #: Pressão dinâmica local / livre (esteira da hélice); 1 fora dela.
+    q_ratio: float = 1.0
 
 
 @dataclass
@@ -278,6 +280,11 @@ class AircraftAnalyzer:
             equilíbrio exige — o que muda de verdade o CLmax de uma asa
             voadora, onde o elevon defletido descarrega a ponta.
         cancelled: Consultado a cada ângulo; interrompe a varredura.
+        propellers: Hélices (:class:`aircraft.slipstream.Propeller`) cuja
+            esteira sopra a aeronave. Os coeficientes continuam referidos à
+            pressão dinâmica do escoamento livre; o ``cl`` de cada faixa que
+            entra na polar viscosa é o local (pela pressão dinâmica dentro da
+            esteira).
     """
 
     def __init__(
@@ -290,11 +297,21 @@ class AircraftAnalyzer:
         trim_control: str = "",
         airfoils: Optional[Mapping[str, Any]] = None,
         cancelled: Optional[Callable[[], bool]] = None,
+        propellers: Optional[Sequence[Any]] = None,
     ) -> None:
         self.aircraft = aircraft
         self.bank = bank
         self.config = config
         self.parasite_cd = float(parasite_cd)
+        if bank is not None and hasattr(bank, "set_post_stall"):
+            # CDmax da extrapolação pelo alongamento da asa (ou patamar).
+            if self._post_stall:
+                try:
+                    bank.set_post_stall(aircraft.wing.aspect_ratio)
+                except Exception:  # noqa: BLE001 - aeronave sem asa: placa plana de AR 10
+                    bank.set_post_stall(10.0)
+            else:
+                bank.set_post_stall(None)
         self.ground_height = ground_height
         self.cancelled = cancelled or (lambda: False)
 
@@ -317,6 +334,18 @@ class AircraftAnalyzer:
             cg=(aircraft.cg_x, 0.0, aircraft.cg_z),
             ground_height=ground_height,
         )
+        # Esteira de hélice: o Reynolds das faixas sopradas sobe com a
+        # velocidade local (avaliada na linha de tração, α = 0).
+        if propellers is None:
+            propellers = getattr(config, "runtime_propellers", None)
+        self.propellers = list(propellers or [])
+        self.solver.set_slipstream(self.propellers)
+        if self.propellers:
+            bound = np.array([1.0, 0.0, 0.0]) + self.solver.slip_bound
+            self._q0 = self.solver.strip_q_ratio(bound)
+            self._reynolds = self._reynolds * np.sqrt(self._q0)
+        else:
+            self._q0 = np.ones(self.mesh.n_strips)
         self.trim_control = self._resolve_trim_control(trim_control)
         self.trim_limit = (
             float(self.mesh.control_limits.get(self.trim_control, 25.0))
@@ -502,6 +531,47 @@ class AircraftAnalyzer:
     #: Tolerância em ``cl`` local da correção não linear.
     NONLINEAR_TOLERANCE = 2e-4
 
+    #: Coeficiente da viscosidade artificial do pós-estol.
+    ARTIFICIAL_VISCOSITY = 0.25
+    MAX_TWIST_STEP = math.radians(5.0)
+    MAX_TWIST = math.radians(30.0)
+    JAC_REFRESH = 3
+
+    def _span_laplacian(self, values: np.ndarray) -> np.ndarray:
+        """Diferença segunda de ``values`` entre faixas vizinhas da mesma superfície e lado."""
+        if getattr(self, "_neighbors", None) is None:
+            mesh = self.mesh
+            left = np.arange(mesh.n_strips)
+            right = np.arange(mesh.n_strips)
+            for surf in np.unique(mesh.strip_surface):
+                for side in (1, -1):
+                    idx = [i for i in range(mesh.n_strips) if mesh.strip_surface[i] == surf
+                           and (mesh.strip_y[i] >= 0) == (side > 0) and not mesh.strip_vertical[i]]
+                    idx.sort(key=lambda i: abs(mesh.strip_y[i]))
+                    for k, i in enumerate(idx):
+                        left[i] = idx[k - 1] if k > 0 else i
+                        right[i] = idx[k + 1] if k + 1 < len(idx) else i
+            self._neighbors = (left, right)
+        left, right = self._neighbors
+        return values[left] - 2.0 * values + values[right]
+
+    def _span_laplacian_matrix(self) -> np.ndarray:
+        n = self.mesh.n_strips
+        self._span_laplacian(np.zeros(n))
+        left, right = self._neighbors
+        m = -2.0 * np.eye(n)
+        m[np.arange(n), left] += 1.0
+        m[np.arange(n), right] += 1.0
+        return m
+
+    def _twist_jacobian(self, alpha_deg, deflections, twist, base_cl=None) -> np.ndarray:
+        """Matriz dcl_i/dθ_j do VLM (linearizada, uma fatoração)."""
+        return self.solver.twist_jacobian(alpha_deg, deflections=deflections, strip_twist=twist)
+
+    @property
+    def _post_stall(self) -> bool:
+        return bool(self._nonlinear_enabled() and getattr(self.config, "post_stall", "viterna") == "viterna")
+
     def _nonlinear_enabled(self) -> bool:
         return bool(self.bank is not None and self.config.viscous
                     and getattr(self.config, "nonlinear_lift", False))
@@ -537,45 +607,146 @@ class AircraftAnalyzer:
         linear da polar isso só ajusta a inclinação à do perfil viscoso; perto
         do clmax a seção satura e a carga passa para as vizinhas, que é como o
         estol se espalha numa asa real. Depois do clmax a polar do XFOIL não
-        tem dados e a seção fica no patamar do clmax (otimista no pós-estol).
+        tem dados: com ``post_stall = "viterna"`` a polar é estendida pela
+        extrapolação de Viterna e Corrigan e a seção perde sustentação depois
+        do estol; com ``"patamar"`` ela fica no clmax (otimista).
         """
         if not self._nonlinear_enabled():
             return self.solver.solve(alpha_deg, deflections=deflections)
         mesh = self.mesh
         data = self._section_data()
         ok = data["ok"]
-        twist = np.zeros(mesh.n_strips)
         two_pi = 2.0 * math.pi
-        solution = self.solver.solve(alpha_deg, deflections=deflections)
-        relax = 1.0
-        error = float("inf")
-        iterations = 0
-        last_alpha_e = np.zeros(mesh.n_strips)
-        for iterations in range(1, self.NONLINEAR_ITERATIONS + 1):
-            cl_vlm = solution.strip_cl
+        post = self._post_stall
+
+        def evaluate(twist: np.ndarray):
+            sol = self.solver.solve(alpha_deg, deflections=deflections,
+                                    strip_twist=twist if np.any(twist) else None)
+            qr = sol.strip_q_ratio if sol.strip_q_ratio is not None else 1.0
+            # ``cl`` local: dentro da esteira da hélice a faixa vê pressão
+            # dinâmica maior, e é com ela que a polar da seção se compara.
+            cl_vlm = sol.strip_cl / qr
             alpha_e = np.degrees(cl_vlm / two_pi - twist) + data["zero"]
             target = cl_vlm.copy()
+            slope = np.full(mesh.n_strips, two_pi)
             for i in np.where(ok)[0]:
                 inner, outer, blend = mesh.strip_airfoils[i]
-                value = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]),
-                                              float(self._reynolds[i]))
+                re_i = float(self._reynolds[i])
+                value = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]), re_i)
                 if math.isfinite(value):
                     target[i] = value
+                    if post:
+                        ahead = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]) + 0.05, re_i)
+                        behind = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]) - 0.05, re_i)
+                        if math.isfinite(ahead) and math.isfinite(behind):
+                            slope[i] = (ahead - behind) / math.radians(0.1)
             residual = target - cl_vlm
-            error = float(np.max(np.abs(residual[ok]))) if np.any(ok) else 0.0
-            last_alpha_e = alpha_e
-            if error < self.NONLINEAR_TOLERANCE:
+            if post and np.any(slope < 0):
+                # Viscosidade artificial nas faixas além do estol (Gallay e
+                # Laurendeau, AIAA J. 2015): no ramo descendente da polar o
+                # problema tem várias soluções (células de estol); a difusão do
+                # cl ao longo da envergadura escolhe a mais suave.
+                residual = residual + self.ARTIFICIAL_VISCOSITY * self._span_laplacian(cl_vlm) * (slope < 0)
+            err = float(np.max(np.abs(residual[ok]))) if np.any(ok) else 0.0
+            norm = float(np.sqrt(np.mean(residual[ok] ** 2))) if np.any(ok) else 0.0
+            return {"sol": sol, "alpha_e": alpha_e, "slope": slope, "res": residual, "err": err,
+                    "norm": norm, "twist": twist}
+
+        state = evaluate(np.zeros(mesh.n_strips))
+        a_3d = None
+        if post:
+            # Resposta do cl de cada faixa a uma torção uniforme de 1°: a
+            # "inclinação 3D" usada no passo de Newton diagonal.
+            probe = self.solver.solve(alpha_deg, deflections=deflections,
+                                      strip_twist=np.full(mesh.n_strips, math.radians(1.0)))
+            qr0 = probe.strip_q_ratio if probe.strip_q_ratio is not None else 1.0
+            a_3d = np.maximum((probe.strip_cl - state["sol"].strip_cl) / qr0 / math.radians(1.0), 0.5)
+        best = state
+        jac, jac_it = None, 0
+        lm = 1e-3
+        relax = 1.0
+        iterations = 0
+        for iterations in range(1, self.NONLINEAR_ITERATIONS + 1):
+            if state["err"] < self.NONLINEAR_TOLERANCE:
                 break
-            if iterations > 20:
-                relax = 0.5
-            twist = twist + relax * residual / two_pi
-            solution = self.solver.solve(alpha_deg, deflections=deflections, strip_twist=twist)
+            res, slope, twist = state["res"], state["slope"], state["twist"]
+            if not post:
+                if iterations > 20:
+                    relax = 0.5
+                state = evaluate(twist + relax * res / two_pi)
+            else:
+                if (iterations >= 6 and state["err"] > 20 * self.NONLINEAR_TOLERANCE
+                        and (jac is None or iterations - jac_it >= self.JAC_REFRESH)) \
+                        or (jac is None and jac_it < 0):
+                    # Convergência lenta (faixas além do estol acopladas):
+                    # matriz dcl/dθ do VLM para o Newton completo, refeita se o
+                    # resíduo ainda não caiu dez iterações depois.
+                    jac = self._twist_jacobian(alpha_deg, deflections, twist, state["sol"].strip_cl)
+                    q_j = state["sol"].strip_q_ratio
+                    if q_j is not None:
+                        jac = jac / q_j[:, None]
+                    jac_it = iterations
+                if jac is not None:
+                    # Levenberg–Marquardt no resíduo das faixas: depois do pico
+                    # a Jacobiana pode ser indefinida (várias soluções) e o
+                    # Newton puro nem sempre desce; (JᵀJ + λI)δ = −JᵀR desce
+                    # sempre em ‖R‖² e vira Newton quando λ → 0.
+                    n = mesh.n_strips
+                    d_res = (slope[:, None] * (jac / two_pi - np.eye(n)) - jac
+                             + self.ARTIFICIAL_VISCOSITY * (slope < 0).astype(float)[:, None]
+                             * (self._span_laplacian_matrix() @ jac))
+                    sel = np.where(ok)[0]
+                    jr = d_res[np.ix_(sel, sel)]
+                    jtj, jtr = jr.T @ jr, jr.T @ res[sel]
+                    scale = float(np.mean(np.diag(jtj))) or 1.0
+                    accepted = False
+                    for _ in range(8):
+                        step = np.zeros(n)
+                        try:
+                            step[sel] = -np.linalg.solve(jtj + lm * scale * np.eye(len(sel)), jtr)
+                        except np.linalg.LinAlgError:
+                            lm *= 10.0
+                            continue
+                        step = np.clip(np.nan_to_num(step), -self.MAX_TWIST_STEP, self.MAX_TWIST_STEP)
+                        trial = evaluate(np.clip(twist + step, -self.MAX_TWIST, self.MAX_TWIST))
+                        if trial["norm"] < state["norm"]:
+                            state, accepted = trial, True
+                            lm = max(lm / 3.0, 1e-8)
+                            break
+                        lm *= 4.0
+                    if not accepted:
+                        jac = None  # refaz a Jacobiana na próxima iteração
+                        jac_it = -10 ** 6
+                else:
+                    # Newton por faixa: dR/dθ = s·(a/2π − 1) − a. No trecho
+                    # linear (s = a = 2π) é o passo R/2π de sempre.
+                    denom = np.maximum(a_3d + slope * (1.0 - a_3d / two_pi), 0.3 * a_3d)
+                    step = np.clip(np.nan_to_num(res / denom), -self.MAX_TWIST_STEP, self.MAX_TWIST_STEP)
+                    lam, trial = 1.0, None
+                    for _ in range(6):
+                        trial = evaluate(np.clip(twist + lam * step, -self.MAX_TWIST, self.MAX_TWIST))
+                        if trial["norm"] < state["norm"]:
+                            break
+                        lam *= 0.5
+                    state = trial
+            if state["err"] < best["err"]:
+                best = state
+        if state["err"] > best["err"]:
+            state = best
+        solution, error, last_alpha_e = state["sol"], state["err"], state["alpha_e"]
         solution.nonlinear_iterations = iterations
         solution.nonlinear_error = error
         solution.strip_alpha_effective = last_alpha_e
+        stalled_now = post and bool(np.any(state["slope"][ok] < 0))
         if error > 0.01:
-            logger.warning("α = %.1f°: correção não linear não convergiu (resíduo de cl %.3f).",
-                           alpha_deg, error)
+            if stalled_now and error < 0.05:
+                # Depois do pico a solução não é única (células de estol): o
+                # resíduo que sobra é pequeno e o CL integrado é estável.
+                logger.info("α = %.1f°: pós-estol, correção não linear com resíduo de cl %.3f.",
+                            alpha_deg, error)
+            else:
+                logger.warning("α = %.1f°: correção não linear não convergiu (resíduo de cl %.3f).",
+                               alpha_deg, error)
         return solution
 
     def _check_solution(self, solution: VLMSolution, alpha_deg: float) -> None:
@@ -587,9 +758,12 @@ class AircraftAnalyzer:
         adiante contaminaria a polar inteira em silêncio, e o usuário só
         perceberia pelo absurdo na carga útil.
         """
-        peak = float(np.max(np.abs(solution.strip_cl))) if solution.strip_cl.size else 0.0
+        local = solution.strip_cl
+        if solution.strip_q_ratio is not None:
+            local = local / solution.strip_q_ratio
+        peak = float(np.max(np.abs(local))) if local.size else 0.0
         if peak > self.IMPLAUSIBLE_CL:
-            index = int(np.argmax(np.abs(solution.strip_cl)))
+            index = int(np.argmax(np.abs(local)))
             raise VLMError(
                 f"A {alpha_deg:.1f}° o cálculo produziu cl local de {peak:.1f} "
                 f"na faixa em y = {self.mesh.strip_y[index]:+.3f} m, o que não "
@@ -610,8 +784,11 @@ class AircraftAnalyzer:
         viscous_moment = 0.0
         margins: List[float] = []
 
+        q_ratio = (solution.strip_q_ratio if solution.strip_q_ratio is not None
+                   else np.ones(mesh.n_strips))
         for index in range(mesh.n_strips):
-            cl_local = float(solution.strip_cl[index])
+            qr = float(q_ratio[index])
+            cl_local = float(solution.strip_cl[index]) / qr
             reynolds = float(self._reynolds[index])
             inner, outer, blend = mesh.strip_airfoils[index]
 
@@ -619,14 +796,24 @@ class AircraftAnalyzer:
             cl_max_local = float("nan")
             if self.bank is not None and self.config.viscous:
                 cd_local = self.bank.drag(inner, outer, blend, cl_local, reynolds)
+                alpha_e = getattr(solution, "strip_alpha_effective", None)
+                if self._post_stall and alpha_e is not None and index < len(alpha_e):
+                    # Depois do estol o cl volta a cair: pelo cl, a polar
+                    # devolveria o arrasto de antes do estol. No pós-estol o
+                    # arrasto sai do ângulo efetivo da seção.
+                    a_max = self.bank.alpha_cl_max(inner, outer, blend, reynolds)
+                    if math.isfinite(a_max) and alpha_e[index] > a_max:
+                        cd_post = self.bank.drag_at_alpha(inner, outer, blend, float(alpha_e[index]), reynolds)
+                        if math.isfinite(cd_post):
+                            cd_local = cd_post
                 cl_max_local = self.bank.cl_max(inner, outer, blend, reynolds)
                 cm_local = self.bank.moment(inner, outer, blend, cl_local, reynolds)
                 if math.isfinite(cd_local):
-                    viscous_drag += cd_local * mesh.strip_area[index]
+                    viscous_drag += cd_local * mesh.strip_area[index] * qr
                 if math.isfinite(cm_local):
                     # Momento de perfil da faixa, referido à corda média.
                     viscous_moment += (
-                        cm_local * mesh.strip_area[index] * mesh.strip_chord[index]
+                        cm_local * mesh.strip_area[index] * mesh.strip_chord[index] * qr
                     )
 
             margin = (
@@ -653,6 +840,7 @@ class AircraftAnalyzer:
                     reynolds=reynolds,
                     margin=float(margin),
                     surface=int(mesh.strip_surface[index]),
+                    q_ratio=qr,
                 )
             )
 

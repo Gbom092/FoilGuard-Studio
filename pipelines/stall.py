@@ -1,8 +1,10 @@
-"""Pipeline da progressão do estol (aba 9)."""
+"""Pipeline da progressão do estol (Aeronave 3D › Estol)."""
 
 from __future__ import annotations
 
 import copy
+
+import numpy as np
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -50,7 +52,11 @@ def run_stall(context: RunContext, aircraft: Aircraft, profiles_folder: Optional
         out.failures.append((name, f"perfil não encontrado em {folder}"))
     if not airfoils:
         raise ValueError(f"Nenhum perfil da aeronave foi encontrado em {folder}.")
-    chords = AircraftAnalyzer(plane, None, settings).mesh.strip_chord
+    from aircraft.slipstream import attach_to_settings
+
+    attach_to_settings(settings, config.performance, aircraft=plane)
+    pre = AircraftAnalyzer(plane, None, settings)
+    chords = pre.mesh.strip_chord * np.sqrt(pre._q0)
     levels = reynolds_levels(chords, settings.velocity_ms, settings.kinematic_viscosity, max(settings.n_reynolds, 3))
     bank, failures = build_polar_bank(
         context.runner, airfoils, levels, config.xfoil, config.analysis,
@@ -63,7 +69,9 @@ def run_stall(context: RunContext, aircraft: Aircraft, profiles_folder: Optional
         raise ValueError("Nenhuma polar de seção foi obtida; sem clmax não há análise de estol.")
 
     reporter.stage("Seção crítica e progressão do estol")
-    parasite = plane.fuselage.parasite_cd(plane.reference_area) if plane.fuselage is not None else 0.0
+    from aircraft.drag_buildup import parasite_for_analysis
+
+    parasite = parasite_for_analysis(plane, config.performance, speed=settings.velocity_ms)
     analyzer = StallAnalyzer(plane, bank, settings, cfg, parasite_cd=parasite, airfoils=airfoils)
     res = analyzer.run(progress=lambda d, t, msg: reporter.progress(d, t, msg, "ok"),
                        cancelled=reporter.cancelled)
@@ -94,7 +102,7 @@ def run_stall(context: RunContext, aircraft: Aircraft, profiles_folder: Optional
         reporter.stage("Gerando relatório")
         report = ReportBuilder(f"Progressão do estol: {plane.name}",
                                f"Método da seção crítica · V = {res.velocity:.1f} m/s",
-                               footer="Gerado pelo FoilGuard Studio (aba 9, VLM + polares do XFOIL).")
+                               footer="Gerado pelo FoilGuard Studio (Aeronave 3D › Estol, VLM + polares do XFOIL).")
         report_section(report, res, root / "figuras")
         if out.failures:
             report.heading("Falhas", 3)

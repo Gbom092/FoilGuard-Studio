@@ -282,7 +282,7 @@ class FlowTab(ttk.Frame):
         names = [n for n in winners if n in foils] + sorted(n for n in foils if n not in winners)
         self.profile_combo["values"] = names
         if not names:
-            messagebox.showinfo("Perfis", "Rode a seleção (aba 1) ou abra um .dat.")
+            messagebox.showinfo("Perfis", "Rode a Seleção (Perfil 2D) ou abra um .dat.")
             return
         self.profile_var.set(names[0])
         self._load_from_combo()

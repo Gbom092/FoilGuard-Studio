@@ -825,9 +825,16 @@ def build_cfd_report(polar_dir: Path | str, out_dir: Optional[Path | str] = None
                  "(SIMPLEC) não há fator de relaxação em p e nNonOrthogonalCorrectors = 0 "
                  "basta com a não ortogonalidade da malha.")
     if any(r["urans"] for r in rows):
-        rb.key_values({"Δt [c/U]": cs.get("urans_dt"), "Tempo simulado [c/U]": cs.get("urans_flow_throughs"),
-                       "Média": "2ª metade do tempo simulado",
-                       "Correctores PIMPLE (externos × pressão)": f"{cs.get('urans_outer_correctors')} × 2",
+        n_out = int(cs.get("urans_outer_correctors") or 1)
+        rb.key_values({"Esquema temporal": cs.get("urans_time_scheme", "Euler"),
+                       "Courant máximo": cs.get("urans_max_courant"),
+                       "Δt máx. [c/U]": cs.get("urans_dt"), "Tempo máximo [c/U]": cs.get("urans_flow_throughs"),
+                       "Média": ("duas últimas janelas de max(2 c/U, 3 períodos) quando estabiliza "
+                                 f"(ΔCL ≤ {cs.get('urans_stop_tol_cl')}, ΔCD ≤ "
+                                 f"{100 * float(cs.get('urans_stop_tol_cd') or 0):g} %, t ≥ "
+                                 f"{cs.get('urans_min_time')} c/U); senão 2ª metade"
+                                 if cs.get("urans_auto_stop") else "2ª metade do tempo simulado"),
+                       "Correctores PIMPLE (externos × pressão)": f"{n_out} × {3 if n_out == 1 else 2}",
                        "Amostragem": f"a cada {cs.get('urans_sample')} c/U"}, "URANS")
 
     # ----------------------------------------------------------------- malha
@@ -981,7 +988,9 @@ def build_cfd_report(polar_dir: Path | str, out_dir: Optional[Path | str] = None
                       "CL URANS": _fmt(u["cl"]), "σ(CL)": _fmt(u["cl_std"]), "CD URANS": _fmt(u["cd"]),
                       "f·c/U": _fmt(u.get("strouhal"), 3), "Courant máx.": _fmt(u.get("courant_max"), 2),
                       "Courant médio": _fmt(u.get("courant_mean"), 3),
-                      "tempo [c/U]": _fmt(u.get("t_end"), 2), "completo": "sim" if u.get("complete") else "não"})
+                      "tempo [c/U]": _fmt(u.get("t_end"), 2),
+                      "parada": ("estatística" if u.get("auto_stopped") else
+                                 ("tempo máx." if u.get("complete") else "interrompido"))})
     if urows:
         rb.heading("URANS e número de Courant", 3)
         rb.table(urows)

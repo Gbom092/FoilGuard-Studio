@@ -889,6 +889,76 @@ class CaseSettings:
     urans_outer_correctors: int = 1
     #: Courant máximo: o passo de tempo se ajusta para não passar dele.
     urans_max_courant: float = 1.0
+    #: Em que ângulos rodar o URANS: ``""`` segue ``urans_on_oscillation``
+    #: (compatibilidade); ``off``; ``oscilantes``; ``listados`` (os de
+    #: ``urans_alphas``); ``todos``.
+    urans_mode: str = ""
+    urans_alphas: Tuple[float, ...] = ()
+    #: Esquema temporal: ``backward`` (2ª ordem, padrão) ou ``Euler`` (1ª).
+    urans_time_scheme: str = "backward"
+    #: Parada estatística: para quando as médias de CL e CD nas duas últimas
+    #: janelas (max(2 c/U, 3 períodos)) diferirem menos que as tolerâncias.
+    urans_auto_stop: bool = True
+    urans_min_time: float = 6.0             # tempo mínimo antes de parar [c/U]
+    urans_stop_tol_cl: float = 0.005        # |ΔCL| absoluto entre janelas
+    urans_stop_tol_cd: float = 0.02         # |ΔCD|/CD entre janelas
+
+    def urans_wanted(self, alpha: float, status: str) -> bool:
+        """Se o ângulo ``alpha``, com o permanente em ``status``, vai para o URANS."""
+        mode = (self.urans_mode or ("oscilantes" if self.urans_on_oscillation else "off")).lower()
+        if mode == "todos":
+            return True
+        if mode == "listados":
+            return any(abs(float(a) - float(alpha)) < 1e-6 for a in self.urans_alphas)
+        if mode == "oscilantes":
+            return status == "oscilante"
+        return False
+
+
+#: Presets de velocidade do URANS: Courant máximo e correctores externos.
+URANS_PRESETS: Dict[str, Dict[str, float]] = {
+    "preciso": {"urans_max_courant": 1.0, "urans_outer_correctors": 1},
+    "rápido": {"urans_max_courant": 4.0, "urans_outer_correctors": 3},
+}
+
+
+def urans_statistics(hist: Sequence[Tuple[float, float, float, float]], cs: "CaseSettings"
+                     ) -> Dict[str, float]:
+    """Janela estatística do URANS e se as médias já estabilizaram.
+
+    A janela é ``max(2 c/U, 3/St)``: pelo menos três períodos da oscilação
+    dominante (Strouhal na corda, da FFT do CL), para a média de uma janela não
+    depender da fase em que ela começa e termina. Estável quando as médias das
+    duas últimas janelas diferem menos que ``urans_stop_tol_cl`` (CL, absoluto)
+    e ``urans_stop_tol_cd`` (CD, relativo), depois de ``urans_min_time``.
+    """
+    from flow.cfd_post import strouhal
+
+    out = {"stable": False, "window": float("nan"), "strouhal": float("nan"),
+           "d_cl": float("nan"), "d_cd": float("nan")}
+    if len(hist) < 8:
+        return out
+    arr = np.asarray(sorted(hist), float)
+    t = arr[:, 0]
+    half = arr[t >= 0.5 * t[-1]]
+    st = strouhal(half[:, 0], half[:, 1]) if len(half) >= 16 else float("nan")
+    window = 2.0
+    if math.isfinite(st) and st > 1e-3:
+        window = max(window, 3.0 / st)
+    out.update(window=window, strouhal=st)
+    if t[-1] - t[0] < 2.0 * window:
+        return out
+    last = arr[t > t[-1] - window]
+    prev = arr[(t > t[-1] - 2 * window) & (t <= t[-1] - window)]
+    if len(last) < 3 or len(prev) < 3:
+        return out
+    d_cl = abs(last[:, 1].mean() - prev[:, 1].mean())
+    cd_ref = max(abs(last[:, 2].mean()), 1e-6)
+    d_cd = abs(last[:, 2].mean() - prev[:, 2].mean()) / cd_ref
+    out.update(d_cl=float(d_cl), d_cd=float(d_cd))
+    out["stable"] = bool(t[-1] >= cs.urans_min_time and d_cl <= cs.urans_stop_tol_cl
+                         and d_cd <= cs.urans_stop_tol_cd)
+    return out
 
 
 def decay_compensated_inlet(tu_le: float, viscosity_ratio: float, reynolds: float,
@@ -1074,7 +1144,8 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings, radius: flo
     else:
         turb_div = "".join(f"    div(phi,{f}) {bounded}Gauss upwind;\n"
                            for f in ("k", "omega", "ReThetat", "gammaInt"))
-    ddt = "Euler" if transient else "steadyState"
+    ddt = (("backward" if str(settings.urans_time_scheme).lower() == "backward" else "Euler")
+           if transient else "steadyState")
     if int(settings.procs) > 1:
         (case / "system" / "decomposeParDict").write_text(
             _foam_header("dictionary", "decomposeParDict", "system")
@@ -1923,13 +1994,21 @@ def run_urans(case: Path, alpha: float, cs: CaseSettings, radius: float, launche
                         acc["gamma"] += gam
                 acc["n"] += 1
 
-    state = {"last": 0.0}
+    state: Dict[str, object] = {"last": 0.0, "stopped": False, "stats": {}}
 
     def poll(elapsed: float) -> None:
         if elapsed - state["last"] < 2.0:
             return
         state["last"] = elapsed
         sample()
+        if cs.urans_auto_stop and not state["stopped"] and hist:
+            stats = urans_statistics(hist, cs)
+            state["stats"] = stats
+            if stats["stable"] and request_stop(case):
+                state["stopped"] = True
+                message(f"α = {alpha:+.1f}°: médias do URANS estáveis em t = {hist[-1][0]:.1f} c/U "
+                        f"(ΔCL {stats['d_cl']:.4f}, ΔCD {100 * stats['d_cd']:.1f} %, janela "
+                        f"{stats['window']:.1f} c/U); parando.")
         if report is not None:
             st = log_status(case, application="pimpleFoam")
             t_now = hist[-1][0] if hist else 0.0
@@ -1942,10 +2021,13 @@ def run_urans(case: Path, alpha: float, cs: CaseSettings, radius: float, launche
                    max_iterations=1000, t=t_now, t_end=end, eta=eta, residuals=st["residuals"], elapsed=elapsed,
                    cl=hist[-1][1] if hist else float("nan"), courant=st.get("courant_max"))
 
-    message(f"α = {alpha:+.1f}°: oscilou no permanente; URANS (pimpleFoam, Courant ≤ "
-            f"{cs.urans_max_courant:g}, Δt ≤ {cs.urans_dt:g} c/U, {end:g} c/U, média da 2ª metade)…")
+    message(f"α = {alpha:+.1f}°: URANS (pimpleFoam, {cs.urans_time_scheme}, Courant ≤ "
+            f"{cs.urans_max_courant:g}, {max(int(cs.urans_outer_correctors), 1)} corrector(es) externo(s), "
+            f"Δt ≤ {cs.urans_dt:g} c/U, até {end:g} c/U"
+            + (", parada estatística" if cs.urans_auto_stop else ", média da 2ª metade") + ")…")
     code = run_solver(case, launcher, rc, timeout=4 * 3600.0, cancelled=cancelled, on_poll=poll,
-                      application="pimpleFoam", procs=cs.procs)
+                      application="pimpleFoam", procs=cs.procs,
+                      soft_stop=lambda: bool(state["stopped"]))
     sample()
     if int(cs.procs) > 1:
         reconstruct(case, launcher, rc)
@@ -1955,7 +2037,12 @@ def run_urans(case: Path, alpha: float, cs: CaseSettings, radius: float, launche
         raise RuntimeError(f"URANS sem amostras (código {code}) {st.get('error', '')}")
     arr = np.asarray(sorted(hist))
     write_monitors(case / "urans_monitors.csv", arr.tolist(), ("tempo", "CL", "CD", "CM"))
-    second = arr[arr[:, 0] >= 0.5 * arr[-1, 0]]
+    stats = urans_statistics(hist, cs)
+    if state["stopped"] and math.isfinite(stats["window"]):
+        # Parada estatística: a média é a das duas últimas janelas estáveis.
+        second = arr[arr[:, 0] > arr[-1, 0] - 2.0 * stats["window"]]
+    else:
+        second = arr[arr[:, 0] >= 0.5 * arr[-1, 0]]
     if len(second) < 3:
         second = arr[len(arr) // 2:]
     out.update({
@@ -1964,7 +2051,12 @@ def run_urans(case: Path, alpha: float, cs: CaseSettings, radius: float, launche
         "cd_std": float(second[:, 2].std()), "cm_std": float(second[:, 3].std()),
         "t_end": float(arr[-1, 0]), "t_avg_start": float(second[0, 0]),
         "strouhal": strouhal(second[:, 0], second[:, 1]),
-        "complete": bool(arr[-1, 0] >= end - 1.5 * cs.urans_sample),
+        "complete": bool(state["stopped"] or arr[-1, 0] >= end - 1.5 * cs.urans_sample),
+        "auto_stopped": bool(state["stopped"]),
+        "window": float(stats["window"]), "d_cl_windows": float(stats["d_cl"]),
+        "d_cd_windows": float(stats["d_cd"]),
+        "time_scheme": str(cs.urans_time_scheme), "max_courant_set": float(cs.urans_max_courant),
+        "outer_correctors": int(max(int(cs.urans_outer_correctors), 1)),
     })
     from flow.cfd_post import courant_history
 
@@ -2326,7 +2418,7 @@ def run_polar(
                 info["wall_mean_samples"] = int(z["n"])
         except Exception as exc:  # noqa: BLE001 - só o relatório usa
             info["wall_mean_error"] = str(exc)
-        if point.status == "oscilante" and cs.urans_on_oscillation and not cancelled():
+        if cs.urans_wanted(alpha, point.status) and not cancelled():
             try:
                 u = run_urans(case, alpha, cs, ms.radius, launcher, rc, cancelled, message, report)
                 info["urans"] = u
@@ -2341,7 +2433,7 @@ def run_polar(
                             f"Courant máx. {point.courant_max:.1f}")
             except Exception as exc:  # noqa: BLE001 - fica o resultado permanente
                 info["urans_error"] = str(exc)
-                message(f"α = {alpha:+.1f}°: URANS falhou ({exc}); fica o permanente (oscilante).")
+                message(f"α = {alpha:+.1f}°: URANS falhou ({exc}); fica o permanente ({point.status}).")
         info["status"] = point.status
         write_json(case / "case_info.json", info)
         if export_dir is not None:
