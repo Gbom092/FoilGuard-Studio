@@ -313,7 +313,7 @@ def wb_rows(result) -> List[tuple]:
     rows = [(k, f"{v:.4g}" if isinstance(v, float) else v) for k, v in wb.summary().items()]
     rows += [(f"  {c.name}", f"{c.mass_kg:.2f} kg, CG {c.cg_x:.4f} m, ME {100 * c.static_margin:.1f} %")
              for c in wb.cases]
-    return rows + [("atenção", w[:80]) for w in wb.warnings]
+    return rows + [("atenção", w) for w in wb.warnings]
 
 
 def dyn_rows(result) -> List[tuple]:
@@ -323,7 +323,7 @@ def dyn_rows(result) -> List[tuple]:
     rows = [(k, f"{v:.4g}" if isinstance(v, float) else v) for k, v in d.summary().items()]
     rows += [(f"  {m.name}: {m.criterion}", m.to_row()["atende"]) for m in d.modes if m.criterion]
     rows += [(k, f"{v:+.4f}") for k, v in list(d.longitudinal.items()) + list(d.lateral.items())]
-    return rows + [("atenção", w[:80]) for w in d.warnings]
+    return rows + [("atenção", w) for w in d.warnings]
 
 
 def ctrl_rows(result) -> List[tuple]:
@@ -331,4 +331,4 @@ def ctrl_rows(result) -> List[tuple]:
     if c is None:
         return []
     rows = [(k, f"{v:.4g}" if isinstance(v, float) else v) for k, v in c.summary().items()]
-    return rows + [("atenção", w[:80]) for w in c.warnings]
+    return rows + [("atenção", w) for w in c.warnings]

@@ -513,6 +513,10 @@ def set_dark(root: tk.Misc, dark: bool, save: bool = True) -> None:
     """Liga ou desliga o modo noturno na janela e em todas as abertas."""
     _state["dark"] = bool(dark)
     _style_ttk(root, dark)
+    # Trocar de tema refaz os layouts: as abas escondidas da navegação lateral voltam.
+    from gui.sidebar import hide_tab_strips
+
+    hide_tab_strips(ttk.Style(root))
     windows_menus(dark)
     for top in [root] + [w for w in _all_toplevels(root)]:
         recolor_tree(top, dark)

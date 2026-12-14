@@ -34,7 +34,7 @@ class AirfoilPicker(ttk.Frame):
         ttk.Entry(self, textvariable=self.var).grid(row=0, column=1, sticky="ew", padx=4)
         ttk.Button(self, text="Abrir…", command=self._browse).grid(row=0, column=2, padx=2)
         ttk.Button(self, text="Vencedor da seleção", command=self._winner).grid(row=0, column=3, padx=2)
-        ttk.Button(self, text="Perfil ativo", command=self._active).grid(row=0, column=4, padx=2)
+        ttk.Button(self, text="Último perfil", command=self._active).grid(row=0, column=4, padx=2)
         self.columnconfigure(1, weight=1)
         active = getattr(app, "active", None)
         if active is not None and active.spec:
@@ -43,8 +43,8 @@ class AirfoilPicker(ttk.Frame):
     def _active(self) -> None:
         active = getattr(self.app, "active", None)
         if active is None or not active.spec:
-            messagebox.showinfo("Perfil", "Nenhum perfil ativo. Escolha um em 'Trocar perfil…' na barra do topo.",
-                                parent=self)
+            messagebox.showinfo("Perfil", "Ainda não há último perfil: rode a Seleção ou a Otimização, ou salve "
+                                "um perfil no Editor.", parent=self)
             return
         self.var.set(active.spec)
 
@@ -388,9 +388,7 @@ class AirfoilEditorTab(ttk.Frame):
                                             filetypes=[("Perfil", "*.dat")])
         if path:
             self.current.to_dat(path)
-            bar = getattr(self.app, "profile_bar", None)
-            if bar is not None:
-                bar.propose(path, "edição")
+            self.app.active.remember(path, "edição")
             return Path(path)
         return None
 
@@ -437,6 +435,4 @@ class AirfoilEditorTab(ttk.Frame):
         folder = Path(self.app.app_config.runtime.inputs_dir) / "profiles_selection"
         path = self.current.to_dat(folder / f"{self.current.name}.dat")
         messagebox.showinfo("Perfil", f"Gravado em {path}. Ele entra na próxima Seleção (TOPSIS).", parent=self)
-        bar = getattr(self.app, "profile_bar", None)
-        if bar is not None:
-            bar.propose(str(path), "edição")
+        self.app.active.remember(str(path), "edição")

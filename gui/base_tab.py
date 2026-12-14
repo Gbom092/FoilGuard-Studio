@@ -28,7 +28,7 @@ from typing import Any, Dict, List, Optional
 
 from core.config import AppConfig
 from core.logging_setup import ROOT_LOGGER_NAME, CallbackHandler, get_logger
-from gui.widgets import PADDING, LogPanel, ProgressPanel, ScrollableFrame
+from gui.widgets import LogPanel, ProgressPanel, ScrollableFrame
 from pipelines.context import PipelineCancelled, ProgressReporter, RunContext, build_context
 
 logger = get_logger(__name__)
@@ -87,12 +87,22 @@ class BaseTab(ttk.Frame):
         self.rowconfigure(1, weight=1)
         self.columnconfigure(0, weight=1)
 
+        # Cabeçalho: título, estimativa e a ação principal, sempre à vista.
         header = ttk.Frame(self)
-        header.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 2))
-        ttk.Label(header, text=self.title_text, font=("", 12, "bold")).pack(side="left", anchor="w")
-        ttk.Button(header, text="?", width=3, command=self.open_help).pack(side="right")
-        ttk.Label(header, text="Ctrl+R roda · F1 abre o manual desta aba", foreground="#888888",
-                  font=("", 8)).pack(side="right", padx=8)
+        header.grid(row=0, column=0, sticky="ew", padx=10, pady=(8, 2))
+        header.columnconfigure(1, weight=1)
+        ttk.Label(header, text=self.title_text, font=("", 13, "bold")).grid(row=0, column=0, sticky="w")
+        actions = ttk.Frame(header)
+        actions.grid(row=0, column=2, sticky="e")
+        self.run_button = ttk.Button(actions, text="▶  Rodar", command=self.start, style="Accent.TButton")
+        self.run_button.pack(side="left", padx=(0, 4))
+        self.cancel_button = ttk.Button(actions, text="■  Cancelar", command=self.cancel, state="disabled")
+        self.cancel_button.pack(side="left", padx=4)
+        ttk.Button(actions, text="?", width=3, command=self.open_help).pack(side="left", padx=(4, 0))
+        self.preflight = tk.StringVar(value="")
+        self.preflight_label = ttk.Label(header, textvariable=self.preflight, justify="left", font=("", 9),
+                                         foreground="#555555", wraplength=900)
+        self.preflight_label.grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
         paned = ttk.PanedWindow(self, orient="horizontal")
         paned.grid(row=1, column=0, sticky="nsew", padx=8, pady=6)
@@ -102,13 +112,19 @@ class BaseTab(ttk.Frame):
         paned.add(left, weight=3)
         paned.add(right, weight=2)
 
-        # A posição inicial do divisor sai da largura pedida pelos widgets da
-        # esquerda, que pode ser pequena; na primeira vez que a aba aparece,
-        # a coluna dos controles fica com 55 % da largura.
-        def place_sash(event, paned=paned):
+        # Divisor: a coluna dos controles recebe a largura que os campos pedem
+        # (entre 38 % e 62 % da janela); o resto vai para resultados e gráficos.
+        # Se ainda faltar espaço, a coluna ganha rolagem horizontal, nunca corta.
+        def place_sash(event, paned=paned, left=left):
             if event.width > 200 and not getattr(paned, "_sash_done", False):
                 paned._sash_done = True
-                paned.after_idle(lambda: paned.sashpos(0, max(int(event.width * 0.55), 480)))
+
+                def put():
+                    need = left.required_width() + 24
+                    pos = int(min(max(need, 0.38 * event.width), 0.62 * event.width))
+                    paned.sashpos(0, pos)
+
+                paned.after(50, put)
 
         paned.bind("<Configure>", place_sash, add="+")
 
@@ -118,86 +134,68 @@ class BaseTab(ttk.Frame):
         self._build_monitor(right)
 
     def _build_common_controls(self, parent: ttk.Frame) -> None:
-        """Pasta de entrada e parâmetros do XFOIL/análise."""
-        folder_box = ttk.LabelFrame(parent, text="Pasta de perfis")
-        folder_box.pack(fill="x", padx=6, pady=6)
-        ttk.Entry(folder_box, textvariable=self.folder_var).grid(
-            row=0, column=0, sticky="ew", **PADDING
-        )
-        ttk.Button(folder_box, text="Selecionar pasta…", command=self._choose_folder).grid(
-            row=0, column=1, **PADDING
-        )
-        ttk.Button(folder_box, text="Só o perfil ativo", command=self.use_active_profile).grid(
-            row=1, column=1, **PADDING
-        )
+        """Pasta de perfis numa linha só; filtro sob demanda."""
         self.filter_var = tk.StringVar()
-        ttk.Label(folder_box, text="Apenas estes perfis (opcional):").grid(
-            row=1, column=0, sticky="w", **PADDING
-        )
-        ttk.Entry(folder_box, textvariable=self.filter_var).grid(
-            row=2, column=0, columnspan=2, sticky="ew", **PADDING
-        )
-        ttk.Label(
-            folder_box,
-            text="Nomes separados por vírgula. Vazio = todos os perfis da pasta.",
-            foreground="#666666", font=("", 8),
-        ).grid(row=3, column=0, columnspan=2, sticky="w", padx=6)
-        folder_box.columnconfigure(0, weight=1)
-
+        folder_box = ttk.Frame(parent)
+        folder_box.pack(fill="x", padx=6, pady=(4, 6))
+        folder_box.columnconfigure(1, weight=1)
+        ttk.Label(folder_box, text="Perfis:", font=("", 9, "bold")).grid(row=0, column=0, sticky="w", padx=(2, 6))
+        self.folder_summary = tk.StringVar(value="")
+        ttk.Label(folder_box, textvariable=self.folder_summary).grid(row=0, column=1, sticky="w")
+        ttk.Button(folder_box, text="Alterar pasta…", command=self._choose_folder).grid(row=0, column=2, padx=2)
+        self._filter_toggle = ttk.Button(folder_box, text="Filtrar…", command=self._toggle_filter)
+        self._filter_toggle.grid(row=0, column=3, padx=2)
+        self._filter_row = ttk.Frame(folder_box)
+        ttk.Label(self._filter_row, text="Só estes (separados por vírgula; vazio = todos):",
+                  font=("", 8)).pack(anchor="w")
+        ttk.Entry(self._filter_row, textvariable=self.filter_var).pack(fill="x")
+        self.folder_var.trace_add("write", lambda *_a: self._refresh_folder_summary())
+        self.filter_var.trace_add("write", lambda *_a: self._refresh_folder_summary())
         if not self.uses_profiles:
             folder_box.pack_forget()
 
-        project = ttk.Frame(parent)
-        project.pack(fill="x", padx=6, pady=(0, 4))
-        self.project_summary = tk.StringVar(value="")
-        ttk.Label(project, textvariable=self.project_summary, foreground="#666666", font=("", 8),
-                  wraplength=420, justify="left").pack(side="left", fill="x", expand=True)
-        ttk.Button(project, text="Parâmetros do projeto…", command=self._goto_project).pack(side="right")
-        self.after(300, self._refresh_project_summary)
-
-        out_box = ttk.Frame(parent)
-        out_box.pack(fill="x", padx=6)
+        # Gráficos e relatório: caixa recolhida no fim da coluna (ver _build_actions).
         self.generate_plots = tk.BooleanVar(value=True)
-        ttk.Checkbutton(out_box, text="Gerar gráficos", variable=self.generate_plots).pack(side="left", padx=4)
         self.generate_report = tk.BooleanVar(value=True)
-        ttk.Checkbutton(out_box, text="Gerar relatório", variable=self.generate_report).pack(side="left", padx=4)
 
-    #: A aba lê perfis de uma pasta (mostra a caixa de pasta).
+    #: A aba lê perfis de uma pasta (mostra a linha de pasta).
     uses_profiles = True
+
+    def _toggle_filter(self, show: Optional[bool] = None) -> None:
+        visible = bool(self._filter_row.winfo_manager())
+        show = (not visible) if show is None else show
+        if show:
+            self._filter_row.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(4, 0))
+        else:
+            self._filter_row.grid_remove()
+
+    def _refresh_folder_summary(self) -> None:
+        folder = (self.folder_var.get() or "").strip()
+        if not folder:
+            self.folder_summary.set("(nenhuma pasta)")
+            return
+        from core.cost import count_profiles
+
+        wanted = self.profile_filter()
+        n = count_profiles(folder, wanted)
+        name = Path(folder).name or folder
+        text = f"{name} · {n} perfil(is)" + (" (filtrados)" if wanted else "")
+        self.folder_summary.set(text)
+        if wanted and not self._filter_row.winfo_manager():
+            self._toggle_filter(True)
 
     def _goto_project(self) -> None:
         goto = getattr(self.app, "show_project", None)
         if goto is not None:
             goto()
 
-    def _refresh_project_summary(self) -> None:
-        panel = getattr(self.app, "project_panel", None)
-        if panel is not None:
-            self.project_summary.set("Projeto: " + panel.summary())
-        if self.winfo_exists():
-            self.after(2000, self._refresh_project_summary)
-
     def _build_actions(self, parent: ttk.Frame) -> None:
-        """Estimativa de custo, avisos dos campos e botões de execução."""
-        self.preflight = tk.StringVar(value="")
-        self.preflight_label = ttk.Label(parent, textvariable=self.preflight, wraplength=520, justify="left",
-                                         font=("", 9))
-        self.preflight_label.pack(fill="x", padx=10, pady=(8, 0))
-        box = ttk.Frame(parent)
-        box.pack(fill="x", padx=6, pady=(4, 10))
-        self.run_button = ttk.Button(box, text="▶  Executar", command=self.start)
-        self.run_button.pack(side="left", padx=4)
-        self.cancel_button = ttk.Button(
-            box, text="■  Cancelar", command=self.cancel, state="disabled"
-        )
-        self.cancel_button.pack(side="left", padx=4)
-        self.report_button = ttk.Button(
-            box, text="Abrir relatório", command=self.open_report, state="disabled"
-        )
-        self.report_button.pack(side="left", padx=4)
-        ttk.Button(box, text="Abrir pasta de saída", command=self.open_outputs).pack(
-            side="left", padx=4
-        )
+        """Gráficos e relatório numa caixa de ajuste (recolhida por padrão)."""
+        box = ttk.LabelFrame(parent, text="Relatório e gráficos")
+        box.pack(fill="x", padx=6, pady=(6, 10))
+        ttk.Checkbutton(box, text="Gerar gráficos", variable=self.generate_plots).pack(side="left", padx=6, pady=4)
+        ttk.Checkbutton(box, text="Gerar relatório", variable=self.generate_report).pack(side="left", padx=6,
+                                                                                         pady=4)
 
     def _build_monitor(self, parent: ttk.Frame) -> None:
         """Painel de progresso, log e resultados."""
@@ -215,19 +213,48 @@ class BaseTab(ttk.Frame):
         row.pack(fill="x", padx=4, pady=(0, 4))
         self.summary_report = ttk.Button(row, text="Abrir relatório", command=self.open_report)
         self.summary_report.pack(side="left", padx=2)
+        self.report_button = self.summary_report
         ttk.Button(row, text="Abrir pasta", command=self.open_outputs).pack(side="left", padx=2)
         ttk.Button(row, text="Histórico…", command=lambda: self.app.show_history()).pack(side="left", padx=2)
 
-        self.results = ttk.Frame(parent)
-        self.results.grid(row=2, column=0, sticky="ew", padx=6)
-        self.build_results_panel(self.results)
+        # Resultados, gráficos e log em páginas: o que acabou de sair fica à frente.
+        from gui.figure_gallery import FigureGallery
 
-        log_box = ttk.LabelFrame(parent, text="Log de execução")
-        log_box.grid(row=3, column=0, sticky="nsew", padx=6, pady=6)
+        self.monitor_book = ttk.Notebook(parent)
+        self.monitor_book.grid(row=3, column=0, sticky="nsew", padx=6, pady=6)
+        self.results = ttk.Frame(self.monitor_book)
+        self.build_results_panel(self.results)
+        self._has_results = bool(self.results.winfo_children())
+        if self._has_results:
+            self.monitor_book.add(self.results, text="  Resultados  ")
+        self.gallery = FigureGallery(self.monitor_book)
+        self.monitor_book.add(self.gallery, text="  Gráficos  ")
+        log_box = ttk.Frame(self.monitor_book)
         log_box.rowconfigure(0, weight=1)
         log_box.columnconfigure(0, weight=1)
         self.log = LogPanel(log_box)
         self.log.grid(row=0, column=0, sticky="nsew")
+        self.monitor_book.add(log_box, text="  Log  ")
+        self._log_page = log_box
+
+    def show_figures(self, result: Any) -> int:
+        """Põe na aba de gráficos as figuras da última execução; devolve quantas."""
+        try:
+            paths = self.figures_for(result)
+        except Exception:  # noqa: BLE001 - galeria nunca derruba a aba
+            logger.debug("figuras da aba", exc_info=True)
+            paths = []
+        self.gallery.set_figures(paths)
+        n = len(paths)
+        self.monitor_book.tab(self.gallery, text=f"  Gráficos ({n})  " if n else "  Gráficos  ")
+        return n
+
+    def figures_for(self, result: Any) -> List[Path]:
+        """Figuras de ``result``; por padrão, as declaradas e os PNGs gravados durante a execução."""
+        from gui.figure_gallery import figures_of
+
+        outputs_dir = Path(self.app.app_config.runtime.outputs_dir)
+        return figures_of(result, outputs_dir, getattr(self, "_wall_started", 0.0))
 
     # ------------------------------------------------------------------ #
     # Ganchos das subclasses
@@ -287,7 +314,12 @@ class BaseTab(ttk.Frame):
         self._failures = 0
         self._failed_items = set()
         self._started_at = time.perf_counter()
+        self._wall_started = time.time()
         self.log.clear()
+        try:
+            self.monitor_book.select(self._log_page)
+        except tk.TclError:
+            pass
         self.progress.reset()
         self.run_button.configure(state="disabled")
         self.cancel_button.configure(state="normal", text="■  Cancelar")
@@ -385,6 +417,14 @@ class BaseTab(ttk.Frame):
             self.progress.stage.set("concluído")
             self.on_success(event[1])
             self._after_success(event[1])
+            n = self.show_figures(event[1])
+            try:
+                if n:
+                    self.monitor_book.select(self.gallery)
+                elif self._has_results:
+                    self.monitor_book.select(self.results)
+            except tk.TclError:
+                pass
 
         elif kind == "cancelled":
             self._finish()
@@ -441,16 +481,6 @@ class BaseTab(ttk.Frame):
         if opener is not None:
             opener(self.attr_name)
 
-    def use_active_profile(self) -> None:
-        """Aponta a pasta e o filtro para o perfil ativo do projeto."""
-        active = getattr(self.app, "active", None)
-        path = active.dat_file() if active is not None else None
-        if path is None:
-            messagebox.showinfo("Perfil ativo", "Nenhum perfil ativo. Escolha um na barra do topo (Trocar perfil…).")
-            return
-        self.folder_var.set(str(Path(path).resolve().parent))
-        self.filter_var.set(Path(path).stem)
-
     #: Abas cujo ``apply_to_config`` é lido a cada poucos segundos para a estimativa.
     PREFLIGHT_APPLY = ("selection_tab", "optimization_tab", "sensitivity_tab", "mission_tab")
 
@@ -464,7 +494,7 @@ class BaseTab(ttk.Frame):
             for w in panel.winfo_children():
                 for e in [w] + list(w.winfo_children()):
                     if isinstance(e, LabeledEntry) and e.problem() and e.get(default=None) is None:
-                        bad.append(f"{e.label_text} (Início › Parâmetros do projeto): {e.problem()}")
+                        bad.append(f"{e.label_text} (Parâmetros do projeto): {e.problem()}")
         stack = [self]
         while stack:
             w = stack.pop()

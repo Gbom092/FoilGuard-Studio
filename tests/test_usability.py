@@ -132,3 +132,16 @@ def test_candidatos_da_otimizacao_pulam_quem_nao_melhorou(tmp_path):
     out = optimized_candidates(app, SimpleNamespace(results=[a, b, c], topsis=topsis))
     assert [label.split(":")[0] for label, _p in out] == ["3º A_optimized"]   # C não tem .dat, B não melhorou
     assert "CLmax +3,0 %" in out[0][0]
+
+
+def test_projeto_guarda_a_geometria_da_aeronave(tmp_path):
+    from aircraft.geometry import Aircraft, example_aircraft
+
+    plane = example_aircraft()
+    plane.name = "DV_TESTE"
+    plane.surfaces[0].sections[0].chord = 0.777
+    c = AppConfig()
+    c.project.aircraft = plane.to_dict()
+    d = AppConfig.load(c.save(tmp_path / "p.yaml"))
+    back = Aircraft.from_dict(d.project.aircraft)
+    assert back.name == "DV_TESTE" and back.surfaces[0].sections[0].chord == pytest.approx(0.777)

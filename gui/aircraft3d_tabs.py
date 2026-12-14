@@ -49,6 +49,16 @@ class GeometryPage(ttk.Frame):
         return f"aeronave: {tab.aircraft.name}" if tab is not None else ""
 
 
+def aircraft_plots(*stems: str) -> Callable[[Any], List[Path]]:
+    """Figuras da análise completa (``outputs['plots']``) com estes nomes de arquivo."""
+
+    def pick(result: Any) -> List[Path]:
+        plots = [Path(p) for p in ((getattr(result, "outputs", {}) or {}).get("plots") or [])]
+        return [p for s in stems for p in plots if p.stem == s]
+
+    return pick
+
+
 class SettingsPage(ttk.Frame):
     """Parâmetros que entram na análise completa da aeronave, com atalho para rodá-la."""
 
@@ -63,8 +73,8 @@ class SettingsPage(ttk.Frame):
         self._figures = figures
         self._shown = None
         self.rowconfigure(1, weight=1)
-        self.columnconfigure(0, weight=3)
-        self.columnconfigure(1, weight=2)
+        self.columnconfigure(0, weight=0)
+        self.columnconfigure(1, weight=1)
         self.title_text = title
         ttk.Label(self, text=title, font=("", 12, "bold")).grid(row=0, column=0, sticky="w", padx=8, pady=(8, 2))
         self.scroll = ScrollableFrame(self)
@@ -72,21 +82,47 @@ class SettingsPage(ttk.Frame):
         self.inner = self.scroll.inner
         if aircraft_info:
             AircraftInfoBox(self.inner, app).pack(fill="x", padx=6, pady=6)
+        # Coluna dos parâmetros com a largura que os campos pedem (até 55 % da
+        # página); o resto vai para resultados e gráficos.
+        def fit(_e=None):
+            need = self.scroll.required_width() + 4
+            limit = int(0.55 * max(self.winfo_width(), 800))
+            self.scroll.canvas.configure(width=min(need, limit))
+
+        self.scroll.inner.bind("<Configure>", fit, add="+")
+        self.bind("<Configure>", fit, add="+")
         right = ttk.Frame(self)
         right.grid(row=1, column=1, sticky="nsew", padx=8, pady=6)
-        ttk.Label(right, text=note, wraplength=380, justify="left", foreground="#555555").pack(anchor="w")
+        right.rowconfigure(2, weight=1)
+        right.columnconfigure(0, weight=1)
+        note_label = ttk.Label(right, text=note, wraplength=380, justify="left", foreground="#555555")
+        note_label.grid(row=0, column=0, sticky="ew")
+        note_label.bind("<Configure>", lambda e: note_label.configure(wraplength=max(e.width - 4, 200)))
         bar = ttk.Frame(right)
-        bar.pack(anchor="w", pady=8)
+        bar.grid(row=1, column=0, sticky="w", pady=8)
         ttk.Button(bar, text=run_label or "▶  Rodar a análise da aeronave", command=self._run).pack(side="left")
-        if figures is not None:
-            self.fig_button = ttk.Button(bar, text="Ver gráficos…", command=self._view, state="disabled")
-            self.fig_button.pack(side="left", padx=6)
-        self.tree = ttk.Treeview(right, columns=("k", "v"), show="headings", height=14)
+        book = ttk.Notebook(right)
+        book.grid(row=2, column=0, sticky="nsew")
+        self.book = book
+        table = ttk.Frame(book)
+        table.rowconfigure(0, weight=1)
+        table.columnconfigure(0, weight=1)
+        self.tree = ttk.Treeview(table, columns=("k", "v"), show="headings", height=14)
         self.tree.heading("k", text="Resultado da última análise")
         self.tree.heading("v", text="Valor")
-        self.tree.column("k", width=230)
-        self.tree.column("v", width=140, anchor="e")
-        self.tree.pack(fill="both", expand=True)
+        self.tree.column("k", width=230, stretch=True)
+        self.tree.column("v", width=160, anchor="e", stretch=True)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ysb = ttk.Scrollbar(table, orient="vertical", command=self.tree.yview)
+        ysb.grid(row=0, column=1, sticky="ns")
+        self.tree.configure(yscrollcommand=ysb.set)
+        book.add(table, text="  Resultados  ")
+        self.gallery = None
+        if figures is not None:
+            from gui.figure_gallery import FigureGallery
+
+            self.gallery = FigureGallery(book, "Os gráficos aparecem aqui depois de rodar a análise.")
+            book.add(self.gallery, text="  Gráficos  ")
         self.after(1500, self._refresh)
 
     def home_status(self) -> str:
@@ -100,15 +136,17 @@ class SettingsPage(ttk.Frame):
         self.app.goto(self._source)
         tab.start()
 
-    def _view(self) -> None:
-        result = getattr(getattr(self.app, self._source), "last_result", None)
-        if result is not None and self._figures is not None:
-            ImageViewer(self, self.title_text, [p for p in self._figures(result) if Path(p).is_file()])
-
     def _refresh(self) -> None:
         result = getattr(getattr(self.app, self._source), "last_result", None)
-        if result is not None and result is not self._shown and hasattr(self, "fig_button"):
-            self.fig_button.state(["!disabled"])
+        if result is not None and result is not self._shown and self.gallery is not None:
+            try:
+                paths = [Path(p) for p in self._figures(result) if Path(p).is_file()]
+            except Exception:  # noqa: BLE001
+                paths = []
+            self.gallery.set_figures(paths)
+            self.book.tab(self.gallery, text=f"  Gráficos ({len(paths)})  " if paths else "  Gráficos  ")
+            if paths:
+                self.book.select(self.gallery)
         if result is not None and result is not self._shown:
             self._shown = result
             self.tree.delete(*self.tree.get_children())
@@ -129,7 +167,7 @@ def structure_rows(result) -> List[tuple]:
     spar = st.spar
     rows = [("Longarina", spar.section.label), ("Flecha na ponta [mm]", f"{spar.tip_deflection * 1000:.1f}"),
             ("Massa vazia estimada [kg]", f"{st.empty_mass_kg:.3f}")]
-    rows += [("atenção", w[:80]) for w in st.warnings]
+    rows += [("atenção", w) for w in st.warnings]
     return rows
 
 
@@ -141,7 +179,7 @@ def takeoff_rows(result) -> List[tuple]:
     cw = getattr(result, "crosswind", None)
     if cw is not None:
         rows.append(("Derrapagem por vento de través [°]", f"{cw.beta_deg:.1f}"))
-        rows += [("atenção", w[:80]) for w in cw.warnings()]
+        rows += [("atenção", w) for w in cw.warnings()]
     return rows
 
 
@@ -471,7 +509,7 @@ class WingletTab(BaseTab):
         for key, value in study.summary().items():
             self.tree.insert("", "end", values=(key, f"{value:.4g}" if isinstance(value, float) else value))
         for warning in study.warnings:
-            self.tree.insert("", "end", values=("atenção", warning[:80]))
+            self.tree.insert("", "end", values=("atenção", warning))
         if study.best is not None:
             self.view_button.state(["!disabled"])
             show_winglet_results(self, result)
@@ -570,7 +608,7 @@ def static_rows(result) -> List[tuple]:
         rows += [("Cnβ [/rad] (positivo = estável)", f"{lat.cn_beta:+.4f}"),
                  ("Clβ [/rad] (negativo = estável)", f"{lat.cl_beta:+.4f}"),
                  ("Cyβ [/rad]", f"{lat.cy_beta:+.4f}")]
-        rows += [("atenção", w[:80]) for w in lat.warnings()]
+        rows += [("atenção", w) for w in lat.warnings()]
     return rows
 
 

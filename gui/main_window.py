@@ -10,7 +10,7 @@ from typing import Any, List, Optional
 
 from core.config import DEFAULT_CONFIG_PATH, AppConfig, ConfigError, load_config
 from gui import prefs
-from gui.active_profile import ActiveProfile, ActiveProfileBar, optimized_candidates, winner_file
+from gui.active_profile import ActiveProfile, optimized_candidates, winner_file
 from core.logging_setup import get_logger, setup_logging
 from core.missions import apply_mission
 from gui.aero_extra_tabs import DragPolarTab, HingeTab, SlipstreamTab
@@ -207,29 +207,35 @@ class MainWindow(tk.Tk):
     def _build_layout(self) -> None:
         """Abas em dois níveis, agrupadas pela etapa do projeto, e barras de estado."""
         from gui.aircraft3d_tabs import (
-            GeometryPage, SettingsPage, TailWakeTab, WingletTab, static_rows, structure_rows, takeoff_rows,
+            GeometryPage, aircraft_plots, SettingsPage, TailWakeTab, WingletTab, static_rows, structure_rows, takeoff_rows,
             vn_rows,
         )
         from gui.flight_tabs import FlightTab, ctrl_rows, dyn_rows, flight_figures, wb_rows
         from gui.home import HomePage
 
+        from gui.sidebar import Sidebar, hide_tab_strips
+
         self.rowconfigure(3, weight=1)
         self.columnconfigure(0, weight=1)
 
-        self.profile_bar = ActiveProfileBar(self, self)
-        self.profile_bar.grid(row=1, column=0, sticky="ew")
-        self.context_bar = self.profile_bar.context
+        self._build_project_bar()
 
-        notebook = ttk.Notebook(self)
+        body = ttk.Frame(self)
+        body.grid(row=3, column=0, sticky="nsew")
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(2, weight=1)
+        hide_tab_strips(ttk.Style(self))
+        notebook = ttk.Notebook(body, style="Bare.TNotebook")
         self.notebook = notebook
-        notebook.grid(row=3, column=0, sticky="nsew")
+        notebook.grid(row=0, column=2, sticky="nsew")
+        ttk.Separator(body, orient="vertical").grid(row=0, column=1, sticky="ns")
         self._locations = {}
         self._chains = {}
 
         def group(title):
             frame = ttk.Frame(notebook)
             notebook.add(frame, text=f"  {title}  ")
-            sub = ttk.Notebook(frame)
+            sub = ttk.Notebook(frame, style="Bare.TNotebook")
             sub.pack(fill="both", expand=True)
             self._chains[id(sub)] = [(notebook, frame)]
             return frame, sub
@@ -238,7 +244,7 @@ class MainWindow(tk.Tk):
             """Terceiro nível: uma área (Aerodinâmica, Estabilidade…) dentro de um grupo."""
             frame = ttk.Frame(parent_nb)
             parent_nb.add(frame, text=f"  {title}  ")
-            sub = ttk.Notebook(frame)
+            sub = ttk.Notebook(frame, style="Bare.TNotebook")
             sub.pack(fill="both", expand=True)
             self._chains[id(sub)] = self._chains[id(parent_nb)] + [(parent_nb, frame)]
             return frame, sub
@@ -282,7 +288,7 @@ class MainWindow(tk.Tk):
         notebook.add(home_frame, text="  Início  ")
         self.home = HomePage(home_frame, self, steps, self.goto)
         self.home.pack(fill="both", expand=True)
-        self.project_panel = self.home.project_panel
+        self.project_panel = self._project_window()
         self._locations["home"] = [(notebook, home_frame)]
 
         frame, sub = group("1 · Perfil (2D)")
@@ -312,7 +318,8 @@ class MainWindow(tk.Tk):
         structure = SettingsPage(
             struct, self, "Estrutura: cargas, longarina e massa",
             "Estes parâmetros entram na análise completa da aeronave (Aerodinâmica › Polar e estabilidade). "
-            "O resultado da última análise aparece abaixo e no relatório.", structure_rows)
+            "O resultado da última análise aparece abaixo e no relatório.", structure_rows,
+            figures=aircraft_plots("esforcos_estruturais"))
         takeoff = SettingsPage(
             sub4, self, "Decolagem: pista, atmosfera e propulsão",
             "Estes parâmetros entram na análise completa da aeronave (Polar e estabilidade, com "
@@ -330,7 +337,8 @@ class MainWindow(tk.Tk):
             figures=lambda r: flight_figures(r, "vn"), run_label=run_flight)
         static_page = SettingsPage(stab, self, "Estabilidade estática", (
             "Calculado pela análise completa (Aerodinâmica › Polar e estabilidade): margem estática, ponto "
-            "neutro, equilíbrio e derivadas látero-direcionais."), static_rows)
+            "neutro, equilíbrio e derivadas látero-direcionais."), static_rows,
+            figures=aircraft_plots("polar_3d", "derrapagem", "trimagem"))
         dyn_page = SettingsPage(stab, self, "Estabilidade dinâmica", flight_note + (
             " Modos: período curto, fugoide, dutch roll, espiral e rolamento, com os critérios da MIL-F-8785C "
             "como referência."), dyn_rows, source="flight_tab",
@@ -365,7 +373,14 @@ class MainWindow(tk.Tk):
         frame, sub = group("5 · Validação")
         add(sub, frame, "openfoam_tab", OpenFoamTab(sub, self), "CFD (OpenFOAM)")
 
+        self.sidebar = Sidebar(body, self)
+        self.sidebar.grid(row=0, column=0, sticky="ns")
+        self.sidebar.highlight("home")
+
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        from gui.widgets import install_tree_tooltips
+
+        install_tree_tooltips(self)
 
         self.status = tk.StringVar(value="Pronto.")
         ttk.Label(
@@ -416,14 +431,59 @@ class MainWindow(tk.Tk):
 
         threading.Thread(target=work, daemon=True).start()
 
-    def goto(self, attr: str) -> None:
-        """Abre o grupo, a área e a subaba de ``attr`` (ex.: ``"aircraft_tab"``)."""
+    def goto(self, attr: str, from_sidebar: bool = False) -> None:
+        """Abre a página ``attr`` (ex.: ``"aircraft_tab"``) e marca-a na barra lateral."""
         for nb, child in self._locations[attr]:
             nb.select(child)
+        sidebar = getattr(self, "sidebar", None)
+        if sidebar is not None and not from_sidebar:
+            sidebar.highlight(attr)
+
+    # -- barra do projeto e janela de parâmetros ------------------------ #
+    def _build_project_bar(self) -> None:
+        """Linha fina no topo: nome do projeto, qualidade e a engrenagem dos parâmetros."""
+        bar = ttk.Frame(self, padding=(8, 3))
+        bar.grid(row=1, column=0, sticky="ew")
+        bar.columnconfigure(1, weight=1)
+        self.project_name = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self.project_name, font=("", 10, "bold")).grid(row=0, column=0, sticky="w")
+        self.context_bar = tk.StringVar(value="")
+        ttk.Label(bar, textvariable=self.context_bar, foreground="#666666", font=("", 9)).grid(
+            row=0, column=1, sticky="w", padx=12)
+        ttk.Button(bar, text="⚙  Parâmetros do projeto", command=self.show_project).grid(row=0, column=2, sticky="e")
+        ttk.Separator(self, orient="horizontal").grid(row=2, column=0, sticky="ew")
+
+    def _project_window(self) -> Any:
+        """XFOIL, faixa de α e figuras: numa janela própria, aberta pela engrenagem."""
+        from gui.home import ProjectPanel
+
+        win = tk.Toplevel(self)
+        win.title("Parâmetros do projeto")
+        win.withdraw()
+        win.protocol("WM_DELETE_WINDOW", self._close_project_window)
+        panel = ProjectPanel(win)
+        panel.pack(fill="both", expand=True, padx=8, pady=4)
+        ttk.Button(win, text="Fechar", command=self._close_project_window).pack(anchor="e", padx=10, pady=(0, 8))
+        self._project_win = win
+        return panel
+
+    def _close_project_window(self) -> None:
+        try:
+            self.project_panel.apply(self.app_config)
+        except Exception:  # noqa: BLE001 - campo inválido fica para a validação da aba
+            pass
+        self._project_win.withdraw()
 
     def show_project(self) -> None:
-        """Abre a tela de início, onde ficam os parâmetros do projeto."""
-        self.goto("home")
+        """Abre a janela dos parâmetros do projeto (XFOIL, α, figuras)."""
+        win = self._project_win
+        win.deiconify()
+        win.transient(self)
+        win.lift()
+        try:
+            win.focus_force()
+        except tk.TclError:
+            pass
 
     def _current_tab(self) -> Any:
         for chain in self._locations.values():
@@ -439,7 +499,6 @@ class MainWindow(tk.Tk):
 
         try:
             self.context_bar.set(status_line(self))
-            self.profile_bar.refresh()
         except Exception:  # noqa: BLE001 - barra informativa não pode derrubar nada
             pass
         self.after(2000, self._refresh_context_bar)
@@ -723,7 +782,7 @@ class MainWindow(tk.Tk):
         if mode is not None:
             n = mode.apply(on)
             self.status.set("Modo avançado: todas as opções à vista." if on else
-                            f"Modo básico: {n} caixa(s) de ajuste fino ocultas (os valores continuam valendo).")
+                            f"Modo básico: {n} caixa(s) de ajuste fino recolhidas (▸ = clique no título para abrir).")
 
     def _current_attr(self) -> str:
         current = self._current_tab()
@@ -778,10 +837,12 @@ class MainWindow(tk.Tk):
         self.bind_all("<Alt-Key-0>", lambda _e: self.goto("home"))
 
     def _goto_group(self, k: int) -> None:
-        try:
-            self.notebook.select(k)
-        except tk.TclError:
-            pass
+        from gui.sidebar import NAVIGATION, first_item
+
+        if 1 <= k <= len(NAVIGATION):
+            attr = first_item(NAVIGATION[k - 1][1])
+            if attr in self._locations:
+                self.goto(attr)
 
     def run_current(self) -> None:
         tab = self._current_tab()
@@ -818,7 +879,7 @@ class MainWindow(tk.Tk):
         where = f" ({self.project_path.name})" if self.project_path else " (não salvo)"
         self.title(f"FoilGuard Studio · {name}{where}")
         try:
-            self.profile_bar.refresh()
+            self.project_name.set(f"{name}{where}")
         except (AttributeError, tk.TclError):
             pass
 
@@ -830,20 +891,16 @@ class MainWindow(tk.Tk):
         self.after(1500, self._preflight_tick)
 
     def _on_active_changed(self) -> None:
-        """Repassa o perfil ativo às abas que trabalham com um perfil só."""
+        """Último perfil usado/gerado: valor inicial das abas de um perfil só (só se estiverem vazias)."""
         spec = self.active.spec
-        try:
-            self.profile_bar.refresh()
-        except (AttributeError, tk.TclError):
-            pass
         if not spec:
             return
         for attr in ("editor_tab", "flap_tab", "tunnel_tab"):
             picker = getattr(getattr(self, attr, None), "picker", None)
-            if picker is not None:
+            if picker is not None and not picker.var.get().strip():
                 picker.var.set(spec)
         editor = getattr(self, "editor_tab", None)
-        if editor is not None and self.active.airfoil() is not None:
+        if editor is not None and getattr(editor, "current", None) is None and self.active.airfoil() is not None:
             try:
                 editor._load()
             except Exception:  # noqa: BLE001
@@ -852,14 +909,14 @@ class MainWindow(tk.Tk):
         if foil is None:
             return
         flow = getattr(self, "flow_tab", None)
-        if flow is not None and hasattr(flow, "set_airfoil"):
+        if flow is not None and hasattr(flow, "set_airfoil") and getattr(flow, "airfoil", None) is None:
             try:
                 flow.set_airfoil(foil)
                 flow.profile_var.set(foil.name)
             except Exception:  # noqa: BLE001
                 pass
         cfd = getattr(self, "openfoam_tab", None)
-        if cfd is not None and hasattr(cfd, "airfoil"):
+        if cfd is not None and hasattr(cfd, "airfoil") and cfd.airfoil is None:
             try:
                 cfd.airfoil = foil
                 cfd.profile_var.set(foil.name)
@@ -885,9 +942,11 @@ class MainWindow(tk.Tk):
                 self.cost_factors[attr] = factor
                 prefs.set("cost_factors", self.cost_factors)
         if attr == "selection_tab":
-            self.profile_bar.propose(winner_file(result), "seleção")
+            self.active.remember(winner_file(result), "seleção")
         elif attr == "optimization_tab":
-            self.profile_bar.propose_many(optimized_candidates(self, result), "otimização")
+            best = optimized_candidates(self, result)
+            if best:
+                self.active.remember(best[0][1], "otimização")
 
     def _check_xfoil(self) -> None:
         """Verifica o XFOIL em segundo plano na abertura."""

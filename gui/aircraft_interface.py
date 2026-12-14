@@ -1319,12 +1319,23 @@ class AircraftTab(BaseTab):
         self.optimize_config.set(optimizer.enabled)
         self.opt_iterations.set(optimizer.max_iterations)
 
+        embedded = getattr(getattr(config, "project", None), "aircraft", None) or {}
+        loaded = False
+        if embedded:
+            try:
+                plane = Aircraft.from_dict(embedded)
+                plane.validate()
+                self.aircraft = plane
+                loaded = True
+            except Exception as error:  # noqa: BLE001
+                logger.warning("Geometria guardada no projeto não carregou (%s); usando o arquivo.", error)
         candidate = Path(config.performance.aircraft_file)
-        if candidate.is_file():
+        if not loaded and candidate.is_file():
             try:
                 self.aircraft = Aircraft.load(candidate)
             except Exception as error:  # noqa: BLE001
                 logger.warning("Aeronave não carregada: %s", error)
+        self.surface_index = min(getattr(self, "surface_index", 0), max(len(self.aircraft.surfaces) - 1, 0))
 
         self._refresh_all()
         self._update_ground_info()
@@ -1403,6 +1414,14 @@ class AircraftTab(BaseTab):
         structure.use_estimated_mass = bool(self.use_estimated_mass.get())
 
         config.performance.aircraft_file = self.plane_file.get().strip()
+        # A geometria vai junto no projeto: salvar o projeto não pode perder
+        # uma aeronave editada ou importada que ainda não foi gravada no YAML.
+        try:
+            self.aircraft.cg_x = self.cg_x.get(self.aircraft.cg_x)
+            self.aircraft.empty_mass_kg = self.empty_mass.get(self.aircraft.empty_mass_kg)
+            config.project.aircraft = self.aircraft.to_dict()
+        except Exception as error:  # noqa: BLE001
+            logger.warning("Geometria não incluída no projeto: %s", error)
         settings.lateral_derivatives = bool(self.lateral_on.get())
         settings.tail_wake = bool(self.tail_wake_on.get())
         settings.control_analysis = bool(self.controls_on.get())
@@ -1593,7 +1612,7 @@ class AircraftTab(BaseTab):
                 ),
             )
         for warning in result.polar.warnings:
-            self.tree.insert("", "end", values=("atenção", warning[:80]))
+            self.tree.insert("", "end", values=("atenção", warning))
         for source in (
             result.lateral.warnings() if result.lateral is not None else [],
             result.crosswind.warnings() if result.crosswind is not None else [],
@@ -1601,7 +1620,7 @@ class AircraftTab(BaseTab):
             result.structure.warnings if result.structure is not None else [],
         ):
             for warning in source:
-                self.tree.insert("", "end", values=("atenção", warning[:80]))
+                self.tree.insert("", "end", values=("atenção", warning))
         if result.aircraft is not None:
             self.aircraft = result.aircraft
             self._refresh_all()

@@ -191,6 +191,15 @@ def run_aircraft(
         chords, settings.velocity_ms, settings.kinematic_viscosity,
         settings.n_reynolds,
     )
+    if np.any(np.abs(np.asarray(analyzer._q0) - 1.0) > 1e-3):
+        # Com a esteira, os níveis sem ela também entram no banco: as faixas
+        # fora do sopro e a comparação sem hélice usam polares no Reynolds
+        # certo, em vez de interpolar entre níveis esticados pela esteira.
+        plain = reynolds_levels(
+            list(analyzer.mesh.strip_chord), settings.velocity_ms, settings.kinematic_viscosity,
+            settings.n_reynolds,
+        )
+        levels = sorted(set(levels) | set(plain))
     outcome.reynolds = levels
     reporter.message(
         f"Reynolds locais entre {min(levels):,.0f} e {max(levels):,.0f}".replace(",", ".")
@@ -480,6 +489,8 @@ def run_aircraft(
         reporter.stage("Gerando gráficos")
         plots_dir = root / "plots"
         written = [plot_planform(plane, plots_dir)]
+        written += _slipstream_comparison(plane, bank, settings, parasite, airfoils, polar, plots_dir,
+                                          reporter)
         for figure in (
             plot_aircraft_polar(polar, plots_dir),
             plot_spanwise_load(polar, plots_dir),
@@ -515,6 +526,43 @@ def run_aircraft(
 # --------------------------------------------------------------------------- #
 # Auxiliares
 # --------------------------------------------------------------------------- #
+
+
+def _slipstream_comparison(plane, bank, settings, parasite, airfoils, polar, plots_dir, reporter) -> list:
+    """Com a esteira ligada: a mesma distribuição na envergadura sem a hélice, e as duas juntas.
+
+    Resolve a aeronave sem hélice só numa varredura curta até o α do gráfico
+    (a correção pós-estol parte do ângulo anterior, então o α sozinho poderia
+    cair noutro ramo da solução).
+    """
+    if not getattr(settings, "runtime_propellers", None):
+        return []
+    from plots.aircraft_plots import _stall_point, plot_spanwise_comparison, plot_spanwise_load
+
+    on = _stall_point(polar)
+    if on is None:
+        return []
+    reporter.message(f"Distribuição na envergadura sem a hélice, para comparar (α = {on.alpha:.1f}°).")
+    step = max(abs(getattr(settings, "alpha_step", 1.0) or 1.0), 0.5)
+    angles = sorted({round(a, 6) for a in np.arange(on.alpha - 6.0, on.alpha, step)} | {round(on.alpha, 6)})
+    try:
+        off_analyzer = AircraftAnalyzer(
+            plane, bank, settings, parasite_cd=parasite, trim_control=settings.trim_control,
+            airfoils=airfoils, propellers=[], cancelled=reporter.cancelled,
+        )
+        off_polar = off_analyzer.run(angles)
+        off = min(off_polar.points, key=lambda p: abs(p.alpha - on.alpha))
+    except Exception as exc:  # noqa: BLE001 - comparação não derruba a análise
+        reporter.message(f"Comparação sem a hélice não saiu: {exc}")
+        return []
+    out = []
+    for figure in (
+        plot_spanwise_load(off_polar, plots_dir, point=off, stem="distribuicao_envergadura_sem_helice"),
+        plot_spanwise_comparison(polar.aircraft, off, on, plots_dir),
+    ):
+        if figure is not None:
+            out.append(figure)
+    return out
 
 
 def _run_tail_wake(plane, polar, analyzer, settings, reporter) -> TailWakeResult:

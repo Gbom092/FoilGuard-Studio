@@ -2469,6 +2469,9 @@ class ProjectConfig:
         active_source: De onde veio o perfil ativo (seleção, otimização, editor…).
         preset: Rótulo do assistente/preset usado na criação, só informativo.
         notes: Anotações livres.
+        aircraft: Geometria da aeronave (o mesmo conteúdo do YAML da
+            aeronave), guardada **dentro** do projeto. Tem prioridade sobre
+            ``performance.aircraft_file`` ao abrir; vazio usa o arquivo.
     """
 
     name: str = ""
@@ -2476,6 +2479,7 @@ class ProjectConfig:
     active_source: str = ""
     preset: str = ""
     notes: str = ""
+    aircraft: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

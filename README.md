@@ -304,27 +304,50 @@ Para usar os seus próprios perfis, copie os arquivos `.dat` para
 
 ### Organização da interface
 
-As abas seguem a ordem em que um projeto anda; a Aeronave (3D) tem um nível a
-mais, por área:
+A navegação fica numa **barra lateral** à esquerda, na ordem em que um projeto
+anda. Cada item mostra o estado: ✓ calculado nesta sessão, ⚠ desatualizado,
+○ pendente, · ferramenta interativa. As ferramentas que trabalham com um
+perfil só ficam agrupadas em *Ferramentas de um perfil* (recolhido).
 
-| grupo | subabas |
+| grupo | itens |
 |---|---|
-| **Início** | mapa clicável das etapas com o que já foi calculado na sessão, **parâmetros do projeto** (XFOIL, faixa de α das polares 2D, execução) e primeiros passos |
-| **1 · Perfil (2D)** | Seleção (TOPSIS) · Otimização · Editor de perfil · Flape · Sensibilidade construtiva · Túnel × XFOIL · Escoamento 2D |
-| **2 · Pré-dimensionamento** | Pré-dimensionamento (usa o perfil escolhido na seleção) |
+| **Início** | mapa clicável das etapas, quadro Projeto (novo, abrir, salvar, qualidade, próximo passo) e primeiros passos |
+| **1 · Perfil (2D)** | Seleção (TOPSIS) · Otimização · Sensibilidade construtiva · *Ferramentas de um perfil*: Editor de perfil, Flape, Túnel × XFOIL, Escoamento 2D |
+| **2 · Pré-dimensionamento** | Pré-dimensionamento |
 | **3 · Aeronave (3D)** | **Geometria** · **Aerodinâmica** (Polar e estabilidade, Polar de arrasto, Estol, Hélice (esteira), Winglet / endplate) · **Estabilidade** (Estabilidade estática, Esteira × profundor, Estabilidade dinâmica) · **Controle** (Autoridade de controle, Charneira e servos) · **Desempenho** (Desempenho em voo) · **Cargas** (Peso e balanceamento, Diagrama V-n) · **Estruturas** (Estrutura) |
 | **4 · Missão** | Decolagem · Carga útil |
 | **5 · Validação** | CFD (OpenFOAM) |
 
-- Os parâmetros do XFOIL, a faixa de α e as opções de execução ficam **só no
-  Início** e valem para todas as abas; cada aba mostra um resumo deles e um
-  botão para editá-los. Nas abas fica apenas a pasta de perfis e as saídas.
+- **Topo da janela:** nome do projeto, aeronave e pasta de perfis 3D, e o
+  botão **⚙ Parâmetros do projeto**, que abre numa janela à parte o XFOIL, a
+  faixa de α das polares 2D e as figuras dos relatórios (valem para todas as
+  abas).
+- **Topo de cada aba:** título, a estimativa de tempo e os botões
+  **▶ Rodar**, **■ Cancelar** e **?** (manual da aba).
+- **Pasta de perfis** numa linha só (*Perfis: pasta · N perfis*), com
+  *Alterar pasta…* e *Filtrar…* (o filtro só aparece quando usado). Abas que
+  não leem pasta não mostram a linha.
+- **Abas de um perfil só** (Editor, Flape, Túnel, Escoamento 2D, CFD) têm o
+  próprio seletor e abrem com o último perfil escolhido ou gerado (vencedor da
+  seleção, melhor otimizado, perfil salvo no editor), sem trocar o que já está
+  carregado nelas.
+- **Abas da aeronave** mostram o resumo da aeronave da Geometria.
+- **Gráficos na própria aba:** à direita, as páginas *Resultados*, *Gráficos*
+  e *Log*. Ao terminar, a aba abre em *Gráficos (N)* com as figuras que a
+  execução gravou (lista no topo, ◀ ▶ para passar, *Abrir* em tamanho real).
+  As páginas Estabilidade estática, dinâmica, Autoridade de controle, Peso e
+  balanceamento, V-n e Estrutura mostram os gráficos da análise de onde vêm.
+- **Nada cortado em tela nenhuma:** a coluna dos parâmetros recebe a largura
+  que os campos pedem (até 62 % da área). Se a tela for estreita, os textos
+  longos quebram linha e os formulários em duas ou três colunas passam a uma
+  coluna só, só onde for preciso; se ainda faltar espaço, aparece rolagem
+  horizontal. Nas tabelas, o texto completo de uma célula aparece ao passar o
+  mouse.
+- *Gerar gráficos* e *Gerar relatório* ficam na caixa recolhida
+  **Relatório e gráficos**, no fim de cada aba.
 - **Geometria** é a única aeronave do programa: Polar e estabilidade, Estol,
   Esteira × profundor, Winglet e Missão usam todas a mesma.
-- **Estrutura** e **Decolagem** guardam os parâmetros que entram na análise
-  completa da aeronave; têm um botão para rodá-la e mostram o resultado.
-- A barra acima das abas mostra o projeto, o **perfil ativo**, o Reynolds e a
-  qualidade das análises, além da aeronave e da pasta de perfis 3D.
+- Atalhos: `Alt+0` Início, `Alt+1` … `Alt+5` primeiro item de cada grupo.
 
 ### Projeto, perfil ativo e ajuda na tela
 
@@ -336,7 +359,11 @@ rápido/equilibrado/preciso. Ele aplica a missão, põe o Reynolds do XFOIL na
 média geométrica da faixa, monta as fases de voo e os pontos do multiponto
 com as pontas da faixa e escolhe a qualidade. *Abrir* (`Ctrl+O`), *Salvar*
 (`Ctrl+S`), *Salvar como* (`Ctrl+Shift+S`) e *Projetos recentes* ficam no
-menu Arquivo. Configurações antigas abrem como projeto sem nome.
+menu Arquivo. Configurações antigas abrem como projeto sem nome. A
+**geometria da aeronave** vai dentro do projeto (`project.aircraft`): salvar o
+projeto guarda a aeronave como ela está no editor, mesmo editada ou importada
+do XFLR5 sem *Salvar aeronave*, e abrir o projeto a traz de volta. Sem esse
+bloco (projetos antigos), vale o arquivo de `performance.aircraft_file`.
 
 **Qualidade das análises** (*Arquivo → Qualidade* ou o quadro Projeto do
 Início) mexe só no custo, nunca nos critérios:
@@ -350,26 +377,20 @@ Início) mexe só no custo, nunca nos critérios:
 | bootstrap / sorteios do ranking com incerteza | 100 / 200 | 300 / 400 | 1000 / 1000 |
 | passo de α 3D [°] | 2 | 1 | 0,5 |
 
-**Perfil ativo.** Um só para o programa inteiro, mostrado na barra do topo.
-*Trocar perfil…* aceita um NACA de 4 dígitos, um `.dat` ou um perfil da
-última seleção; *Ver no editor* abre o Editor com ele. O Editor, o Flape, o
-Túnel × XFOIL, o Escoamento 2D e o CFD já abrem com o perfil ativo, e as abas
-que leem pasta têm o botão *Só o perfil ativo* (aponta a pasta e o filtro para
-ele). Quando a seleção, a otimização ou o editor produzem um perfil novo, uma
-faixa azul pergunta se ele vira o ativo; nada troca sozinho. Numa otimização
-com vários perfis, a faixa traz a lista dos que melhoraram, na ordem do ranking
-final e com os ganhos principais (ex.: "1º NACA4412_optimized: CLmax +6,1 %,
-L/D +2,3 %"); quem não melhorou fica de fora. Depois de uma
-troca, as etapas que dependem do perfil aparecem como "⚠ desatualizado" no
-Início, e o quadro Projeto sugere o próximo passo do caminho principal.
+**Último perfil.** O projeto guarda o último perfil escolhido ou gerado
+(`project.active_airfoil`): o vencedor da Seleção, o melhor perfil que
+melhorou na Otimização ou o perfil salvo pelo Editor. Ele só preenche os
+seletores vazios das abas de um perfil só; as análises com vários perfis usam
+a pasta da própria aba. Numa otimização com vários perfis, o resumo traz uma
+linha por perfil com os ganhos principais (ex.: "1º NACA4412_optimized: CLmax
++6,1 %, L/D +2,3 %").
 
 **Modo básico e avançado.** No modo básico (padrão) as caixas de ajuste fino
-ficam ocultas: método de decisão, fases/filtros/incerteza e sensibilidade dos
+ficam recolhidas, só com o título "▸ …" (um clique no título abre a caixa): método de decisão, fases/filtros/incerteza e sensibilidade dos
 pesos na Seleção; algoritmo, restrições geométricas, robustez e parada na
 Otimização; Monte Carlo, mapa, confiabilidade e índice na Sensibilidade; e as
 caixas equivalentes no CFD, no Escoamento 2D e no Estol. Os valores delas
-continuam valendo. *Exibir → Modo avançado* (`Ctrl+M`), ou um clique na linha
-"▸ N caixas ocultas", mostra tudo.
+continuam valendo. *Exibir → Modo avançado* (`Ctrl+M`) abre todas.
 
 **Dicas e validação na hora.** Passar o mouse sobre um campo mostra o que ele
 faz, o efeito de subir ou descer e a faixa usual. Um texto que não é número, ou
@@ -1998,7 +2019,14 @@ eficácia do profundor, q médio no profundor e a carga na envergadura. A caixa
 *Incluir a esteira na análise completa* liga a esteira em Polar e
 estabilidade, Estol e na decolagem, na velocidade de referência da análise 3D
 (`performance.slipstream`). Diâmetro, tração e rpm em zero vêm do modelo de
-propulsão (o rpm só do modelo elétrico). Limitações: a esteira segue a linha
+propulsão (o rpm só do modelo elétrico). Com a esteira ligada, Polar e
+estabilidade gera também a distribuição na envergadura **sem** a hélice no
+mesmo α (`distribuicao_envergadura_sem_helice.png`, numa varredura curta até
+esse α) e as duas sobrepostas
+(`distribuicao_envergadura_comparacao_helice.png`): em cima `cl` local e
+`clmax`, embaixo a carga real `cl·c·q/q∞`, com a faixa da esteira sombreada.
+No gráfico com hélice, o `cl` dentro da esteira é referido à pressão local
+(maior), por isso fica menor, enquanto a carga sobe. Limitações: a esteira segue a linha
 de tração, sem se curvar com α nem com o downwash; refine `n_span` da asa para
 ter várias faixas dentro do disco.
 

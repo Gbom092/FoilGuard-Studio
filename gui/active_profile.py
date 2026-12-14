@@ -106,6 +106,29 @@ class ActiveProfile:
             status.set(f"Perfil ativo: {self.name() or '(nenhum)'}" + (f" ({source})" if source else ""))
         return True
 
+    def remember(self, spec: Optional[str], source: str = "") -> None:
+        """Guarda em silêncio o último perfil usado ou gerado (sem marcar abas como desatualizadas).
+
+        Serve de valor inicial para as abas de um perfil só (editor, flape, túnel,
+        escoamento 2D e CFD) quando o seletor delas ainda está vazio.
+        """
+        spec = str(spec or "").strip()
+        if not spec or spec == self.spec:
+            return
+        old = (self.app.app_config.project.active_airfoil, self.app.app_config.project.active_source)
+        self.app.app_config.project.active_airfoil = spec
+        self.app.app_config.project.active_source = source
+        self._cache = ("", None)
+        if self.airfoil() is None:
+            self.app.app_config.project.active_airfoil, self.app.app_config.project.active_source = old
+            self._cache = ("", None)
+            return
+        for fn in list(self._listeners):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                logger.debug("listener do perfil ativo", exc_info=True)
+
     def subscribe(self, fn: Callable[[], None]) -> None:
         self._listeners.append(fn)
 

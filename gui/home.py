@@ -239,26 +239,21 @@ class HomePage(ttk.Frame):
         self._next_attr = ""
         ttk.Button(nrow, text="Ir", width=5, command=lambda: self._next_attr and self.goto(self._next_attr)).pack(
             side="right")
-        self.project_panel = ProjectPanel(right)
-        self.project_panel.pack(fill="x")
+        ttk.Button(proj, text="⚙  Parâmetros do projeto (XFOIL, faixa de α, figuras)…",
+                   command=app.show_project).pack(anchor="w", padx=6, pady=(0, 6))
         tips = ttk.LabelFrame(right, text="Primeiros passos")
         tips.pack(fill="x", pady=10)
         ttk.Label(tips, justify="left", wraplength=420, text=(
             "0. Comece por Novo projeto (assistente): ele preenche missão, Reynolds, pista e qualidade.\n"
-            "1. Ajuste aqui o XFOIL e a faixa de α (valem para todas as abas).\n"
-            "2. Em Perfil (2D), escolha o perfil pela Seleção (TOPSIS) e, se quiser, refine na "
-            "Otimização.\n"
-            "3. No Pré-dimensionamento, importe o perfil escolhido e gere as dimensões iniciais; "
-            "o botão de envio leva a aeronave para Aeronave (3D) › Geometria.\n"
-            "4. Em Aeronave (3D), as subabas estão por área: ajuste a Geometria e rode "
-            "Aerodinâmica › Polar e estabilidade (a análise completa); as demais partem dela. "
-            "Desempenho › Desempenho em voo calcula também peso e balanceamento, V-n, estabilidade "
-            "dinâmica e autoridade de controle.\n"
-            "5. Em Missão, decolagem e carga útil; em Validação, o CFD.\n"
-            "6. Arquivo › Relatório consolidado do projeto junta tudo o que foi calculado, na ordem do relatório técnico.\n"
-            "A barra no topo mostra o projeto e o perfil ativo, que todas as abas usam; quando uma etapa "
-            "gera um perfil novo, ela pergunta se ele vira o ativo.\n"
-            "Exibir › Modo avançado mostra as caixas de ajuste fino. F1 abre o manual da aba atual."
+            "1. Em ⚙ Parâmetros do projeto ficam o XFOIL e a faixa de α (valem para todas as abas).\n"
+            "2. A barra à esquerda segue o projeto de cima para baixo; ✓ = calculado, ⚠ = desatualizado, "
+            "○ = pendente.\n"
+            "3. Em cada aba: ajuste o que aparece aberto e clique em ▶ Rodar no topo. As caixas com ▸ "
+            "são ajuste fino; clique no título para abrir.\n"
+            "4. Abas de um perfil só (editor, flape, túnel, escoamento 2D) já abrem com o último perfil "
+            "escolhido ou gerado; as da aeronave mostram o resumo da aeronave.\n"
+            "5. Arquivo › Relatório consolidado do projeto junta tudo o que foi calculado.\n"
+            "Exibir › Modo avançado abre todas as caixas de ajuste fino. F1 abre o manual da aba atual."
         )).pack(anchor="w", padx=8, pady=6)
         self._refresh()
 

@@ -70,6 +70,19 @@ def plot_planform(
     return save_figure(figure, Path(destination) / f"{stem}.png")
 
 
+def _shade_runs(axis, y: np.ndarray, mask: np.ndarray) -> None:
+    """Sombreia os trechos contínuos de ``y`` onde ``mask`` é verdadeiro."""
+    start = None
+    for k, flag in enumerate(list(mask) + [False]):
+        if flag and start is None:
+            start = k
+        elif not flag and start is not None:
+            lo = y[start] if start == 0 else 0.5 * (y[start - 1] + y[start])
+            hi = y[k - 1] if k == len(y) else 0.5 * (y[k - 1] + y[k])
+            axis.axvspan(lo, hi, color="#F2C94C", alpha=0.25, lw=0, zorder=0)
+            start = None
+
+
 def plot_spanwise_load(
     polar: AircraftPolar,
     destination: Path | str,
@@ -94,7 +107,11 @@ def plot_spanwise_load(
     y = np.array([s.y for s in strips])
     cl = np.array([s.cl for s in strips])
     cl_max = np.array([s.cl_max for s in strips])
-    load = np.array([s.cl * s.chord for s in strips])
+    # cl de cada faixa é referido à pressão dinâmica local; dentro da esteira
+    # da hélice ela é maior, então a carga real é cl·c·(q/q∞).
+    q_ratio = np.array([float(getattr(s, "q_ratio", 1.0) or 1.0) for s in strips])
+    load = np.array([s.cl * s.chord for s in strips]) * q_ratio
+    in_wash = q_ratio > 1.0 + 1e-3
 
     figure, (top, bottom) = plt.subplots(
         2, 1, figsize=(8.0, 6.4), sharex=True,
@@ -108,19 +125,25 @@ def plot_spanwise_load(
         critical = chosen.strips[chosen.critical_strip]
         top.plot([critical.y], [critical.cl], marker="*", markersize=15,
                  color="#B22222", zorder=5, label="seção crítica")
-    top.set_ylabel("$c_l$")
+    if np.any(in_wash):
+        for axis in (top, bottom):
+            _shade_runs(axis, y, in_wash)
+        top.plot([], [], color="#F2C94C", alpha=0.35, lw=8, label="esteira da hélice")
+    top.set_ylabel("$c_l$ (pressão local)" if np.any(in_wash) else "$c_l$")
     top.set_title(
         f"{polar.aircraft}: distribuição na envergadura a α = {chosen.alpha:.1f}°"
     )
     top.legend(loc="lower center", fontsize=8, ncol=3)
 
-    bottom.plot(y, load, color=color(2), lw=1.8, label="$c_l \\cdot c$  (carga local)")
+    load_label = ("$c_l \\cdot c \\cdot q/q_\\infty$  (carga local)" if np.any(in_wash)
+                  else "$c_l \\cdot c$  (carga local)")
+    bottom.plot(y, load, color=color(2), lw=1.8, label=load_label)
     elliptical = _elliptical_reference(y, load)
     if elliptical is not None:
         bottom.plot(y, elliptical, color="#888888", lw=1.2, linestyle=":",
                     label="elíptica de mesma sustentação")
     bottom.set_xlabel("y [m]")
-    bottom.set_ylabel("$c_l \\cdot c$  [m]")
+    bottom.set_ylabel("carga local [m]")
     bottom.legend(loc="lower center", fontsize=8, ncol=2)
 
     figure.tight_layout()
@@ -246,6 +269,64 @@ def plot_stall_progression(
     axis.set_ylabel("$c_{l\\,max} - c_l$  (margem)")
     axis.set_title(f"{polar.aircraft}: progressão do estol na envergadura")
     axis.legend(loc="best", fontsize=8, ncol=2)
+    return save_figure(figure, Path(destination) / f"{stem}.png")
+
+
+def plot_spanwise_comparison(
+    name: str,
+    off: AeroPoint,
+    on: AeroPoint,
+    destination: Path | str,
+    stem: str = "distribuicao_envergadura_comparacao_helice",
+) -> Optional[Path]:
+    """Distribuição na envergadura sem e com a esteira da hélice, no mesmo α.
+
+    Em cima, ``cl`` local (referido à pressão local) e ``clmax`` local; embaixo,
+    a carga real ``cl·c·q/q∞``. A faixa sombreada é onde a esteira sopra.
+    """
+    apply_style()
+
+    def arrays(point):
+        strips = [s for s in sorted(point.strips, key=lambda s: s.y) if s.surface == 0]
+        y = np.array([s.y for s in strips])
+        cl = np.array([s.cl for s in strips])
+        clmax = np.array([s.cl_max for s in strips])
+        q = np.array([float(getattr(s, "q_ratio", 1.0) or 1.0) for s in strips])
+        load = np.array([s.cl * s.chord for s in strips]) * q
+        return y, cl, clmax, q, load
+
+    y0, cl0, cm0, _q0, load0 = arrays(off)
+    y1, cl1, cm1, q1, load1 = arrays(on)
+    if y0.size == 0 or y1.size == 0:
+        return None
+    c_off, c_on = color(0), color(1)
+    figure, (top, bottom) = plt.subplots(
+        2, 1, figsize=(8.0, 6.6), sharex=True, gridspec_kw={"height_ratios": [1.2, 1.0]},
+    )
+    wash = q1 > 1.0 + 1e-3
+    if np.any(wash):
+        for axis in (top, bottom):
+            _shade_runs(axis, y1, wash)
+    top.plot(y0, cl0, color=c_off, lw=1.8, label="$c_l$ sem hélice")
+    top.plot(y1, cl1, color=c_on, lw=1.8, label="$c_l$ com hélice")
+    if np.any(np.isfinite(cm0)):
+        top.plot(y0, cm0, color="#555555", lw=1.2, linestyle="--", label="$c_{l\\,max}$ local")
+    for point, col in ((off, c_off), (on, c_on)):
+        crit = point.strips[point.critical_strip]
+        top.plot([crit.y], [crit.cl], marker="*", markersize=14, color=col, zorder=5)
+    top.plot([], [], marker="*", ls="", color="#555555", markersize=10, label="seção crítica")
+    if np.any(wash):
+        top.plot([], [], color="#F2C94C", alpha=0.35, lw=8, label="esteira da hélice")
+    top.set_ylabel("$c_l$ (pressão local)")
+    top.set_title(f"{name}: distribuição na envergadura sem e com a hélice, α = {on.alpha:.1f}°")
+    top.legend(loc="lower center", fontsize=8, ncol=3)
+
+    bottom.plot(y0, load0, color=c_off, lw=1.8, label=f"sem hélice (CL = {off.cl:.3f})")
+    bottom.plot(y1, load1, color=c_on, lw=1.8, label=f"com hélice (CL = {on.cl:.3f})")
+    bottom.set_xlabel("y [m]")
+    bottom.set_ylabel("carga local $c_l \\cdot c \\cdot q/q_\\infty$ [m]")
+    bottom.legend(loc="lower center", fontsize=8, ncol=2)
+    figure.tight_layout()
     return save_figure(figure, Path(destination) / f"{stem}.png")
 
 
