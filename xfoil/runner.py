@@ -40,7 +40,7 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -70,6 +70,18 @@ _CANDIDATE_DIRS = (
 
 #: Intervalo de verificação do cancelamento durante uma execução [s].
 CANCEL_POLL_SECONDS = 0.1
+
+#: Pontos de α seguidos com ``CL = NaN``, **antes de qualquer ponto bom**, que
+#: encerram o XFOIL na hora. Um XFOIL que já começa em NaN não se recupera na
+#: varredura: deixá-lo seguir só gasta o tempo limite inteiro (minutos) para no
+#: fim falhar igual. NaN no meio da varredura não encerra: o ramo negativo,
+#: depois do ``INIT``, ainda pode sair bom.
+NAN_POINTS_TO_ABORT = 4
+
+#: Deslocamento do número de painéis nas re-tentativas depois de um NaN: um
+#: repanelamento ligeiramente diferente costuma tirar o XFOIL do NaN, com efeito
+#: desprezível na polar.
+NAN_PANEL_OFFSETS = (10, -10, 20)
 
 #: Evento compartilhado com os processos filhos, definido no inicializador.
 _WORKER_CANCEL = None
@@ -544,6 +556,7 @@ class XfoilRunner:
         attempts = max(1, self.config.max_retries + 1)
         last_messages: List[str] = []
         started = time.perf_counter()
+        self._nan_retries = 0
 
         if self.cancelled():
             return self._cancelled_polar(request)
@@ -647,13 +660,30 @@ class XfoilRunner:
             creationflags=_creation_flags(),
         )
 
-        collector: Dict[str, str] = {}
+        collector: Dict[str, Any] = {"lines": [], "nan": False}
+        self._last_nan = False
 
         def pump() -> None:
+            # Lê a saída linha a linha para notar o NaN enquanto o XFOIL roda.
             try:
-                collector["out"] = process.communicate(input=script)[0] or ""
+                process.stdin.write(script)
+                process.stdin.close()
+            except Exception:  # noqa: BLE001 - o processo pode ter morrido
+                pass
+            streak, good = 0, False
+            try:
+                for line in process.stdout:
+                    collector["lines"].append(line)
+                    if "CL =" in line:
+                        if "NaN" in line:
+                            streak += 1
+                        else:
+                            streak, good = 0, True
+                        if streak >= NAN_POINTS_TO_ABORT and not good:
+                            collector["nan"] = True
+                            break
             except Exception:  # noqa: BLE001 - o processo pode ter sido morto
-                collector["out"] = ""
+                pass
 
         worker = threading.Thread(target=pump, daemon=True)
         worker.start()
@@ -674,12 +704,23 @@ class XfoilRunner:
                 # processo que ela estava lendo.
                 worker.join(0.5)
                 raise XfoilCancelled("execução do XFOIL cancelada pelo usuário")
+            if collector["nan"]:
+                break
             if time.perf_counter() > deadline:
                 _terminate(process)
                 worker.join(0.5)
-                return collector.get("out", ""), True
+                return "".join(collector["lines"]), True
 
-        return collector.get("out", ""), False
+        if collector["nan"]:
+            _terminate(process)
+            worker.join(0.5)
+            self._last_nan = True
+        else:
+            try:
+                process.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                _terminate(process)
+        return "".join(collector["lines"]), False
 
     # ------------------------------------------------------------------ #
     def boundary_layer(self, airfoil, xfoil_cfg: XfoilConfig, alpha: float,
@@ -783,6 +824,12 @@ class XfoilRunner:
         """Executa uma única invocação do XFOIL em diretório isolado."""
         name = request.name()
         messages: List[str] = []
+        nan_retries = getattr(self, "_nan_retries", 0)
+        if attempt > 0 and nan_retries > 0:
+            offset = NAN_PANEL_OFFSETS[min(nan_retries, len(NAN_PANEL_OFFSETS)) - 1]
+            request = replace(request, xfoil=replace(request.xfoil, panels=int(request.xfoil.panels) + offset))
+            logger.warning("%s: o XFOIL deu NaN na tentativa anterior; repetindo com %d painéis.",
+                           name, request.xfoil.panels)
         workdir = Path(tempfile.mkdtemp(prefix="xfoil_"))
 
         try:
@@ -794,6 +841,10 @@ class XfoilRunner:
 
             try:
                 stdout, timed_out = self._run_process(script, workdir)
+                if getattr(self, "_last_nan", False):
+                    self._nan_retries = nan_retries + 1
+                    messages.append(f"XFOIL deu NaN em {NAN_POINTS_TO_ABORT} ângulos seguidos (encerrado na hora)")
+                    logger.error("%s: %s", name, messages[-1])
                 if timed_out:
                     messages.append(
                         f"timeout de {self.config.timeout:.0f}s excedido"

@@ -301,10 +301,9 @@ class ConfigurationOptimizer:
         invertesse entre a busca e o relatório.
         """
         used = settings or self._search_settings
-        parasite = (
-            aircraft.fuselage.parasite_cd(aircraft.reference_area)
-            if aircraft.fuselage is not None else 0.0
-        )
+        from aircraft.drag_buildup import parasite_for_analysis
+
+        parasite = parasite_for_analysis(aircraft, self.performance)
         analyzer = AircraftAnalyzer(
             aircraft, self.bank, used, parasite_cd=parasite,
             trim_control=used.trim_control, cancelled=self.cancelled,

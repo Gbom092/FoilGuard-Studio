@@ -42,6 +42,7 @@ que reduz o ângulo de ataque e devolve a aeronave ao equilíbrio.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -537,6 +538,15 @@ class AircraftAnalyzer:
     MAX_TWIST = math.radians(30.0)
     JAC_REFRESH = 3
 
+    #: Para a correção não linear de um ângulo quando o melhor resíduo não cai
+    #: mais de 2 % em tantas iterações seguidas (o resíduo que sobra depois do
+    #: estol não diminui com mais iterações, só custa tempo).
+    NONLINEAR_STAGNATION = 8
+
+    #: Tempo máximo da correção não linear por ângulo [s]; passado, fica a
+    #: melhor solução encontrada.
+    NONLINEAR_TIME_LIMIT = 20.0
+
     def _span_laplacian(self, values: np.ndarray) -> np.ndarray:
         """Diferença segunda de ``values`` entre faixas vizinhas da mesma superfície e lado."""
         if getattr(self, "_neighbors", None) is None:
@@ -666,8 +676,19 @@ class AircraftAnalyzer:
         lm = 1e-3
         relax = 1.0
         iterations = 0
+        t_start = time.perf_counter()
+        best_mark, mark_it = best["err"], 0
+        stop_reason = ""
         for iterations in range(1, self.NONLINEAR_ITERATIONS + 1):
             if state["err"] < self.NONLINEAR_TOLERANCE:
+                break
+            if best["err"] < 0.98 * best_mark:
+                best_mark, mark_it = best["err"], iterations
+            elif iterations - mark_it >= self.NONLINEAR_STAGNATION:
+                stop_reason = f"resíduo parado há {self.NONLINEAR_STAGNATION} iterações"
+                break
+            if time.perf_counter() - t_start > self.NONLINEAR_TIME_LIMIT:
+                stop_reason = f"limite de {self.NONLINEAR_TIME_LIMIT:.0f} s por ângulo"
                 break
             res, slope, twist = state["res"], state["slope"], state["twist"]
             if not post:
@@ -745,8 +766,8 @@ class AircraftAnalyzer:
                 logger.info("α = %.1f°: pós-estol, correção não linear com resíduo de cl %.3f.",
                             alpha_deg, error)
             else:
-                logger.warning("α = %.1f°: correção não linear não convergiu (resíduo de cl %.3f).",
-                               alpha_deg, error)
+                logger.warning("α = %.1f°: correção não linear não convergiu (resíduo de cl %.3f%s).",
+                               alpha_deg, error, f"; {stop_reason}" if stop_reason else "")
         return solution
 
     def _check_solution(self, solution: VLMSolution, alpha_deg: float) -> None:

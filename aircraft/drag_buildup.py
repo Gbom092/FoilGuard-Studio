@@ -164,6 +164,8 @@ def parasite_buildup(aircraft, cfg, speed: float, kinematic_viscosity: float = 1
     nu = max(kinematic_viscosity, 1e-9)
     k = float(cfg.roughness_um) * 1e-6
     fus = getattr(aircraft, "fuselage", None)
+    if not getattr(cfg, "include_fuselage", True):
+        fus = None
     if fus is not None and fus.length > 0 and fus.max_width > 0:
         re = speed * fus.length / nu
         cf = cf_mixed(re, cfg.transition, fus.length, k)
@@ -206,10 +208,12 @@ def parasite_buildup(aircraft, cfg, speed: float, kinematic_viscosity: float = 1
     return out
 
 
-def legacy_parasite(aircraft) -> float:
-    """O arrasto parasita antigo (fuselagem por atrito + ``extra_cd0``)."""
+def legacy_parasite(aircraft, include_fuselage: bool = True) -> float:
+    """O arrasto parasita antigo (fuselagem por atrito + ``extra_cd0``); zero se excluído."""
     fus = getattr(aircraft, "fuselage", None)
-    return fus.parasite_cd(aircraft.reference_area) if fus is not None else 0.0
+    if fus is None or not include_fuselage:
+        return 0.0
+    return fus.parasite_cd(aircraft.reference_area)
 
 
 def parasite_for_analysis(aircraft, performance, speed: Optional[float] = None,
@@ -217,7 +221,7 @@ def parasite_for_analysis(aircraft, performance, speed: Optional[float] = None,
     """CD0 parasita que a polar 3D deve usar (build-up se ligado)."""
     cfg = getattr(performance, "drag", None)
     if cfg is None or not cfg.enabled:
-        return legacy_parasite(aircraft)
+        return legacy_parasite(aircraft, getattr(cfg, "include_fuselage", True))
     settings = performance.analysis3d
     v = float(speed if speed is not None else settings.velocity_ms)
     nu = float(kinematic_viscosity if kinematic_viscosity is not None else settings.kinematic_viscosity)

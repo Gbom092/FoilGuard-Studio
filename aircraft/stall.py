@@ -274,6 +274,15 @@ class StallAnalyzer:
                 best = (a, i)
         cl_alpha = (p1.cl - p0.cl) / LINEAR_ALPHA
         a_on, crit = best
+        if crit < 0 or not math.isfinite(a_on):
+            missing = sorted({plane.surfaces[int(p0.strips[i].surface)].name for i in sel
+                              if not math.isfinite(p0.strips[i].cl_max)})
+            raise ValueError(
+                "Nenhuma faixa tem clmax nas polares 2D, então não há início de estol para achar. "
+                + (f"Superfícies sem clmax: {', '.join(missing)}. " if missing else "")
+                + "Causas comuns: a polar do XFOIL falhou nesse Reynolds (veja as falhas no log da análise da "
+                "aeronave) ou a varredura 2D termina antes do estol: aumente o α final em Início › Parâmetros "
+                "do projeto e rode de novo.")
         rel = abs(lin.mesh.strip_y[crit]) / half if crit >= 0 else float("nan")
         return a_on, p0.cl + cl_alpha * a_on, rel, crit, data, lin, (p0, p1)
 
@@ -314,7 +323,13 @@ class StallAnalyzer:
         if cfg.nonlinear and not cancelled():
             nl = self._analyzer(plane, nonlinear=True)
             top = a_on + cfg.sweep_beyond_deg
-            alphas = np.arange(cfg.sweep_start_deg, top + 1e-9, cfg.sweep_step_deg)
+            # Proteção: um início de estol absurdo (faixa com cl quase sem
+            # variar com α) não pode virar uma varredura de milhares de ângulos.
+            if top > cfg.sweep_start_deg + 45.0:
+                logger.warning("Início de estol linear em %.1f° (fora do usual); varredura limitada a %.0f°.",
+                               a_on, cfg.sweep_start_deg + 45.0)
+                top = cfg.sweep_start_deg + 45.0
+            alphas = np.arange(cfg.sweep_start_deg, top + 1e-9, max(cfg.sweep_step_deg, 0.05))
             cls, rows_cl, rows_ratio, rows_stall = [], [], [], []
             areas = np.array([mesh.strip_area[i] for i in sel])
             total = len(alphas) + n_wash
@@ -568,8 +583,11 @@ def planform_figure(res: StallResult):
 
     fig = Figure(figsize=(10, 4.0), dpi=120, layout="constrained")
     ax = fig.subplots()
-    values = [s.alpha_stall_nonlinear if math.isfinite(s.alpha_stall_nonlinear) else s.alpha_stall_linear
-              for s in res.strips]
+    # Com a progressão não linear, só ela colore a planta: uma faixa que não
+    # estola na varredura fica cinza, e não com o α da seção crítica (misturar
+    # os dois métodos punha faixas que não estolam como se estolassem antes).
+    nonlinear = any(math.isfinite(s.alpha_stall_nonlinear) for s in res.strips)
+    values = [s.alpha_stall_nonlinear if nonlinear else s.alpha_stall_linear for s in res.strips]
     polys = []
     for s in res.strips:
         p = s.polygon
@@ -585,18 +603,33 @@ def planform_figure(res: StallResult):
         ax.add_collection(PolyCollection(nan_polys, facecolor="#DDDDDD", edgecolors="#333333", linewidths=0.3))
     fig.colorbar(coll, ax=ax, label="α em que a faixa estola [°]", orientation="horizontal", shrink=0.6,
                  aspect=40, pad=0.02)
-    order = res.stall_order()[:1]
-    for s in order:
-        c = s.polygon.mean(axis=0)
-        for sign in (1, -1):
-            ax.annotate("1º", (sign * c[1], c[0]), ha="center", va="center", color="white", fontsize=9,
-                        weight="bold")
+    # "1º" em cada região que estola primeiro (pode haver mais de uma célula).
+    finite_vals = [v for v in values if math.isfinite(v)]
+    if finite_vals:
+        first = min(finite_vals)
+        idx = sorted(range(len(res.strips)), key=lambda j: (res.strips[j].surface, abs(res.strips[j].y)))
+        groups, current = [], []
+        for j in idx:
+            if math.isfinite(values[j]) and values[j] <= first + 1e-6:
+                current.append(j)
+            elif current:
+                groups.append(current)
+                current = []
+        if current:
+            groups.append(current)
+        half = max(abs(s.y) for s in res.strips) or 1.0
+        for g in groups:
+            c = np.mean([res.strips[j].polygon.mean(axis=0) for j in g], axis=0)
+            signs = (1,) if abs(c[1]) < 0.05 * half else (1, -1)
+            for sign in signs:
+                ax.annotate("1º", (sign * c[1], c[0]), ha="center", va="center", color="white", fontsize=9,
+                            weight="bold")
     ax.autoscale()
     ax.set_aspect("equal")
     ax.invert_yaxis()
     ax.set_xlabel("y [m]")
     ax.set_ylabel("x [m]")
-    kind = "não linear" if any(math.isfinite(s.alpha_stall_nonlinear) for s in res.strips) else "linear"
+    kind = "não linear" if nonlinear else "linear"
     ax.set_title(f"Ordem do estol em planta ({kind}); cinza = não estola na varredura", fontsize=10)
     return fig
 

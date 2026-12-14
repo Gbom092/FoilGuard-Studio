@@ -499,8 +499,33 @@ def reynolds_levels(
     low = float(values.min() * velocity / kinematic_viscosity)
     high = float(values.max() * velocity / kinematic_viscosity)
     if count <= 1 or high <= low * 1.05:
-        return [0.5 * (low + high)]
-    return list(np.geomspace(low, high, count))
+        return [snap_reynolds(0.5 * (low + high))]
+    raw = np.geomspace(low, high, count)
+    # Níveis numa grade fixa: uma mudança pequena de corda, velocidade ou
+    # esteira da hélice não muda os Reynolds pedidos, e as polares saem do
+    # cache em vez de rodar o XFOIL de novo. As pontas vão para fora (piso e
+    # teto da grade), então a faixa real continua coberta.
+    out = [snap_reynolds(raw[0], "down")]
+    out += [snap_reynolds(r) for r in raw[1:-1]]
+    out.append(snap_reynolds(raw[-1], "up"))
+    return sorted(set(out))
+
+
+#: Passos da grade de Reynolds por década (40 ⇒ ~5,9 % entre vizinhos).
+RE_GRID_PER_DECADE = 40
+
+
+def snap_reynolds(value: float, mode: str = "nearest") -> float:
+    """Leva um Reynolds à grade logarítmica fixa (arredondado a 1000).
+
+    ``mode``: ``nearest``, ``down`` (piso) ou ``up`` (teto).
+    """
+    if value <= 0:
+        return float(value)
+    x = np.log10(float(value)) * RE_GRID_PER_DECADE
+    k = {"down": np.floor, "up": np.ceil}.get(mode, np.round)(x + (1e-9 if mode == "down" else
+                                                                    -1e-9 if mode == "up" else 0.0))
+    return float(round(10.0 ** (k / RE_GRID_PER_DECADE), -3))
 
 
 def build_polar_bank(

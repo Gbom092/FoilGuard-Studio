@@ -133,8 +133,12 @@ def linked_items(app, owner) -> List[dict]:
              callback=("owner", "_update_structure_box"), target="structure_page"),
         dict(label="Esteira da hélice", var=("slipstream_tab", "enabled"), target="slipstream_tab",
              detail=lambda: "posição e tração na subaba"),
+        dict(label="Arrasto parasita da fuselagem", var=("drag_tab", "include_fuselage"), target="drag_tab",
+             callback=("drag_tab", "_apply_now"),
+             detail=lambda: "desligado = polar 3D sem o CD0 da fuselagem"),
         dict(label="Arrasto parasita por componente", var=("drag_tab", "use_buildup"), target="drag_tab",
-             detail=lambda: "desligado = parasita da fuselagem"),
+             callback=("drag_tab", "_apply_now"),
+             detail=lambda: "desligado = parasita da fuselagem (atrito)"),
     ]
 
 

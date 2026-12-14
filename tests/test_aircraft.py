@@ -286,9 +286,15 @@ class TestStrip:
     def test_reynolds_cobre_as_cordas_presentes(self):
         levels = reynolds_levels([0.2, 0.4], velocity=14.0, kinematic_viscosity=1.5e-5)
         assert len(levels) == 3
-        assert levels[0] == pytest.approx(0.2 * 14.0 / 1.5e-5)
-        assert levels[-1] == pytest.approx(0.4 * 14.0 / 1.5e-5)
+        low, high = 0.2 * 14.0 / 1.5e-5, 0.4 * 14.0 / 1.5e-5
+        assert low / 1.07 <= levels[0] <= low            # piso da grade: cobre a menor corda
+        assert high <= levels[-1] <= high * 1.07          # teto da grade: cobre a maior
         assert levels == sorted(levels)
+
+    def test_reynolds_em_grade_fixa_reaproveitam_o_cache(self):
+        a = reynolds_levels([0.2, 0.4], velocity=14.0, kinematic_viscosity=1.5e-5)
+        b = reynolds_levels([0.2008, 0.3985], velocity=14.03, kinematic_viscosity=1.5e-5)
+        assert a == b                                     # mudança pequena: mesmos níveis
 
     def test_interpolacao_em_reynolds(self):
         data = SectionData(

@@ -73,8 +73,15 @@ def run_stall(context: RunContext, aircraft: Aircraft, profiles_folder: Optional
 
     parasite = parasite_for_analysis(plane, config.performance, speed=settings.velocity_ms)
     analyzer = StallAnalyzer(plane, bank, settings, cfg, parasite_cd=parasite, airfoils=airfoils)
-    res = analyzer.run(progress=lambda d, t, msg: reporter.progress(d, t, msg, "ok"),
-                       cancelled=reporter.cancelled)
+    reporter.message("Polares por perfil: " + ", ".join(
+        f"{n} ({len(bank.data[n].polars)} Re)"
+        for n in bank.names()) + f"; Reynolds {', '.join(f'{r:,.0f}'.replace(',', '.') for r in levels)}.")
+    try:
+        res = analyzer.run(progress=lambda d, t, msg: reporter.progress(d, t, msg, "ok"),
+                           cancelled=reporter.cancelled)
+    except ValueError as exc:
+        extra = "; ".join(f"{n}: {m}" for n, m in out.failures[:6])
+        raise ValueError(f"{exc}" + (f" Falhas nas polares: {extra}" if extra else "")) from exc
     if reporter.cancelled():
         raise PipelineCancelled("análise de estol cancelada")
     out.result = res

@@ -120,6 +120,15 @@ class DragPolarTab(_ResultsMixin, BaseTab):
         ttk.Checkbutton(box, text="Usar o build-up na polar 3D (no lugar do parasita da fuselagem)",
                         variable=self.use_buildup, command=self._apply_now).grid(
             row=0, column=0, columnspan=2, sticky="w", **PADDING)
+        self.include_fuselage = tk.BooleanVar(value=True)
+        ttk.Checkbutton(box, text="Incluir o arrasto parasita da fuselagem",
+                        variable=self.include_fuselage, command=self._apply_now).grid(
+            row=4, column=0, columnspan=2, sticky="w", **PADDING)
+        ttk.Label(box, text=("Desmarcado: sem build-up, a polar 3D fica sem CD0 parasita (só induzido e arrasto "
+                             "de perfil da asa e da empenagem); com build-up, entram só os componentes da lista. "
+                             "Vale para todas as análises 3D (polar, estol, winglet, hélice, otimização)."),
+                  foreground="#666666", font=("", 8), wraplength=460, justify="left").grid(
+            row=5, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 4))
         self.transition = LabeledEntry(box, "Fração laminar da fuselagem", 0.1, "float",
                                        tooltip="0 = toda turbulenta. Fuselagem lisa de balsa/fibra: 0,1 a 0,3.")
         self.rough = LabeledEntry(box, "Rugosidade [µm]", 20.0, "float",
@@ -209,6 +218,7 @@ class DragPolarTab(_ResultsMixin, BaseTab):
         self.apply_common_to_config(config)
         d = config.performance.drag
         d.enabled = bool(self.use_buildup.get())
+        d.include_fuselage = bool(self.include_fuselage.get())
         d.transition = self.transition.get(d.transition)
         d.roughness_um = self.rough.get(d.roughness_um)
         d.fuselage_interference = self.q_fus.get(d.fuselage_interference)
@@ -225,6 +235,7 @@ class DragPolarTab(_ResultsMixin, BaseTab):
         super().load_from_config(config)
         d = config.performance.drag
         self.use_buildup.set(d.enabled)
+        self.include_fuselage.set(getattr(d, "include_fuselage", True))
         for w, v in ((self.transition, d.transition), (self.rough, d.roughness_um),
                      (self.q_fus, d.fuselage_interference), (self.interf, d.interference_pct),
                      (self.protub, d.protuberance_pct)):

@@ -1813,9 +1813,14 @@ class DragConfig:
         protuberance_pct: Protuberâncias não listadas (chifres, pushrods,
             parafusos) sobre a soma [%].
         items: Componentes (trem, rodas, motor, etc.).
+        include_fuselage: Conta o arrasto parasita da fuselagem. Desligado,
+            a polar 3D fica sem ele: sem build-up, o CD0 parasita é zero (asa e
+            empenagem só com induzido e arrasto de perfil); com build-up, entram
+            só os componentes da lista.
     """
 
     enabled: bool = False
+    include_fuselage: bool = True
     transition: float = 0.1
     roughness_um: float = 20.0
     fuselage_interference: float = 1.0

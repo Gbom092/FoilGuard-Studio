@@ -1753,6 +1753,14 @@ nenhum arrasto de perfil. As polares do XFOIL entram faixa a faixa, cada uma no
 Reynolds da **corda local** — numa asa afilada a ponta opera com bem menos
 Reynolds que a raiz, e é justamente lá que o estol costuma começar.
 
+Os perfis são rodados em poucos níveis de Reynolds (`n_reynolds`, 3 por
+padrão), distribuídos em escala logarítmica entre a menor e a maior corda, e
+cada faixa interpola entre eles. Os níveis caem numa **grade fixa** (passos de
+~6 %, arredondados a 1000; a ponta de baixo vai para o piso da grade e a de
+cima para o teto, então a faixa real continua coberta). Assim, mexer um pouco
+na corda, na velocidade ou na esteira da hélice não muda os Reynolds pedidos,
+e as polares saem do cache em vez de o XFOIL rodar tudo de novo.
+
 **Sustentação não linear** (ligada por padrão; `nonlinear_lift`, caixa
 *Sustentação não linear* em Aeronave (3D) › Polar e estabilidade). Correção de ângulo de van Dam: em cada
 ângulo, a torção de cada faixa é ajustada até o `cl` do VLM igualar o `cl` da
@@ -1960,6 +1968,13 @@ velocidade) junto com a tração disponível. Marcando *Usar o build-up na polar
 3D*, o parasita do build-up substitui o da fuselagem (`skin_friction` +
 `extra_cd0`) em Polar e estabilidade, Estol, winglet e decolagem
 (`performance.drag`).
+
+Desmarcando **Incluir o arrasto parasita da fuselagem** (na mesma caixa ou
+no quadro *Calculado junto com esta análise*), a polar 3D sai sem o CD0 da
+fuselagem: sem build-up, o parasita é zero (inclusive o `extra_cd0`), e o
+arrasto é só induzido + perfil da asa e da empenagem; com build-up, entram só
+os componentes da lista. Vale para Polar e estabilidade, Estol, winglet,
+hélice e a otimização da configuração (`performance.drag.include_fuselage`).
 
 ### Esteira da hélice (`aircraft/slipstream.py`, `aircraft/slipstream_study.py`)
 
