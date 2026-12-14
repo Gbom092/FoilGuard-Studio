@@ -2351,8 +2351,22 @@ class FlowConfig:
     openfoam_urans_auto_stop: bool = True
     openfoam_urans_dt: float = 0.005            # Δt máximo [c/U]
     openfoam_urans_time: float = 15.0           # tempo máximo [c/U]
+    #: Sub-relaxação do permanente: preset (``padrão``, ``amortecido``,
+    #: ``rápido`` ou ``personalizado``), algoritmo e fatores.
+    openfoam_relax_preset: str = "padrão"
+    openfoam_algorithm: str = "auto"            # auto | simplec | simple
+    openfoam_relax_p: float = 0.3
+    openfoam_relax_u: float = 0.8
+    openfoam_relax_turbulence: float = 0.6
+    openfoam_relax_transition: float = 0.6
 
     def validate(self) -> None:
+        for name in ("openfoam_relax_p", "openfoam_relax_u", "openfoam_relax_turbulence",
+                     "openfoam_relax_transition"):
+            if not 0.05 <= float(getattr(self, name)) <= 1.0:
+                raise ConfigError(f"flow.{name} deve ficar entre 0,05 e 1.")
+        if self.openfoam_algorithm not in ("auto", "simplec", "simple"):
+            raise ConfigError("flow.openfoam_algorithm deve ser auto, simplec ou simple.")
         if self.lbm_mesh not in ("uniforme", "rapida", "media", "fina"):
             raise ConfigError("flow.lbm_mesh deve ser uniforme, rapida, media ou fina.")
         if self.lbm_backend not in ("auto", "numba", "numpy", "cupy"):

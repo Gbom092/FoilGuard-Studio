@@ -22,7 +22,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 from flow.openfoam import (
-    URANS_PRESETS, CaseSettings, MeshSettings, PolarPoint, check_openfoam, run_polar, save_polar,
+    RELAX_PRESETS, URANS_PRESETS, CaseSettings, MeshSettings, PolarPoint, check_openfoam, run_polar, save_polar,
     stop_all_solvers, stop_orphans,
 )
 from gui.widgets import PADDING, LabeledEntry, ScrollableFrame
@@ -45,6 +45,10 @@ class OpenFoamTab(ttk.Frame):
                    "listados": "nos ângulos listados", "todos": "em todos"}
     URANS_SCHEMES = {"backward": "backward (2ª ordem)", "Euler": "Euler (1ª ordem)"}
     URANS_PRESETS_LABELS = {"preciso": "preciso (Co ≤ 1)", "rápido": "rápido (Co ≤ 4)"}
+    RELAX_LABELS = {"padrão": "padrão", "amortecido": "amortecido (CL oscila em α baixo)",
+                    "rápido": "rápido (já converge bem)", "personalizado": "personalizado"}
+    ALGORITHM_LABELS = {"auto": "automático (SIMPLEC → SIMPLE)", "simplec": "SIMPLEC",
+                        "simple": "SIMPLE clássico"}
 
     def __init__(self, master: tk.Misc, app: Any) -> None:
         super().__init__(master)
@@ -190,6 +194,45 @@ class OpenFoamTab(ttk.Frame):
         self.min_it = LabeledEntry(g, "Mínimo de iterações", 800, "int", width=6)
         for i, w in enumerate((self.tol_cl, self.tol_cd, self.tol_cm, self.window, self.min_it)):
             w.grid(row=5 + i, column=0, columnspan=2, sticky="w")
+        # ------------------------------------------------------ sub-relaxação
+        rb = ttk.LabelFrame(box, text="Sub-relaxação (permanente)")
+        rb.pack(fill="x", padx=4, pady=(6, 4))
+        r = ttk.Frame(rb)
+        r.pack(fill="x")
+        self.relax_preset = tk.StringVar(value=self.RELAX_LABELS["padrão"])
+        ttk.Label(r, text="Preset").grid(row=0, column=0, sticky="w", padx=4)
+        pc = ttk.Combobox(r, textvariable=self.relax_preset, values=list(self.RELAX_LABELS.values()),
+                          state="readonly", width=30)
+        pc.grid(row=0, column=1, sticky="w")
+        pc.bind("<<ComboboxSelected>>", lambda _e: self._relax_preset_chosen())
+        self.algorithm = tk.StringVar(value=self.ALGORITHM_LABELS["auto"])
+        ttk.Label(r, text="Algoritmo").grid(row=1, column=0, sticky="w", padx=4)
+        ac = ttk.Combobox(r, textvariable=self.algorithm, values=list(self.ALGORITHM_LABELS.values()),
+                          state="readonly", width=30)
+        ac.grid(row=1, column=1, sticky="w")
+        ac.bind("<<ComboboxSelected>>", lambda _e: self._relax_edited())
+        self.relax_u = LabeledEntry(r, "U", 0.8, "float", width=6,
+                                    tooltip="Fator da equação do momento. Menor amortece oscilações, "
+                                            "converge mais devagar. SIMPLEC: 0,7 a 0,9; SIMPLE: 0,5 a 0,7.")
+        self.relax_p = LabeledEntry(r, "p (só no SIMPLE clássico)", 0.3, "float", width=6,
+                                    tooltip="Relaxação explícita da pressão. No SIMPLEC a pressão não é "
+                                            "relaxada. Usual: 0,2 a 0,3, com U + p ≈ 1.")
+        self.relax_t = LabeledEntry(r, "k e ω", 0.6, "float", width=6,
+                                    tooltip="Equações da turbulência. 0,4 a 0,7.")
+        self.relax_g = LabeledEntry(r, "Reθt e γ (transição)", 0.6, "float", width=6,
+                                    tooltip="Equações do modelo de transição (kOmegaSSTLM). Quando o CL "
+                                            "oscila em α baixo, é a transição que anda de uma iteração "
+                                            "para outra: baixar para 0,3 a 0,5 amortece.")
+        for i, w in enumerate((self.relax_u, self.relax_p, self.relax_t, self.relax_g)):
+            w.grid(row=2 + i, column=0, columnspan=2, sticky="w")
+            w.set_range(0.1, 1.0)
+            w.variable.trace_add("write", lambda *_a: self._relax_edited())
+        ttk.Label(rb, text="No automático, se o SIMPLEC divergir o ângulo é repetido no SIMPLE clássico com U ≤ "
+                           "0,7 e turbulência/transição ≤ 0,5. Relaxação menor tira oscilação numérica; se a "
+                           "oscilação for física (bolha que desprende), ela continua, e o que vale é a média.",
+                  foreground="#666666", font=("", 8), wraplength=330, justify="left").pack(
+            fill="x", padx=6, pady=(0, 4))
+        self._relax_lock = False
         # ------------------------------------------------------ URANS
         ub = ttk.LabelFrame(p, text="Transiente (URANS, pimpleFoam)")
         ub.pack(fill="x", padx=6, pady=6)
@@ -380,7 +423,40 @@ class OpenFoamTab(ttk.Frame):
             urans_alphas=tuple(self._urans_alpha_list()),
             urans_time_scheme=self._key(self.URANS_SCHEMES, self.urans_scheme.get(), "backward"),
             urans_auto_stop=bool(self.urans_auto.get()),
+            **self._relax_values(),
             **URANS_PRESETS[self._key(self.URANS_PRESETS_LABELS, self.urans_preset.get(), "preciso")])
+
+    def _relax_preset_chosen(self) -> None:
+        key = self._key(self.RELAX_LABELS, self.relax_preset.get(), "padrão")
+        values = RELAX_PRESETS.get(key)
+        if not values:
+            return
+        self._relax_lock = True
+        try:
+            self.algorithm.set(self.ALGORITHM_LABELS[values["algorithm"]])
+            self.relax_u.set(values["relax_u"])
+            self.relax_p.set(values["relax_p"])
+            self.relax_t.set(values["relax_turbulence"])
+            self.relax_g.set(values["relax_transition"])
+        finally:
+            self._relax_lock = False
+
+    def _relax_edited(self) -> None:
+        if getattr(self, "_relax_lock", True):
+            return
+        current = self._relax_values()
+        for key, values in RELAX_PRESETS.items():
+            if all(abs(float(values[k]) - float(current[k])) < 1e-9 if k != "algorithm" else values[k] == current[k]
+                   for k in values):
+                self.relax_preset.set(self.RELAX_LABELS[key])
+                return
+        self.relax_preset.set(self.RELAX_LABELS["personalizado"])
+
+    def _relax_values(self) -> Dict[str, Any]:
+        return {"algorithm": self._key(self.ALGORITHM_LABELS, self.algorithm.get(), "auto"),
+                "relax_u": float(self.relax_u.get(0.8) or 0.8), "relax_p": float(self.relax_p.get(0.3) or 0.3),
+                "relax_turbulence": float(self.relax_t.get(0.6) or 0.6),
+                "relax_transition": float(self.relax_g.get(0.6) or 0.6)}
 
     @staticmethod
     def _key(table: Dict[str, str], label: str, default: str) -> str:
@@ -1079,6 +1155,18 @@ class OpenFoamTab(ttk.Frame):
         self.urans_auto.set(bool(getattr(fl, "openfoam_urans_auto_stop", True)))
         self.dt.set(getattr(fl, "openfoam_urans_dt", 0.005))
         self.t_end.set(getattr(fl, "openfoam_urans_time", 15.0))
+        self._relax_lock = True
+        try:
+            self.algorithm.set(self.ALGORITHM_LABELS.get(getattr(fl, "openfoam_algorithm", "auto"),
+                                                         self.ALGORITHM_LABELS["auto"]))
+            self.relax_u.set(getattr(fl, "openfoam_relax_u", 0.8))
+            self.relax_p.set(getattr(fl, "openfoam_relax_p", 0.3))
+            self.relax_t.set(getattr(fl, "openfoam_relax_turbulence", 0.6))
+            self.relax_g.set(getattr(fl, "openfoam_relax_transition", 0.6))
+            self.relax_preset.set(self.RELAX_LABELS.get(getattr(fl, "openfoam_relax_preset", "padrão"),
+                                                        self.RELAX_LABELS["personalizado"]))
+        finally:
+            self._relax_lock = False
 
     def apply_to_config(self, config: Any) -> None:
         fl = config.flow
@@ -1102,6 +1190,13 @@ class OpenFoamTab(ttk.Frame):
         tu = self.tu.get(None)
         if tu is not None:
             fl.openfoam_turbulence = float(tu) / 100.0
+        rv = self._relax_values()
+        fl.openfoam_relax_preset = self._key(self.RELAX_LABELS, self.relax_preset.get(), "personalizado")
+        fl.openfoam_algorithm = rv["algorithm"]
+        fl.openfoam_relax_u = min(max(rv["relax_u"], 0.05), 1.0)
+        fl.openfoam_relax_p = min(max(rv["relax_p"], 0.05), 1.0)
+        fl.openfoam_relax_turbulence = min(max(rv["relax_turbulence"], 0.05), 1.0)
+        fl.openfoam_relax_transition = min(max(rv["relax_transition"], 0.05), 1.0)
 
     def _kill_orphans(self) -> None:
         if self._thread and self._thread.is_alive():

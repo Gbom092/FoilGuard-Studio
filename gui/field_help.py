@@ -68,7 +68,8 @@ HELP: Dict[str, Help] = {
     "Ordem CST": ("Coeficientes por superfície na parametrização CST. 6 a 8 descreve bem; mais = busca maior.",
                   3, 14),
     "Gerações sem melhoria": ("Para a busca após este número de gerações sem melhorar.", 3, 100),
-    "Iterações máx.": ("Gerações máximas da busca." + _COST, 5, 500),
+    "Iterações máx.": ("Teto de iterações. Na otimização são as gerações da busca (30 a 100 é o usual); no CFD, "
+                       "as iterações do solver por ângulo (3000 a 10000 com transição)." + _COST, 5, 50000),
     "Máx. iterações": ("Iterações máximas." + _COST, 5, 5000),
     "Espessura máx. [c]": ("Restrição: espessura máxima, fração da corda (0,12 = 12 %).", 0.04, 0.3),
     "Espessura mín. [c]": ("Restrição: espessura mínima, fração da corda. Garante espaço para a longarina.",

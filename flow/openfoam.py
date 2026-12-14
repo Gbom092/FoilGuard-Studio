@@ -50,7 +50,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -902,6 +902,29 @@ class CaseSettings:
     urans_min_time: float = 6.0             # tempo mínimo antes de parar [c/U]
     urans_stop_tol_cl: float = 0.005        # |ΔCL| absoluto entre janelas
     urans_stop_tol_cd: float = 0.02         # |ΔCD|/CD entre janelas
+    #: Algoritmo do permanente: ``auto`` (SIMPLEC; se divergir, SIMPLE clássico;
+    #: malhas acima de ~90 mil elementos já começam no clássico), ``simplec``
+    #: ou ``simple`` (clássico, com p relaxado).
+    algorithm: str = "auto"
+    #: Fatores de sub-relaxação (0 a 1; menor = mais amortecido e mais lento).
+    #: ``relax_p`` só vale no SIMPLE clássico: no SIMPLEC a pressão não é relaxada.
+    relax_p: float = 0.3
+    relax_u: float = 0.8
+    relax_turbulence: float = 0.6           # k e ω
+    relax_transition: float = 0.6           # Reθt e γ (modelo kOmegaSSTLM)
+
+    def relaxation(self, classic: bool, automatic_fallback: bool) -> Dict[str, float]:
+        """Fatores efetivos de uma tentativa.
+
+        No SIMPLE clássico usado como **recuo automático** (o SIMPLEC divergiu),
+        os fatores das equações ficam limitados a 0,7 (U) e 0,5 (turbulência e
+        transição), que é o que estabiliza o transitório inicial. Escolhido
+        pelo usuário, o clássico usa os valores pedidos sem limite.
+        """
+        u, t, g = float(self.relax_u), float(self.relax_turbulence), float(self.relax_transition)
+        if classic and automatic_fallback:
+            u, t, g = min(u, 0.7), min(t, 0.5), min(g, 0.5)
+        return {"p": float(self.relax_p) if classic else 1.0, "U": u, "turbulence": t, "transition": g}
 
     def urans_wanted(self, alpha: float, status: str) -> bool:
         """Se o ângulo ``alpha``, com o permanente em ``status``, vai para o URANS."""
@@ -913,6 +936,20 @@ class CaseSettings:
         if mode == "oscilantes":
             return status == "oscilante"
         return False
+
+
+#: Presets de sub-relaxação do permanente.
+RELAX_PRESETS: Dict[str, Dict[str, Any]] = {
+    "padrão": {"algorithm": "auto", "relax_p": 0.3, "relax_u": 0.8, "relax_turbulence": 0.6,
+               "relax_transition": 0.6},
+    # Para CL que oscila em α baixo com o kOmegaSSTLM (bolha laminar e
+    # transição "andando" entre iterações): SIMPLE clássico e fatores menores.
+    "amortecido": {"algorithm": "simple", "relax_p": 0.2, "relax_u": 0.6, "relax_turbulence": 0.5,
+                   "relax_transition": 0.4},
+    # Para casos que já convergem bem e só demoram.
+    "rápido": {"algorithm": "simplec", "relax_p": 0.3, "relax_u": 0.9, "relax_turbulence": 0.7,
+               "relax_transition": 0.7},
+}
 
 
 #: Presets de velocidade do URANS: Courant máximo e correctores externos.
@@ -1177,6 +1214,10 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings, radius: flo
                      "        smoother symGaussSeidel;\n        tolerance 1e-9;\n        relTol 0;\n    }\n"
                      "    pFinal\n    {\n        solver GAMG;\n        smoother GaussSeidel;\n"
                      "        tolerance 1e-7;\n        relTol 0;\n    }\n") if transient else ""
+    rf = settings.relaxation(classic=relaxed,
+                             automatic_fallback=relaxed and str(settings.algorithm).lower() != "simple")
+    eq_relax = (f"        U {rf['U']:g};\n        \"(k|omega)\" {rf['turbulence']:g};\n"
+                f"        \"(ReThetat|gammaInt)\" {rf['transition']:g};\n")
     (case / "system" / "fvSolution").write_text(
         _foam_header("dictionary", "fvSolution", "system") +
         "solvers\n{\n    p\n    {\n        solver GAMG;\n        smoother GaussSeidel;\n"
@@ -1192,9 +1233,8 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings, radius: flo
            f"    consistent {'no' if relaxed else 'yes'};\n"
            f"    residualControl\n    {{\n        p {settings.residual_p:g};\n        U {settings.residual_u:g};\n"
            f"        \"(k|omega|ReThetat|gammaInt)\" {settings.residual_turbulence:g};\n    }}\n}}\n\n"
-           "relaxationFactors\n{\n" + ("    fields { p 0.3; }\n" if relaxed else "") + "    equations\n    {\n"
-           + ("        U 0.7;\n        \".*\" 0.5;\n" if relaxed else "        U 0.8;\n        \".*\" 0.6;\n")
-           + "    }\n}\n"))
+           "relaxationFactors\n{\n" + (f"    fields {{ p {rf['p']:g}; }}\n" if relaxed else "")
+           + "    equations\n    {\n" + eq_relax + "    }\n}\n"))
 
 
 #: Resíduos-alvo do ``residualControl`` (o SIMPLE para quando todos chegam lá).
@@ -2272,13 +2312,17 @@ def run_polar(
         # finas (≳ 90 mil elementos, domínio grande) o SIMPLEC explodiu em
         # todos os testes, então já começa pelo clássico.
         fine = int(mesh["stats"]["cells"]) > 90_000
-        if fine:
-            attempts = [(False, False, True)]
+        algorithm = str(getattr(cs, "algorithm", "auto")).lower()
+        if algorithm == "simple" or (algorithm == "auto" and fine):
+            attempts = [(cs.potential_init, False, True)] if algorithm == "simple" else [(False, False, True)]
+            if algorithm == "simple" and cs.potential_init:
+                attempts.append((False, False, True))
         else:
             attempts = [(cs.potential_init, False, False)]
             if cs.potential_init:
                 attempts.append((False, False, False))
-            attempts.append((False, False, True))
+            if algorithm == "auto":
+                attempts.append((False, False, True))
         if second:
             attempts.append((False, True, True))
         code = 0
@@ -2289,7 +2333,7 @@ def run_polar(
                 prev = attempts[k - 1]
                 why = ("partindo do escoamento potencial" if prev[0] else
                        ("com SIMPLE clássico" if prev[2] else "com SIMPLEC"))
-                nxt = "do campo uniforme" + (" com SIMPLE clássico (p relaxado a 0,3)" if rx else "") + \
+                nxt = "do campo uniforme" + (f" com SIMPLE clássico (p relaxado a {cs.relax_p:g})" if rx else "") + \
                       (" e 1ª ordem na turbulência" if fo and second else "")
                 message(f"α = {alpha:+.1f}°: divergiu {why}; repetindo {nxt}.")
             used_first = fo or not second

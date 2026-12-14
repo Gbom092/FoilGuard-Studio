@@ -3260,6 +3260,23 @@ máx. 0,45–0,51, crescimento máx. 1,23–1,25.
   padrão; se divergir, o ângulo é repetido em 1ª ordem e o esquema usado fica
   registrado.
 - Resíduos-alvo (escalados) de p, U e turbulência editáveis.
+- **Sub-relaxação** (quadro *Sub-relaxação*, dentro de *Solver e
+  convergência*, no modo avançado): algoritmo e fatores de U, p, k/ω e
+  Reθt/γ, com presets:
+
+  | preset | algoritmo | U | p | k, ω | Reθt, γ |
+  |---|---|---|---|---|---|
+  | padrão | automático (SIMPLEC; se divergir, SIMPLE clássico) | 0,8 | 0,3 | 0,6 | 0,6 |
+  | amortecido | SIMPLE clássico | 0,6 | 0,2 | 0,5 | 0,4 |
+  | rápido | SIMPLEC | 0,9 | 0,3 | 0,7 | 0,7 |
+
+  O *amortecido* é para o CL que oscila em α baixo com o `kOmegaSSTLM`: a
+  bolha laminar e a transição andam de uma iteração para outra, e relaxar
+  mais as equações da transição tira essa oscilação numérica. Se a oscilação
+  for física (bolha que desprende), ela continua, e o resultado é a média
+  (ou o URANS). No SIMPLEC a pressão não é relaxada; no recuo automático
+  para o SIMPLE clássico, U fica ≤ 0,7 e turbulência/transição ≤ 0,5. Os
+  fatores entram em `flow.openfoam_relax_*` e `flow.openfoam_algorithm`.
 - Parada automática pelos monitores físicos: médias de CL, CD e CM entre as
   duas últimas janelas, com tolerâncias, janela e mínimo de iterações editáveis.
   CL, CD e CM são amostrados a cada 50 iterações e gravados em `monitors.csv`.
