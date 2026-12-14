@@ -19,6 +19,7 @@ from typing import Any, Callable, List, Optional
 
 from core.config import AppConfig
 from core.logging_setup import get_logger
+from gui.aircraft_info import AircraftInfoBox
 from gui.base_tab import BaseTab
 from gui.widgets import PADDING, LabeledEntry, ScrollableFrame
 from pipelines.context import RunContext
@@ -53,7 +54,8 @@ class SettingsPage(ttk.Frame):
 
     def __init__(self, master: tk.Misc, app: Any, title: str, note: str,
                  summary: Callable[[Any], List[tuple]], source: str = "aircraft_tab",
-                 figures: Optional[Callable[[Any], List[Path]]] = None, run_label: str = "") -> None:
+                 figures: Optional[Callable[[Any], List[Path]]] = None, run_label: str = "",
+                 aircraft_info: bool = True) -> None:
         super().__init__(master)
         self.app = app
         self._summary = summary
@@ -68,6 +70,8 @@ class SettingsPage(ttk.Frame):
         self.scroll = ScrollableFrame(self)
         self.scroll.grid(row=1, column=0, sticky="nsew", padx=8, pady=6)
         self.inner = self.scroll.inner
+        if aircraft_info:
+            AircraftInfoBox(self.inner, app).pack(fill="x", padx=6, pady=6)
         right = ttk.Frame(self)
         right.grid(row=1, column=1, sticky="nsew", padx=8, pady=6)
         ttk.Label(right, text=note, wraplength=380, justify="left", foreground="#555555").pack(anchor="w")
@@ -154,27 +158,6 @@ def _aircraft(app):
     return plane
 
 
-class _Info(ttk.LabelFrame):
-    """Caixa que mostra a aeronave da Geometria em uso."""
-
-    def __init__(self, master, app) -> None:
-        super().__init__(master, text="Aeronave (da subaba Geometria)")
-        self.app = app
-        self.var = tk.StringVar()
-        ttk.Label(self, textvariable=self.var, wraplength=460, justify="left").pack(anchor="w", padx=6, pady=4)
-        self._tick()
-
-    def _tick(self) -> None:
-        tab = getattr(self.app, "aircraft_tab", None)
-        if tab is not None:
-            p = tab.aircraft
-            ht = p.horizontal_tail
-            self.var.set(f"{p.name}: envergadura {p.reference_span:.3f} m, "
-                         f"{len(p.surfaces)} superfícies" + ("" if ht else " (sem profundor)"))
-        if self.winfo_exists():
-            self.after(2000, self._tick)
-
-
 # --------------------------------------------------------------------------- #
 # Esteira × profundor
 # --------------------------------------------------------------------------- #
@@ -195,7 +178,7 @@ class TailWakeTab(BaseTab):
         super().__init__(master, app, "Esteira da asa × profundor", "profiles_aircraft")
 
     def build_specific_controls(self, parent: ttk.Frame) -> None:
-        _Info(parent, self.app).pack(fill="x", padx=6, pady=6)
+        AircraftInfoBox(parent, self.app, owner=self).pack(fill="x", padx=6, pady=6)
         box = ttk.LabelFrame(parent, text="Varredura")
         box.pack(fill="x", padx=6, pady=6)
         self.a0 = LabeledEntry(box, "α inicial [°]", -4.0, "float")
@@ -306,7 +289,7 @@ class WingletTab(BaseTab):
         super().__init__(master, app, "Winglet / endplate", "profiles_aircraft")
 
     def build_specific_controls(self, parent: ttk.Frame) -> None:
-        _Info(parent, self.app).pack(fill="x", padx=6, pady=6)
+        AircraftInfoBox(parent, self.app, owner=self).pack(fill="x", padx=6, pady=6)
         self._build_form(parent)
 
     def _build_form(self, parent: ttk.Frame) -> None:

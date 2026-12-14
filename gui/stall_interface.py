@@ -26,19 +26,12 @@ class StallTab(BaseTab):
 
     # ------------------------------------------------------------------ #
     def build_specific_controls(self, parent: ttk.Frame) -> None:
-        box = ttk.LabelFrame(parent, text="Aeronave (da subaba Geometria)")
-        box.pack(fill="x", padx=6, pady=6)
-        self.aircraft_info = tk.StringVar(value="—")
-        ttk.Label(box, textvariable=self.aircraft_info, justify="left", wraplength=460).grid(
-            row=0, column=0, columnspan=2, sticky="w", **PADDING)
-        ttk.Button(box, text="Atualizar", command=self._refresh_aircraft).grid(
-            row=1, column=0, sticky="w", **PADDING)
-        ttk.Button(box, text="Usar a pasta de Polar e estabilidade", command=self._use_aircraft_folder).grid(
-            row=1, column=1, sticky="w", **PADDING)
-        ttk.Label(box, text="A geometria (seções, torção, perfis, ailerons) é lida da subaba Geometria ao executar. "
-                            "Os ailerons são os comandos antissimétricos da asa.",
-                  foreground="#666666", font=("", 8), wraplength=460, justify="left").grid(
-            row=2, column=0, columnspan=2, sticky="w", padx=6)
+        from gui.aircraft_info import AircraftInfoBox
+
+        self.info_box = AircraftInfoBox(parent, self.app, owner=self, note=(
+            "A geometria (seções, torção, perfis, ailerons) é lida da subaba Geometria ao executar. "
+            "Os ailerons são os comandos antissimétricos da asa."))
+        self.info_box.pack(fill="x", padx=6, pady=6)
 
         cond = ttk.LabelFrame(parent, text="Condição")
         cond.pack(fill="x", padx=6, pady=6)
@@ -84,7 +77,6 @@ class StallTab(BaseTab):
         self.washout_max.grid(row=1, column=0, sticky="ew")
         self.washout_step.grid(row=1, column=1, sticky="ew")
         self.aileron_margin.grid(row=2, column=0, columnspan=2, sticky="ew")
-        self.after(500, self._refresh_aircraft)
 
     def build_results_panel(self, parent: ttk.Frame) -> None:
         parent.columnconfigure(0, weight=1)
@@ -101,27 +93,6 @@ class StallTab(BaseTab):
     # ------------------------------------------------------------------ #
     def _aircraft_tab(self):
         return getattr(self.app, "aircraft_tab", None)
-
-    def _refresh_aircraft(self) -> None:
-        tab = self._aircraft_tab()
-        if tab is None:
-            return
-        plane = tab.aircraft
-        try:
-            wing = plane.wing
-            ail = [c.name for c in wing.controls if c.antisymmetric]
-            self.aircraft_info.set(
-                f"{plane.name}: envergadura {plane.reference_span:.3f} m, área {plane.reference_area:.4f} m², "
-                f"{len(wing.sections)} seções na asa; perfis "
-                f"{', '.join(sorted({s.airfoil for s in wing.sections}))}; "
-                f"ailerons: {', '.join(ail) if ail else 'nenhum'}.")
-        except Exception as exc:  # noqa: BLE001
-            self.aircraft_info.set(f"Aeronave inválida: {exc}")
-
-    def _use_aircraft_folder(self) -> None:
-        tab = self._aircraft_tab()
-        if tab is not None and tab.folder_var.get():
-            self.folder_var.set(tab.folder_var.get())
 
     # ------------------------------------------------------------------ #
     def apply_to_config(self, config: AppConfig) -> None:

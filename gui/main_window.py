@@ -256,8 +256,8 @@ class MainWindow(tk.Tk):
         wb_page = SettingsPage(load, self, "Peso e balanceamento", flight_note, wb_rows, source="flight_tab",
                                figures=lambda r: flight_figures(r, "peso"), run_label=run_flight)
         vn_page = SettingsPage(load, self, "Diagrama V-n", flight_note + (
-            " Envelope de manobra e de rajada (FAR 23, rajadas de Pratt); os fatores de carga e as rajadas se "
-            "ajustam em Desempenho › Desempenho em voo."), vn_rows, source="flight_tab",
+            " Envelope de manobra e de rajada (FAR 23, rajadas de Pratt). Os parâmetros abaixo entram na "
+            "análise de voo."), vn_rows, source="flight_tab",
             figures=lambda r: flight_figures(r, "vn"), run_label=run_flight)
         static_page = SettingsPage(stab, self, "Estabilidade estática", (
             "Calculado pela análise completa (Aerodinâmica › Polar e estabilidade): margem estática, ponto "
@@ -271,7 +271,8 @@ class MainWindow(tk.Tk):
             "balanceamento; a velocidade, do cruzeiro de Desempenho em voo.")).pack(anchor="w", padx=8)
         ctrl_page = SettingsPage(ctrl, self, "Autoridade de controle", flight_note, ctrl_rows, source="flight_tab",
                                  figures=lambda r: flight_figures(r, "controle"), run_label=run_flight)
-        flight = FlightTab(perf, self, wb_parent=wb_page.inner, ctrl_parent=ctrl_page.inner)
+        flight = FlightTab(perf, self, wb_parent=wb_page.inner, ctrl_parent=ctrl_page.inner,
+                           vn_parent=vn_page.inner)
 
         add(geo, geo_f, "geometry_page", geometry, "Geometria")
         add(aero, aero_f, "aircraft_tab", aircraft, "Polar e estabilidade")

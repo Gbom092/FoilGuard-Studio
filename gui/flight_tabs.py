@@ -30,19 +30,24 @@ class FlightTab(BaseTab):
     """Desempenho em voo, diagrama V-n e as análises de voo que dependem dele."""
 
     def __init__(self, master: tk.Misc, app: Any, wb_parent: Optional[tk.Misc] = None,
-                 ctrl_parent: Optional[tk.Misc] = None) -> None:
+                 ctrl_parent: Optional[tk.Misc] = None, vn_parent: Optional[tk.Misc] = None) -> None:
         self.wb_parent = wb_parent
         self.ctrl_parent = ctrl_parent
+        self.vn_parent = vn_parent
         self._items: List[dict] = []
-        super().__init__(master, app, "Desempenho em voo e diagrama V-n", "profiles_aircraft")
+        super().__init__(master, app, "Desempenho em voo", "profiles_aircraft")
 
     # ------------------------------------------------------------------ #
     def build_specific_controls(self, parent: ttk.Frame) -> None:
+        from gui.aircraft_info import AircraftInfoBox
+
+        AircraftInfoBox(parent, self.app, owner=self).pack(fill="x", padx=6, pady=6)
         ttk.Label(parent, text=(
             "Usa a aeronave da Geometria, a polar 3D da última análise completa (roda uma se não houver da "
             "mesma geometria), a propulsão e a missão (altitude, vento) de Missão › Decolagem e a planilha de "
             "massas de Cargas › Peso e balanceamento. Calcula também o diagrama V-n, a estabilidade dinâmica e a "
-            "autoridade de controle, que aparecem nas áreas Cargas, Estabilidade e Controle."),
+            "autoridade de controle, que aparecem nas áreas Cargas, Estabilidade e Controle. Os parâmetros do V-n "
+            "(fatores de carga, VD/VC, rajadas) ficam em Cargas › Diagrama V-n."),
             foreground="#666666", wraplength=470, justify="left").pack(anchor="w", padx=8, pady=4)
         box = ttk.LabelFrame(parent, text="Condição")
         box.pack(fill="x", padx=6, pady=6)
@@ -50,7 +55,7 @@ class FlightTab(BaseTab):
         self.payload = LabeledEntry(box, "Carga útil [kg] (0 = máxima calculada)", 0.0, "float")
         self.cruise.grid(row=0, column=0, sticky="ew")
         self.payload.grid(row=0, column=1, sticky="ew")
-        vn = ttk.LabelFrame(parent, text="Diagrama V-n")
+        vn = ttk.LabelFrame(self.vn_parent or parent, text="Parâmetros do diagrama V-n")
         vn.pack(fill="x", padx=6, pady=6)
         self.n_max = LabeledEntry(vn, "n máximo", 2.5, "float")
         self.n_min = LabeledEntry(vn, "n mínimo", -1.0, "float")

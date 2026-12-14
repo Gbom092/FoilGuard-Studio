@@ -8,6 +8,7 @@ from tkinter import ttk
 from typing import Any, List
 
 from core.config import AppConfig, DragItemConfig
+from gui.aircraft_info import AircraftInfoBox
 from gui.base_tab import BaseTab
 from gui.widgets import PADDING, LabeledEntry
 from pipelines.context import RunContext
@@ -107,6 +108,7 @@ class DragPolarTab(_ResultsMixin, BaseTab):
         super().__init__(master, app, "Polar de arrasto", "profiles_aircraft")
 
     def build_specific_controls(self, parent: ttk.Frame) -> None:
+        AircraftInfoBox(parent, self.app, owner=self).pack(fill="x", padx=6, pady=6)
         ttk.Label(parent, text=(
             "Parte da polar 3D da última análise completa (roda uma se a geometria mudou): induzido do VLM, "
             "perfil do XFOIL faixa a faixa e parasita pelo build-up abaixo. Ajusta CD = CD0 + k·CL², dá o Oswald "
@@ -272,6 +274,7 @@ class SlipstreamTab(_ResultsMixin, BaseTab):
         super().__init__(master, app, "Esteira da hélice", "profiles_aircraft")
 
     def build_specific_controls(self, parent: ttk.Frame) -> None:
+        AircraftInfoBox(parent, self.app, owner=self).pack(fill="x", padx=6, pady=6)
         ttk.Label(parent, text=(
             "Disco atuador (quantidade de movimento): a esteira acelera e gira o ar atrás da hélice; a asa e a "
             "empenagem sopradas sentem a pressão dinâmica maior. Esta aba compara a aeronave com e sem a esteira "
@@ -376,6 +379,7 @@ class HingeTab(_ResultsMixin, BaseTab):
         super().__init__(master, app, "Momento de charneira e servos", "profiles_aircraft")
 
     def build_specific_controls(self, parent: ttk.Frame) -> None:
+        AircraftInfoBox(parent, self.app, owner=self).pack(fill="x", padx=6, pady=6)
         ttk.Label(parent, text=(
             "VLM com malha fina na corda (≥ 12 painéis nas superfícies com comando): a carga dos painéis atrás da "
             "dobradiça dá o Ch de cada comando contra α e δ, e o momento na velocidade de dimensionamento dá o "

@@ -70,6 +70,9 @@ class AircraftTab(BaseTab):
                 side="left", fill="x", expand=True)
             ttk.Button(info, text="Editar geometria…",
                        command=lambda: self.app.goto("geometry_page")).pack(side="right")
+        from gui.aircraft_info import LinkedAnalysesBox
+
+        LinkedAnalysesBox(parent, self.app).pack(fill="x", padx=6, pady=6)
         self._build_analysis_box(parent)
         self._build_structure_box(self.structure_parent or parent)
         self._build_takeoff_box(self.takeoff_parent or parent)
@@ -494,7 +497,7 @@ class AircraftTab(BaseTab):
 
         ttk.Label(
             box,
-            text="Estol, esteira × profundor e winglet/endplate têm subabas próprias em Aeronave (3D).",
+            text="Estol, polar de arrasto, hélice, winglet, charneira e voo têm subabas próprias, por área.",
             foreground="#666666", font=("", 8), wraplength=460, justify="left",
         ).grid(row=10, column=0, columnspan=4, sticky="w", padx=6)
         for column in range(3):
