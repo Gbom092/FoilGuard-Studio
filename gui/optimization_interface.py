@@ -31,6 +31,7 @@ OBJECTIVE_OPTIONS = [
     ("CDmin", "minimize", "Minimizar arrasto mínimo"),
     ("CMref", "target", "Aproximar CM de um alvo"),
     ("CMmin", "target", "Aproximar CM mínimo de um alvo"),
+    ("payload_kg", "maximize", "Maximizar a carga útil (Missão › Carga útil)"),
 ]
 
 SENSE_LABELS = {"maximize": "maximizar", "minimize": "minimizar", "target": "alvo"}
@@ -48,6 +49,15 @@ class OptimizationTab(BaseTab):
     # ------------------------------------------------------------------ #
     def build_specific_controls(self, parent: ttk.Frame) -> None:
         """Algoritmo, objetivos, restrições e critérios de parada."""
+        from gui.evaluator_box import EvaluatorBox
+
+        self.evaluator = EvaluatorBox(
+            parent, "XFOIL (com o pré-filtro NeuralFoil opcional do modo avançado)",
+            "NeuralFoil como avaliador único (sem XFOIL em nenhum momento)",
+            "Cada candidato custa milissegundos: dá para usar população e gerações bem maiores. O ótimo "
+            "encontrado é o ótimo da rede, que erra alguns % e é menos certa perto do estol; confira o "
+            "perfil final no XFOIL antes de construir. O pré-filtro é desligado nesse modo (seria redundante).")
+        self.evaluator.pack(fill="x", padx=6, pady=6)
         # --- algoritmo ------------------------------------------------------ #
         algo_box = ttk.LabelFrame(parent, text="Algoritmo e parametrização")
         algo_box.pack(fill="x", padx=6, pady=6)
@@ -201,6 +211,43 @@ class OptimizationTab(BaseTab):
         grid.columnconfigure(0, weight=1)
         grid.columnconfigure(1, weight=1)
 
+        # --- robustez, multiponto e fabricação ------------------------------- #
+        rob = ttk.LabelFrame(parent, text="Robustez, pontos de projeto e fabricação")
+        rob.pack(fill="x", padx=6, pady=6)
+        self.robust_on = tk.BooleanVar(value=False)
+        ttk.Checkbutton(rob, text="Otimização robusta (julgar também com defeitos de fabricação)",
+                        variable=self.robust_on).grid(row=0, column=0, columnspan=4, sticky="w", **PADDING)
+        self.robust_xtr = LabeledEntry(rob, "Caso rugoso: transição em x/c (0 = sem)", 0.05, "float", width=7)
+        self.robust_te = LabeledEntry(rob, "Caso BF grosso: espessura [%] (0 = sem)", 0.4, "float", width=7)
+        self.robust_mode = tk.StringVar(value="pior caso")
+        self.robust_w = LabeledEntry(rob, "Peso dos defeitos (modo média)", 0.5, "float", width=7)
+        self.robust_xtr.grid(row=1, column=0, columnspan=2, sticky="w")
+        self.robust_te.grid(row=1, column=2, columnspan=2, sticky="w")
+        ttk.Label(rob, text="Combinação").grid(row=2, column=0, sticky="w", padx=4)
+        ttk.Combobox(rob, textvariable=self.robust_mode, values=("pior caso", "média"), state="readonly",
+                     width=10).grid(row=2, column=1, sticky="w")
+        self.robust_w.grid(row=2, column=2, columnspan=2, sticky="w")
+        self.mp_on = tk.BooleanVar(value=False)
+        ttk.Checkbutton(rob, text="Vários pontos de projeto (Reynolds)", variable=self.mp_on).grid(
+            row=3, column=0, columnspan=4, sticky="w", **PADDING)
+        self.mp_points = LabeledEntry(rob, "Pontos (nome Re peso; …)", "decolagem 200000 0.5; cruzeiro 400000 0.5",
+                                      "str", width=44)
+        self.mp_points.grid(row=4, column=0, columnspan=4, sticky="ew")
+        ttk.Label(rob, text="Restrições de fabricação (0 = desligada):", font=("", 8, "bold")).grid(
+            row=5, column=0, columnspan=4, sticky="w", padx=6, pady=(6, 0))
+        self.mf_spar_x = LabeledEntry(rob, "Longarina x/c", 0.0, "float", width=7)
+        self.mf_spar_t = LabeledEntry(rob, "Espessura mín. na longarina [%]", 0.0, "float", width=7)
+        self.mf_curv = LabeledEntry(rob, "Curvatura máx. [1/c]", 0.0, "float", width=7)
+        self.mf_te = LabeledEntry(rob, "Bordo de fuga mín. [%]", 0.0, "float", width=7)
+        for i, w in enumerate((self.mf_spar_x, self.mf_spar_t, self.mf_curv, self.mf_te)):
+            w.grid(row=6 + i // 2, column=(i % 2) * 2, columnspan=2, sticky="w")
+        self.mf_reflex = tk.BooleanVar(value=False)
+        ttk.Checkbutton(rob, text="Sem reflexo no bordo de fuga", variable=self.mf_reflex).grid(
+            row=8, column=0, columnspan=4, sticky="w", **PADDING)
+        ttk.Label(rob, text=("Cada caso extra é uma polar a mais por candidato: robusta com os dois defeitos "
+                             "em dois pontos são 6 polares por candidato."), foreground="#666666", font=("", 8),
+                  wraplength=540, justify="left").grid(row=9, column=0, columnspan=4, sticky="w", padx=6)
+
         # --- critérios de parada ---------------------------------------------- #
         stop_box = ttk.LabelFrame(parent, text="Critérios de parada")
         stop_box.pack(fill="x", padx=6, pady=6)
@@ -272,6 +319,7 @@ class OptimizationTab(BaseTab):
         """Preenche a aba a partir da configuração."""
         super().load_from_config(config)
         opt = config.optimizer
+        self.evaluator.load(opt.evaluator, config.neuralfoil.model_size)
         self.algorithm.set(opt.algorithm)
         self.parameterization.set(opt.parameterization)
         self.cst_order.set(opt.cst_order)
@@ -283,6 +331,20 @@ class OptimizationTab(BaseTab):
         self.max_time.set(opt.max_time_seconds)
         self.ranking_mode.set(opt.final_ranking_mode)
         self.prefilter.set(bool(opt.prefilter.enabled) and self._prefilter_available)
+        self.robust_on.set(opt.robust.enabled)
+        self.robust_xtr.set(opt.robust.rough_xtr)
+        self.robust_te.set(100 * opt.robust.te_thickness)
+        self.robust_mode.set("pior caso" if opt.robust.mode == "pior" else "média")
+        self.robust_w.set(opt.robust.weight)
+        self.mp_on.set(opt.multipoint.enabled)
+        self.mp_points.set("; ".join(f"{getattr(p, 'name', '')} {getattr(p, 'reynolds', 0):g} "
+                                     f"{getattr(p, 'weight', 0):g}" for p in opt.multipoint.points))
+        mf = opt.manufacturing
+        self.mf_spar_x.set(mf.spar_x)
+        self.mf_spar_t.set(100 * mf.spar_min_thickness)
+        self.mf_curv.set(mf.max_curvature)
+        self.mf_te.set(100 * mf.min_te_thickness)
+        self.mf_reflex.set(mf.no_reflex)
 
         self.thickness_min.set(opt.geometry.thickness_min)
         self.thickness_max.set(opt.geometry.thickness_max)
@@ -314,6 +376,7 @@ class OptimizationTab(BaseTab):
         """Transfere os campos da aba para a configuração."""
         self.apply_common_to_config(config)
         opt = config.optimizer
+        self.evaluator.apply(config, opt)
 
         opt.algorithm = self.algorithm.get()
         opt.parameterization = self.parameterization.get()
@@ -327,6 +390,30 @@ class OptimizationTab(BaseTab):
         opt.final_ranking_mode = self.ranking_mode.get()
         if self._prefilter_available:
             opt.prefilter.enabled = bool(self.prefilter.get())
+        from core.config import FlightPhase
+
+        opt.robust.enabled = bool(self.robust_on.get())
+        opt.robust.rough_xtr = self.robust_xtr.get(0.05)
+        opt.robust.te_thickness = self.robust_te.get(0.4) / 100.0
+        opt.robust.mode = "pior" if self.robust_mode.get().startswith("pior") else "media"
+        opt.robust.weight = self.robust_w.get(0.5)
+        opt.multipoint.enabled = bool(self.mp_on.get())
+        pts = []
+        for chunk in str(self.mp_points.get("") or "").split(";"):
+            parts = chunk.split()
+            if len(parts) >= 3:
+                try:
+                    pts.append(FlightPhase(" ".join(parts[:-2]), float(parts[-2]), float(parts[-1])))
+                except ValueError:
+                    raise ValueError(f"Ponto de projeto inválido: '{chunk.strip()}' (use: nome Re peso).")
+        if pts:
+            opt.multipoint.points = pts
+        mf = opt.manufacturing
+        mf.spar_x = self.mf_spar_x.get(0.0)
+        mf.spar_min_thickness = self.mf_spar_t.get(0.0) / 100.0
+        mf.max_curvature = self.mf_curv.get(0.0)
+        mf.min_te_thickness = self.mf_te.get(0.0) / 100.0
+        mf.no_reflex = bool(self.mf_reflex.get())
 
         opt.geometry.thickness_min = self.thickness_min.get(opt.geometry.thickness_min)
         opt.geometry.thickness_max = self.thickness_max.get(opt.geometry.thickness_max)
@@ -376,6 +463,9 @@ class OptimizationTab(BaseTab):
         opt.validate()
 
     # ------------------------------------------------------------------ #
+    def evaluator_for(self, config: AppConfig) -> str:
+        return config.optimizer.evaluator
+
     def execute(self, context: RunContext) -> OptimizationPipelineResult:
         """Executa o pipeline de otimização."""
         return run_optimization(

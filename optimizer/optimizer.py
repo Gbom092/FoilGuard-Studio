@@ -133,6 +133,9 @@ class OptimizationResult:
     #: Parametrização usada (tipo, ordem, vetor semente, limites…), para os
     #: gráficos de pontos de controle. Ver :func:`describe_parameterization`.
     param_info: Optional[Dict[str, object]] = None
+    #: Métricas por caso (pontos de projeto e defeitos), original e otimizado:
+    #: ``{"original"|"otimizado": {caso: {métrica: valor}}}``.
+    case_summary: Optional[Dict[str, Dict[str, Dict[str, float]]]] = None
 
     def objective_curve(self) -> Tuple[np.ndarray, np.ndarray]:
         """Melhor valor do objetivo acumulado ao longo das avaliações."""
@@ -323,7 +326,37 @@ class ProfileOptimizer:
                 elapsed=time.perf_counter() - started,
             )
 
-        base_metrics = compute_metrics(base_polar, self.config.analysis)
+        self._payload = None
+        if any(o.metric == "payload_kg" for o in self.opt_config.objectives) or any(
+                c.metric == "payload_kg" for c in self.opt_config.aero_constraints):
+            from performance.payload_metric import PayloadEvaluator
+
+            self._payload = PayloadEvaluator(self.config.performance)
+        base_metrics = self._metrics(base_polar)
+        self._cases = self._case_definitions()
+        self._case_fns = None
+        self._case_base = None
+        if len(self._cases) > 1:
+            self._case_base = {}
+            for case in self._cases:
+                pol = self._analyze_case(airfoil, case, f"{airfoil.name}__base_{case['label']}")
+                if pol.status == "failed":
+                    logger.error("[ERROR] %s: caso '%s' não convergiu no perfil de partida; "
+                                 "otimização robusta/multiponto abortada.", airfoil.name, case["label"])
+                    return OptimizationResult(
+                        profile=airfoil.name, original=airfoil, optimized=airfoil.copy(f"{airfoil.name}_optimized"),
+                        original_metrics=base_metrics, optimized_metrics=base_metrics,
+                        stop_reason=f"caso '{case['label']}' não convergiu no perfil original", succeeded=False,
+                        elapsed=time.perf_counter() - started)
+                self._case_base[case["label"]] = self._metrics(pol)
+            self._case_fns = {
+                c["label"]: ObjectiveFunction(self.opt_config.objectives, self._case_base[c["label"]],
+                                              penalty_scale=self.opt_config.penalty_scale,
+                                              drag_slope_weight=self.opt_config.drag_slope_weight,
+                                              drag_slope_limit=self.opt_config.drag_slope_limit)
+                for c in self._cases}
+            logger.info("%s: %d casos por candidato (%s).", airfoil.name, len(self._cases),
+                        ", ".join(c["label"] for c in self._cases))
         objective_fn = ObjectiveFunction(
             self.opt_config.objectives,
             base_metrics,
@@ -430,8 +463,16 @@ class ProfileOptimizer:
             state.stop_reason = "análise final do perfil otimizado falhou"
             succeeded = False
         else:
-            final_metrics = compute_metrics(final_polar, self.config.analysis)
+            final_metrics = self._metrics(final_polar)
             succeeded = True
+        case_summary = None
+        if self._case_fns is not None:
+            opt_cases = {}
+            for case in self._cases:
+                pol = self._analyze_case(optimized, case, f"{airfoil.name}__final_{case['label']}")
+                if pol.status != "failed":
+                    opt_cases[case["label"]] = self._metrics(pol)
+            case_summary = {"original": self._case_base, "otimizado": opt_cases}
 
         aero_report = check_aerodynamics(final_metrics, self.opt_config.aero_constraints)
         final_report = geo_report.merge(aero_report)
@@ -467,6 +508,7 @@ class ProfileOptimizer:
             shape_envelope=self._envelope.describe() if self._envelope else None,
             param_info={k: v for k, v in (getattr(self, "_param_info", None) or {}).items()
                         if k != "model"} or None,
+            case_summary=case_summary,
         )
         if result.prefilter_stats and result.prefilter_stats.evaluated:
             logger.info("%s: pré-filtro — %s", airfoil.name, result.prefilter_stats.summary())
@@ -518,6 +560,77 @@ class ProfileOptimizer:
         )
         return self.runner.run(request)
 
+    def _metrics(self, polar: Polar) -> Dict[str, float]:
+        """Métricas da polar, com a carga útil quando algum objetivo a usa."""
+        metrics = compute_metrics(polar, self.config.analysis)
+        if getattr(self, "_payload", None) is not None:
+            metrics["payload_kg"] = self._payload(polar, metrics)
+        return metrics
+
+    def _case_definitions(self) -> List[Dict[str, object]]:
+        """Pontos de projeto × defeitos avaliados em cada candidato.
+
+        Sem multiponto nem robustez, um caso só: o do projeto (caminho antigo).
+        """
+        from core.config import FlightPhase
+
+        mp, rb = self.opt_config.multipoint, self.opt_config.robust
+        if mp.enabled:
+            points = [p if isinstance(p, FlightPhase) else FlightPhase(**p) for p in mp.points]
+        else:
+            points = [FlightPhase("projeto", float(self.config.xfoil.reynolds), 1.0)]
+        cases: List[Dict[str, object]] = []
+        for pt in points:
+            cases.append(dict(label=pt.name, point=pt.name, reynolds=float(pt.reynolds), weight=float(pt.weight),
+                              xtr=None, te=0.0, defect=False))
+            if rb.enabled:
+                if rb.rough_xtr > 0:
+                    cases.append(dict(label=f"{pt.name}·rugoso", point=pt.name, reynolds=float(pt.reynolds),
+                                      weight=float(pt.weight), xtr=float(rb.rough_xtr), te=0.0, defect=True))
+                if rb.te_thickness > 0:
+                    cases.append(dict(label=f"{pt.name}·BF grosso", point=pt.name, reynolds=float(pt.reynolds),
+                                      weight=float(pt.weight), xtr=None, te=float(rb.te_thickness), defect=True))
+        return cases
+
+    def _analyze_case(self, airfoil: Airfoil, case: Dict[str, object], label: str) -> Polar:
+        import copy as _copy
+
+        cfg = _copy.copy(self.config.xfoil)
+        cfg.reynolds = float(case["reynolds"])
+        foil = airfoil
+        if case["te"]:
+            from xfoil.shapes import set_te_thickness
+
+            foil = set_te_thickness(airfoil, float(case["te"]), name=airfoil.name)
+        xtr = case["xtr"]
+        request = AnalysisRequest(airfoil=foil, xfoil=cfg, analysis=self.config.analysis, label=label,
+                                  xtr_top=xtr, xtr_bottom=xtr, tag="optimization")
+        return self.runner.run(request)
+
+    def _combine_cases(self, values: Dict[str, float]) -> float:
+        """J total: por ponto, pior caso ou média com os defeitos; entre pontos, média ponderada."""
+        rb = self.opt_config.robust
+        by_point: Dict[str, Tuple[float, List[float], float]] = {}
+        for case in self._cases:
+            v = values[case["label"]]
+            clean, defects, w = by_point.get(case["point"], (float("nan"), [], float(case["weight"])))
+            if case["defect"]:
+                defects.append(v)
+            else:
+                clean = v
+            by_point[case["point"]] = (clean, defects, w)
+        total = wsum = 0.0
+        for clean, defects, w in by_point.values():
+            if defects and rb.mode == "pior":
+                j = max([clean] + defects)
+            elif defects:
+                j = (1 - rb.weight) * clean + rb.weight * float(np.mean(defects))
+            else:
+                j = clean
+            total += w * j
+            wsum += w
+        return total / wsum if wsum > 0 else float("nan")
+
     def _evaluate_scalar(
         self,
         vector: np.ndarray,
@@ -544,6 +657,15 @@ class ProfileOptimizer:
             return float(self.opt_config.failure_penalty)
 
         geo_report = check_geometry(candidate, self.opt_config.geometry, reference)
+        mf = self.opt_config.manufacturing.limits()
+        if mf.active():
+            from xfoil.shapes import check_manufacturing, manufacturing_penalty
+
+            mf_pen = manufacturing_penalty(candidate, mf)
+            if mf_pen > 0:
+                geo_report.feasible = False
+                geo_report.penalty += mf_pen
+                geo_report.violations.extend(f"fabricação: {m}" for m in check_manufacturing(candidate, mf))
 
         # 1b) coerência de forma com a semente (mantém a família do perfil)
         if self._envelope is not None:
@@ -578,6 +700,8 @@ class ProfileOptimizer:
                 return value
 
         # 2) XFOIL
+        if getattr(self, "_case_fns", None) is not None:
+            return self._evaluate_cases(candidate, name, index, vector, state, geo_report, started)
         polar = self._analyze(candidate, label=name)
         if polar.status == "failed":
             value = float(self.opt_config.failure_penalty)
@@ -586,7 +710,7 @@ class ProfileOptimizer:
             return value
 
         try:
-            metrics = compute_metrics(polar, self.config.analysis)
+            metrics = self._metrics(polar)
         except ValueError as exc:
             value = float(self.opt_config.failure_penalty)
             state.record(index, value, 0.0, False, {}, [str(exc)],
@@ -613,6 +737,47 @@ class ProfileOptimizer:
         if self.progress:
             self.progress(index, state.max_evaluations, state.best_value)
         return evaluation.value
+
+    def _evaluate_cases(self, candidate: Airfoil, name: str, index: int, vector, state: "_SearchState",
+                        geo_report, started: float) -> float:
+        """Avalia o candidato em todos os pontos de projeto e defeitos (robusto/multiponto)."""
+        values: Dict[str, float] = {}
+        first_metrics: Dict[str, float] = {}
+        notes: List[str] = []
+        feasible = geo_report.feasible
+        for case in self._cases:
+            polar = self._analyze_case(candidate, case, f"{name}_{case['label']}")
+            if polar.status == "failed":
+                value = float(self.opt_config.failure_penalty)
+                state.record(index, value, 0.0, False, first_metrics,
+                             [f"XFOIL não convergiu no caso '{case['label']}'"], time.perf_counter() - started)
+                return value
+            try:
+                metrics = self._metrics(polar)
+            except ValueError as exc:
+                value = float(self.opt_config.failure_penalty)
+                state.record(index, value, 0.0, False, first_metrics, [str(exc)], time.perf_counter() - started)
+                return value
+            report = geo_report
+            if not case["defect"]:
+                # Restrições aerodinâmicas valem nos pontos de projeto, não nos defeitos.
+                aero = check_aerodynamics(
+                    metrics, self.opt_config.aero_constraints,
+                    progress=state.constraint_progress(self.opt_config.constraint_ramp_fraction),
+                    initial_slack=self.opt_config.constraint_initial_slack)
+                report = geo_report.merge(aero)
+                feasible = feasible and report.feasible
+                notes += [f"{case['label']}: {v}" for v in aero.violations]
+                if not first_metrics:
+                    first_metrics = metrics
+            ev = self._case_fns[case["label"]].evaluate(metrics, report.penalty, report.feasible)
+            values[case["label"]] = ev.value
+        value = self._combine_cases(values)
+        state.record(index, value, -value, feasible, first_metrics, notes,
+                     time.perf_counter() - started, vector=np.asarray(vector, float))
+        if self.progress:
+            self.progress(index, state.max_evaluations, state.best_value)
+        return value
 
     # ------------------------------------------------------------------ #
     def _generation_size(self, n_vars: int) -> Tuple[int, int]:

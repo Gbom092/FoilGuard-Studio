@@ -700,7 +700,23 @@ def _report_new_sections(inner: ReportBuilder, result: ProfileSensitivity, plots
             "Os índices vêm de um modelo substituto quadrático ajustado ao lote; Q² é a "
             "qualidade dele na validação cruzada (abaixo de 0,5, aumente as amostras do lote).")
         inner.image(plots_dir / f"{stem}_sobol.png", "Índices de Sobol")
-        inner.table(sobol_table(result, ["CLmax", "CL_CDmax", "payload_kg"]))
+        inner.table(sobol_table(result, ["CLmax", "CL_CDmax", "payload_kg"],
+                                n_boot=min(int(getattr(cfg, "bootstrap", 0) or 0), 200)))
+        if getattr(cfg, "bootstrap", 0):
+            inner.paragraph("IC95: intervalo de confiança de 95 % do ST por bootstrap do lote (reamostra as "
+                            "amostras e reajusta o modelo). Um intervalo largo pede mais amostras no lote.")
+    if result.transition_bands:
+        inner.heading("Transição da rugosidade por faixa de α", 3)
+        inner.paragraph(
+            "A camada limite muda com o ângulo: perto do estol o pico de sucção vai para o bordo de ataque "
+            "e a mesma rugosidade dispara a transição mais cedo. Cada caso com rugosidade foi calculado "
+            "por faixa, com a transição tirada da camada limite no meio dela, e as polares foram "
+            "costuradas: " + "; ".join(f"{a0:+.1f}° a {a1:+.1f}° (camada limite em {ac:+.1f}°)"
+                                       for a0, a1, ac in result.transition_bands) + ".")
+    if result.retried:
+        ok = sum(1 for v in result.retried.values() if v == "convergiu")
+        inner.note(f"{len(result.retried)} caso(s) não convergiram na primeira tentativa e foram refeitos com "
+                   f"passo de α pela metade e mais iterações; {ok} convergiram.", kind="note")
     if (plots_dir / f"{stem}_reynolds.png").is_file():
         inner.heading("O mesmo defeito em outros Reynolds", 3)
         inner.paragraph(
@@ -729,7 +745,7 @@ def _report_new_sections(inner: ReportBuilder, result: ProfileSensitivity, plots
         inner.image(plots_dir / f"{stem}_erro_normal.png", "Erro normal ampliado")
     if result.lot:
         req = lot_requirements(result, cfg.yield_loss_percent, cfg.requirements)
-        y = lot_yield(result, req)
+        y = lot_yield(result, req, n_boot=int(getattr(cfg, "bootstrap", 0) or 0))
         inner.heading("Chance de falha: lote fabricado e taxa de aprovação", 3)
         inner.paragraph(
             f"{y['n_total']} perfis fabricados, cada um com todos os defeitos sorteados ao "
@@ -741,12 +757,18 @@ def _report_new_sections(inner: ReportBuilder, result: ProfileSensitivity, plots
                f"Requisito padrão: piora de até {cfg.yield_loss_percent:g}% em relação ao nominal.")
         )
         inner.image(plots_dir / f"{stem}_aprovacao.png", "Lote, requisitos e aprovação")
+        def ci(pair):
+            if not pair or not all(np.isfinite(pair)):
+                return "—"
+            return f"{100 * pair[0]:.0f}–{100 * pair[1]:.0f}"
+
         rows = [{"requisito": f"{name} {'≥' if sense == '>=' else '≤'} {req[key]:.4g}",
                  "nominal": result.baseline_metrics.get(key, float("nan")),
-                 "aprovação [%]": 100 * y["per_metric"].get(key, float("nan"))}
+                 "aprovação [%]": 100 * y["per_metric"].get(key, float("nan")),
+                 "IC 95 % [%]": ci(y.get("per_metric_ci", {}).get(key))}
                 for key, name, sense in YIELD_METRICS if key in req]
         rows.append({"requisito": "todos ao mesmo tempo", "nominal": None,
-                     "aprovação [%]": 100 * y["yield"]})
+                     "aprovação [%]": 100 * y["yield"], "IC 95 % [%]": ci(y.get("yield_ci"))})
         inner.table(rows)
         failed = [o for o in result.lot if not o.ok]
         if failed:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from tkinter import ttk
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, List, Optional
 
 from gui.widgets import PADDING
 
@@ -91,91 +91,114 @@ class AircraftInfoBox(ttk.LabelFrame):
 # O que a análise completa calcula junto
 # --------------------------------------------------------------------------- #
 
-def _var(app, attr: str, name: str):
-    obj = getattr(app, attr, None)
+def _resolve(app, owner, attr: str, name: str):
+    obj = owner if attr == "owner" else getattr(app, attr, None)
     return getattr(obj, name, None) if obj is not None else None
 
 
-def _bool(app, attr, name) -> Optional[bool]:
-    v = _var(app, attr, name)
-    try:
-        return bool(v.get()) if v is not None else None
-    except Exception:  # noqa: BLE001
-        return None
+def linked_items(app, owner) -> List[dict]:
+    """Etapas da análise completa: rótulo, variável liga/desliga, detalhe e subaba."""
 
+    def n_controls():
+        tab = getattr(app, "aircraft_tab", None)
+        n = sum(len(s.controls) for s in tab.aircraft.surfaces) if tab is not None else 0
+        return f"{n} comando(s)" if n else "a aeronave não tem comandos"
 
-def linked_items(app) -> List[Tuple[str, Callable[[], str], str]]:
-    """(rótulo, estado, subaba onde configurar)."""
+    def tail():
+        tab = getattr(app, "aircraft_tab", None)
+        return "" if tab is not None and tab.aircraft.horizontal_tail is not None else "sem profundor"
 
-    def always(text="sempre"):
-        return lambda: text
-
-    def flag(attr, name, on="ligado", off="desligado"):
-        def f():
-            b = _bool(app, attr, name)
-            return "?" if b is None else (on if b else off)
-        return f
-
-    def crosswind():
-        w = _var(app, "aircraft_tab", "crosswind")
+    def wind():
+        w = getattr(owner, "crosswind", None)
         try:
             v = float(w.get(0.0)) if w is not None else 0.0
         except Exception:  # noqa: BLE001
             v = 0.0
-        return f"ligado ({v:g} m/s)" if v > 0 else "desligado (vento 0)"
-
-    def tail():
-        tab = getattr(app, "aircraft_tab", None)
-        return "sempre" if tab is not None and tab.aircraft.horizontal_tail is not None else "sem profundor"
-
-    def controls():
-        tab = getattr(app, "aircraft_tab", None)
-        n = sum(len(s.controls) for s in tab.aircraft.surfaces) if tab is not None else 0
-        return f"sempre ({n} comando(s))" if n else "sem comandos"
+        return f"{v:g} m/s" if v > 0 else "vento 0: defina em Decolagem"
 
     return [
-        ("Estabilidade estática e látero-direcional", always(), "static_page"),
-        ("Esteira da asa no profundor (dε/dα)", tail, "tail_wake_tab"),
-        ("Autoridade e trimagem dos comandos", controls, "control_page"),
-        ("Carga útil na decolagem", flag("aircraft_tab", "with_payload"), "takeoff_page"),
-        ("Efeito solo na corrida", flag("aircraft_tab", "ground_effect"), "takeoff_page"),
-        ("Vento de través", crosswind, "takeoff_page"),
-        ("Estrutura: cargas, longarina e massa", flag("aircraft_tab", "structure_enabled"), "structure_page"),
-        ("Esteira da hélice na polar", flag("slipstream_tab", "enabled"), "slipstream_tab"),
-        ("Arrasto parasita por componente", flag("drag_tab", "use_buildup", "build-up", "fuselagem (padrão)"),
-         "drag_tab"),
+        dict(label="Margem estática e ponto neutro", var=None, detail=lambda: "sai da própria polar",
+             target="static_page"),
+        dict(label="Derivadas látero-direcionais (β)", var=("owner", "lateral_on"), target="static_page",
+             detail=lambda: "Cnβ, Clβ, Cyβ e varredura em β"),
+        dict(label="Esteira da asa no profundor (dε/dα)", var=("owner", "tail_wake_on"), detail=tail,
+             target="tail_wake_tab"),
+        dict(label="Autoridade e trimagem dos comandos", var=("owner", "controls_on"), detail=n_controls,
+             target="control_page"),
+        dict(label="Carga útil na decolagem", var=("owner", "with_payload"), target="takeoff_page"),
+        dict(label="Efeito solo na corrida", var=("owner", "ground_effect"), callback=("owner", "_update_ground_info"),
+             target="takeoff_page"),
+        dict(label="Vento de través", var=("owner", "crosswind_on"), detail=wind, target="takeoff_page"),
+        dict(label="Estrutura: cargas, longarina e massa", var=("owner", "structure_enabled"),
+             callback=("owner", "_update_structure_box"), target="structure_page"),
+        dict(label="Esteira da hélice", var=("slipstream_tab", "enabled"), target="slipstream_tab",
+             detail=lambda: "posição e tração na subaba"),
+        dict(label="Arrasto parasita por componente", var=("drag_tab", "use_buildup"), target="drag_tab",
+             detail=lambda: "desligado = parasita da fuselagem"),
     ]
 
 
 class LinkedAnalysesBox(ttk.LabelFrame):
-    """Lista do que a análise completa calcula junto, com o estado e um atalho para configurar."""
+    """O que a análise completa calcula junto: liga/desliga cada etapa e atalho para a subaba."""
 
-    def __init__(self, master: tk.Misc, app: Any) -> None:
+    def __init__(self, master: tk.Misc, app: Any, owner: Any) -> None:
         super().__init__(master, text="Calculado junto com esta análise")
         self.app = app
-        self._rows: List[Tuple[tk.StringVar, ttk.Label, Callable[[], str]]] = []
-        ttk.Label(self, text="Abrir › leva à subaba onde o item é configurado e onde o resultado aparece; o que estiver desligado não entra.",
-                  foreground="#666666", font=("", 8), wraplength=520, justify="left").grid(
-            row=0, column=0, columnspan=3, sticky="w", padx=6, pady=(2, 4))
-        for i, (label, state, target) in enumerate(linked_items(app), start=1):
-            ttk.Label(self, text=label).grid(row=i, column=0, sticky="w", padx=6, pady=1)
-            var = tk.StringVar(value="")
-            lab = ttk.Label(self, textvariable=var, font=("", 8, "bold"))
-            lab.grid(row=i, column=1, sticky="w", padx=6)
-            ttk.Button(self, text="Abrir ›", width=9, command=lambda t=target: self.app.goto(t)).grid(
-                row=i, column=2, sticky="e", padx=4, pady=1)
-            self._rows.append((var, lab, state))
-        self.columnconfigure(0, weight=1)
-        self.after(1000, self._tick)
+        self.owner = owner
+        self._rows = []
+        ttk.Label(self, text="Marque o que entra na análise. Abrir › leva à subaba onde o item é configurado "
+                             "e onde o resultado aparece.", foreground="#666666", font=("", 8), wraplength=520,
+                  justify="left").grid(row=0, column=0, columnspan=4, sticky="w", padx=6, pady=(2, 4))
+        for i, item in enumerate(linked_items(app, owner), start=1):
+            proxy = tk.BooleanVar(value=True)
+            if item.get("var") is None:
+                ttk.Label(self, text="   " + item["label"]).grid(row=i, column=0, sticky="w", padx=6, pady=1)
+            else:
+                ttk.Checkbutton(self, text=item["label"], variable=proxy,
+                                command=lambda it=item, p=proxy: self._toggle(it, p)).grid(
+                    row=i, column=0, sticky="w", padx=6, pady=1)
+            state = tk.StringVar(value="")
+            state_label = ttk.Label(self, textvariable=state, font=("", 8, "bold"), width=9)
+            state_label.grid(row=i, column=1, sticky="w", padx=(6, 0))
+            detail = tk.StringVar(value="")
+            ttk.Label(self, textvariable=detail, foreground="#666666", font=("", 8)).grid(
+                row=i, column=2, sticky="w", padx=6)
+            ttk.Button(self, text="Abrir ›", width=9, command=lambda t=item["target"]: self.app.goto(t)).grid(
+                row=i, column=3, sticky="e", padx=4, pady=1)
+            self._rows.append((item, proxy, detail, state, state_label))
+        self.columnconfigure(2, weight=1)
+        self.after(800, self._tick)
+
+    def _toggle(self, item, proxy) -> None:
+        var = _resolve(self.app, self.owner, *item["var"])
+        if var is None:
+            return
+        var.set(bool(proxy.get()))
+        cb = item.get("callback")
+        if cb:
+            fn = _resolve(self.app, self.owner, *cb)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _tick(self) -> None:
-        for var, lab, state in self._rows:
+        for item, proxy, detail, state, state_label in self._rows:
+            on = True
+            if item.get("var") is not None:
+                var = _resolve(self.app, self.owner, *item["var"])
+                try:
+                    if var is not None and bool(var.get()) != bool(proxy.get()):
+                        proxy.set(bool(var.get()))
+                except Exception:  # noqa: BLE001
+                    pass
+                on = bool(proxy.get())
+            state.set(("sempre" if item.get("var") is None else "ligado") if on else "desligado")
+            state_label.configure(foreground="#2E6B30" if on else "#888888")
             try:
-                text = state()
+                detail.set(item["detail"]() if item.get("detail") else "")
             except Exception:  # noqa: BLE001
-                text = "?"
-            var.set(text)
-            off = text.startswith(("desligado", "sem ", "fuselagem", "?"))
-            lab.configure(foreground="#888888" if off else "#2E6B30")
+                detail.set("")
         if self.winfo_exists():
-            self.after(1500, self._tick)
+            self.after(1000, self._tick)

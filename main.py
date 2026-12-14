@@ -540,7 +540,7 @@ def command_selection(args: argparse.Namespace) -> int:
     from pipelines.selection import run_selection
 
     config = apply_overrides(load_config(args.config), args)
-    context = build_context(config, _console_reporter())
+    context = build_context(config, _console_reporter(), evaluator=config.topsis.evaluator)
 
     result = run_selection(
         context,
@@ -588,7 +588,7 @@ def command_optimize(args: argparse.Namespace) -> int:
     from pipelines.optimization import run_optimization
 
     config = apply_overrides(load_config(args.config), args)
-    context = build_context(config, _console_reporter())
+    context = build_context(config, _console_reporter(), evaluator=config.optimizer.evaluator)
 
     result = run_optimization(
         context,

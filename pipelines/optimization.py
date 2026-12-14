@@ -119,6 +119,13 @@ def run_optimization(
         f"'{config.optimizer.parameterization}'."
     )
 
+    if getattr(context.runner, "name", "") == "NeuralFoil":
+        # Com a rede como avaliador único, a peneira (que também é a rede)
+        # seria só custo repetido.
+        config = config.copy()
+        config.optimizer.prefilter.enabled = False
+        logger.info("Avaliador único: %s (pré-filtro desligado).", context.runner.executable)
+
     # ------------------------------------------------------------------ #
     for position, airfoil in enumerate(airfoils, start=1):
         if reporter.cancelled():
@@ -382,7 +389,7 @@ def build_optimization_report(
             "Perfis processados": len(outcome.results),
             "Otimizações bem-sucedidas": len(outcome.successful),
             "Falhas": len(outcome.failures),
-            "Avaliações XFOIL": sum(r.n_evaluations for r in outcome.results),
+            "Avaliações aerodinâmicas": sum(r.n_evaluations for r in outcome.results),
             "Melhor perfil": (
                 outcome.topsis.ranking()[0]["profile"] if outcome.topsis else "—"
             ),
@@ -390,7 +397,7 @@ def build_optimization_report(
     )
 
     report.heading("1. Parâmetros")
-    report.key_values(config_summary(config))
+    report.key_values(config_summary(config, str(getattr(context.runner, 'executable', 'XFOIL'))))
     report.key_values(
         {
             "Algoritmo": config.optimizer.algorithm,
@@ -488,6 +495,22 @@ def build_optimization_report(
                 for m in GAIN_METRICS
             ]
         )
+        if result.case_summary:
+            cfg_o = context.config.optimizer
+            inner.paragraph(
+                "Casos avaliados em cada candidato"
+                + (f" (otimização robusta, modo <strong>{cfg_o.robust.mode}</strong>)" if cfg_o.robust.enabled else "")
+                + (" em vários pontos de projeto" if cfg_o.multipoint.enabled else "")
+                + ": o J de cada ponto combina o liso com os defeitos e os pontos entram pelos pesos.")
+            keys = [o.metric for o in cfg_o.objectives] + ["CLmax", "CL_CDref", "CDref"]
+            keys = list(dict.fromkeys(keys))
+            rows = []
+            for case, orig in result.case_summary.get("original", {}).items():
+                opt = result.case_summary.get("otimizado", {}).get(case, {})
+                for k in keys:
+                    rows.append({"caso": case, "métrica": k, "original": orig.get(k, float("nan")),
+                                 "otimizado": opt.get(k, float("nan"))})
+            inner.table(rows)
         if result.constraint_report and result.constraint_report.violations:
             inner.note(
                 "Restrições violadas na solução final: "

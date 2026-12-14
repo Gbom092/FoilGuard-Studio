@@ -20,8 +20,8 @@ numba>=0.58
 
 # SciPy é usado também na condição inicial potencial do LBM.
 
-# Opcional — acelera muito a otimização (pré-filtro antes do XFOIL).
-# O software funciona sem ele; instale com:  pip install neuralfoil
+# Opcional: avaliador NeuralFoil (seleção e otimização sem XFOIL) e pré-filtro
+# da otimização. O software funciona sem ele; instale com:  pip install neuralfoil
 # neuralfoil>=0.3
 
 # Testes (opcional em produção)

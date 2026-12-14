@@ -23,7 +23,10 @@ _SYMBOLS = {"α": r"$\alpha$", "β": r"$\beta$", "ε": r"$\varepsilon$", "θ̈":
             "η": r"$\eta$", "μ": r"$\mu$", "ρ": r"$\rho$", "τ": r"$\tau$", "Λ": r"$\Lambda$", "°": r"\textdegree{}",
             "²": r"\textsuperscript{2}", "³": r"\textsuperscript{3}", "≤": r"$\leq$", "≥": r"$\geq$",
             "×": r"$\times$", "·": r"$\cdot$", "→": r"$\rightarrow$", "−": "-", "—": "-", "–": "-", "⟂": r"$\perp$",
-            "≈": r"$\approx$", "★": r"$\star$", "π": r"$\pi$"}
+            "≈": r"$\approx$", "★": r"$\star$", "π": r"$\pi$",
+            "ⁿ": r"\textsuperscript{n}", "ᵢ": r"$_i$", "₀": r"$_0$", "₁": r"$_1$", "₂": r"$_2$", "⁺": r"$^+$",
+            "±": r"$\pm$", "∞": r"$\infty$", "∂": r"$\partial$", "σ": r"$\sigma$", "γ": r"$\gamma$",
+            "φ": r"$\phi$", "ψ": r"$\psi$", "ν": r"$\nu$", "Γ": r"$\Gamma$", "▸": "", "✓": "", "⚠": ""}
 
 
 def escape(text: Any) -> str:

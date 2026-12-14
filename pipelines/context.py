@@ -167,6 +167,7 @@ def build_context(
     config: AppConfig,
     reporter: Optional[ProgressReporter] = None,
     root: Optional[Path | str] = None,
+    evaluator: str = "xfoil",
 ) -> RunContext:
     """Prepara o contexto de execução.
 
@@ -174,6 +175,8 @@ def build_context(
         config: Configuração já validada.
         reporter: Canal de progresso; um vazio é criado se omitido.
         root: Raiz do projeto.
+        evaluator: ``xfoil`` ou ``neuralfoil``: quem calcula as polares desta
+            execução. Com ``neuralfoil`` o XFOIL não precisa estar instalado.
 
     Returns:
         :class:`RunContext` pronto para uso.
@@ -188,12 +191,21 @@ def build_context(
     channel = reporter or ProgressReporter()
     # O executor recebe o mesmo canal de cancelamento: assim o pedido chega até
     # o processo do XFOIL em andamento, e não só até o fim da etapa.
-    runner = XfoilRunner(
-        config.xfoil,
-        config.runtime,
-        log_dir=workspace.logs,
-        cancelled=channel.cancelled,
-    )
+    from plots.style import configure_figures
+
+    configure_figures(config.figures)
+    if evaluator == "neuralfoil":
+        from xfoil.neuralfoil_runner import NeuralFoilRunner
+
+        runner = NeuralFoilRunner(config.xfoil, config.runtime, log_dir=workspace.logs,
+                                  cancelled=channel.cancelled, model_size=config.neuralfoil.model_size)
+    else:
+        runner = XfoilRunner(
+            config.xfoil,
+            config.runtime,
+            log_dir=workspace.logs,
+            cancelled=channel.cancelled,
+        )
     return RunContext(
         config=config,
         workspace=workspace,

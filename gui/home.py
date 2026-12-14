@@ -57,6 +57,36 @@ class ProjectPanel(ttk.LabelFrame):
         ttk.Checkbutton(ex, text="Mover perfis com erro e duplicados para subpastas",
                         variable=self.quarantine).grid(row=2, column=0, sticky="w", **PADDING)
 
+        fg = ttk.LabelFrame(self, text="Figuras dos relatórios")
+        fg.pack(fill="x", padx=6, pady=4)
+        self.fig_report = tk.BooleanVar(value=False)
+        ttk.Checkbutton(fg, text="Padrão de relatório em todas as figuras gravadas (mesma largura, fonte e "
+                                 "notação; cópia vetorial)", variable=self.fig_report).grid(
+            row=0, column=0, columnspan=2, sticky="w", **PADDING)
+        self.fig_width = LabeledEntry(fg, "Largura no documento [cm]", 15.0, "float", width=6)
+        self.fig_size = LabeledEntry(fg, "Fonte dos eixos [pt]", 10.0, "float", width=6)
+        self.fig_width.grid(row=1, column=0, sticky="ew")
+        self.fig_size.grid(row=1, column=1, sticky="ew")
+        self.fig_width.set_range(6, 20)
+        self.fig_size.set_range(8, 12)
+        row = ttk.Frame(fg)
+        row.grid(row=2, column=0, columnspan=2, sticky="w", padx=4)
+        ttk.Label(row, text="Fonte:").pack(side="left")
+        self.fig_family = tk.StringVar(value="serif")
+        ttk.Combobox(row, textvariable=self.fig_family, values=["serif", "sans-serif"], state="readonly",
+                     width=10).pack(side="left", padx=(4, 12))
+        ttk.Label(row, text="Formatos:").pack(side="left")
+        self.fig_formats = {ext: tk.BooleanVar(value=ext in ("png", "pdf")) for ext in ("png", "pdf", "svg")}
+        for ext, var in self.fig_formats.items():
+            ttk.Checkbutton(row, text=ext.upper(), variable=var).pack(side="left", padx=2)
+        self.fig_math = tk.BooleanVar(value=True)
+        ttk.Checkbutton(fg, text="Rótulos em notação matemática (CL → C_L, alpha → α, CLmax → C_L,max)",
+                        variable=self.fig_math).grid(row=3, column=0, columnspan=2, sticky="w", **PADDING)
+        ttk.Label(fg, text="Fontes no tamanho real quando a figura entra no documento com a largura acima "
+                           "(no LaTeX: \\includegraphics[width=15cm]{…}). O PDF é vetorial: use ele no LaTeX.",
+                  foreground="#666666", font=("", 8), wraplength=430, justify="left").grid(
+            row=4, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 4))
+
     def apply(self, config: AppConfig) -> None:
         config.xfoil.reynolds = self.reynolds.get(config.xfoil.reynolds)
         config.xfoil.ncrit = self.ncrit.get(config.xfoil.ncrit)
@@ -73,6 +103,16 @@ class ProjectPanel(ttk.LabelFrame):
         config.runtime.n_workers = self.workers.get(0) or 0
         config.runtime.use_cache = bool(self.use_cache.get())
         config.runtime.quarantine_failed = bool(self.quarantine.get())
+        f = config.figures
+        f.report_style = bool(self.fig_report.get())
+        f.width_cm = self.fig_width.get(f.width_cm)
+        f.font_size = self.fig_size.get(f.font_size)
+        f.font_family = self.fig_family.get()
+        f.formats = [ext for ext, var in self.fig_formats.items() if var.get()] or ["png"]
+        f.math_labels = bool(self.fig_math.get())
+        from plots.style import configure_figures
+
+        configure_figures(f)
 
     def load(self, config: AppConfig) -> None:
         self.reynolds.set(config.xfoil.reynolds)
@@ -90,6 +130,17 @@ class ProjectPanel(ttk.LabelFrame):
         self.workers.set(config.runtime.n_workers)
         self.use_cache.set(config.runtime.use_cache)
         self.quarantine.set(config.runtime.quarantine_failed)
+        f = config.figures
+        self.fig_report.set(f.report_style)
+        self.fig_width.set(f.width_cm)
+        self.fig_size.set(f.font_size)
+        self.fig_family.set(f.font_family)
+        for ext, var in self.fig_formats.items():
+            var.set(ext in f.formats)
+        self.fig_math.set(f.math_labels)
+        from plots.style import configure_figures
+
+        configure_figures(f)
 
     def summary(self) -> str:
         def g(entry, default):
@@ -129,7 +180,7 @@ class HomePage(ttk.Frame):
                              "o estado mostra o que já foi calculado nesta sessão.",
                   foreground="#666666", wraplength=640, justify="left").pack(anchor="w", pady=(0, 8))
 
-        self._status_vars: List[Tuple[tk.StringVar, str]] = []
+        self._status_vars: List[Tuple[tk.StringVar, str, ttk.Label]] = []
         flow = ttk.Frame(left)
         flow.pack(fill="x")
         for k, (title, text, items) in enumerate(steps):
@@ -151,18 +202,49 @@ class HomePage(ttk.Frame):
                     cell.grid(row=row + j // 3, column=j % 3, sticky="w", padx=6, pady=2)
                     ttk.Button(cell, text=label, width=24, command=lambda a=attr: self.goto(a)).pack(anchor="w")
                     var = tk.StringVar(value="")
-                    ttk.Label(cell, textvariable=var, foreground="#2E6B30", font=("", 8)).pack(anchor="w")
-                    self._status_vars.append((var, attr))
+                    lab = ttk.Label(cell, textvariable=var, font=("", 8))
+                    lab.pack(anchor="w")
+                    self._status_vars.append((var, attr, lab))
                 row += (len(entries) + 2) // 3
 
         right_scroll = ScrollableFrame(self)
         right_scroll.grid(row=0, column=1, rowspan=2, sticky="nsew", padx=10, pady=12)
         right = right_scroll.inner
+        proj = ttk.LabelFrame(right, text="Projeto")
+        proj.pack(fill="x", pady=(0, 8))
+        btns = ttk.Frame(proj)
+        btns.pack(fill="x", padx=6, pady=4)
+        ttk.Button(btns, text="Novo projeto (assistente)…", command=app.new_project).pack(side="left")
+        ttk.Button(btns, text="Abrir…", command=app.load_configuration).pack(side="left", padx=4)
+        ttk.Button(btns, text="Salvar", command=app.save_project).pack(side="left")
+        ttk.Button(btns, text="Ambiente…", command=app.show_environment).pack(side="right")
+        qrow = ttk.Frame(proj)
+        qrow.pack(fill="x", padx=6, pady=(0, 2))
+        ttk.Label(qrow, text="Qualidade das análises:").pack(side="left")
+        from core.project import QUALITY_LEVELS, QUALITY_TEXT
+
+        self.quality = tk.StringVar(value="")
+        for level in QUALITY_LEVELS:
+            ttk.Radiobutton(qrow, text=level, value=level, variable=self.quality,
+                            command=lambda lv=level: app.apply_quality(lv)).pack(side="left", padx=3)
+        self.quality_text = tk.StringVar(value="")
+        ttk.Label(proj, textvariable=self.quality_text, foreground="#666666", font=("", 8), wraplength=420,
+                  justify="left").pack(anchor="w", padx=8)
+        self._quality_help = QUALITY_TEXT
+        self.next_step = tk.StringVar(value="")
+        nrow = ttk.Frame(proj)
+        nrow.pack(fill="x", padx=6, pady=(4, 6))
+        ttk.Label(nrow, textvariable=self.next_step, font=("", 9, "bold"), wraplength=330,
+                  justify="left").pack(side="left")
+        self._next_attr = ""
+        ttk.Button(nrow, text="Ir", width=5, command=lambda: self._next_attr and self.goto(self._next_attr)).pack(
+            side="right")
         self.project_panel = ProjectPanel(right)
         self.project_panel.pack(fill="x")
         tips = ttk.LabelFrame(right, text="Primeiros passos")
         tips.pack(fill="x", pady=10)
         ttk.Label(tips, justify="left", wraplength=420, text=(
+            "0. Comece por Novo projeto (assistente): ele preenche missão, Reynolds, pista e qualidade.\n"
             "1. Ajuste aqui o XFOIL e a faixa de α (valem para todas as abas).\n"
             "2. Em Perfil (2D), escolha o perfil pela Seleção (TOPSIS) e, se quiser, refine na "
             "Otimização.\n"
@@ -173,23 +255,67 @@ class HomePage(ttk.Frame):
             "Desempenho › Desempenho em voo calcula também peso e balanceamento, V-n, estabilidade "
             "dinâmica e autoridade de controle.\n"
             "5. Em Missão, decolagem e carga útil; em Validação, o CFD.\n"
-            "6. Arquivo › Exportar relatório LaTeX junta tudo o que foi calculado.\n"
-            "A barra no topo mostra sempre a aeronave e a pasta de perfis em uso."
+            "6. Arquivo › Relatório consolidado do projeto junta tudo o que foi calculado, na ordem do relatório técnico.\n"
+            "A barra no topo mostra o projeto e o perfil ativo, que todas as abas usam; quando uma etapa "
+            "gera um perfil novo, ela pergunta se ele vira o ativo.\n"
+            "Exibir › Modo avançado mostra as caixas de ajuste fino. F1 abre o manual da aba atual."
         )).pack(anchor="w", padx=8, pady=6)
         self._refresh()
 
+    #: Caminho principal do projeto, para sugerir o próximo passo.
+    FLOW = (("selection_tab", "1 · Perfil (2D) › Seleção (TOPSIS)"),
+            ("design_tab", "2 · Pré-dimensionamento"),
+            ("aircraft_tab", "3 · Aeronave (3D) › Aerodinâmica › Polar e estabilidade"),
+            ("flight_tab", "3 · Aeronave (3D) › Desempenho em voo"),
+            ("mission_tab", "4 · Missão › Carga útil"))
+
+    def _state(self, attr: str) -> Tuple[str, str]:
+        """``(texto, cor)`` do estado de uma subaba."""
+        from gui.active_profile import DEPENDS_ON_PROFILE
+
+        tab = getattr(self.app, attr, None)
+        when = getattr(tab, "last_success_at", None)
+        active = getattr(self.app, "active", None)
+        if hasattr(tab, "home_status"):
+            return tab.home_status(), "#666666"
+        if when:
+            if active is not None and attr in DEPENDS_ON_PROFILE and active.is_stale(tab):
+                return "⚠ desatualizado: o perfil ativo mudou", "#B35400"
+            return "✓ calculado às " + time.strftime("%H:%M", time.localtime(when)), "#1F5FA6"
+        if tab is not None and not hasattr(tab, "last_success_at"):
+            return "ferramenta interativa", "#666666"
+        return "○ pendente", "#888888"
+
     def _refresh(self) -> None:
-        for var, attr in self._status_vars:
-            tab = getattr(self.app, attr, None)
-            when = getattr(tab, "last_success_at", None)
-            if hasattr(tab, "home_status"):
-                var.set(tab.home_status())
-            elif when:
-                var.set("✓ calculado às " + time.strftime("%H:%M", time.localtime(when)))
-            elif tab is not None and not hasattr(tab, "last_success_at"):
-                var.set("ferramenta interativa")
+        for var, attr, lab in self._status_vars:
+            text, color = self._state(attr)
+            var.set(text)
+            try:
+                lab.configure(foreground=color)
+            except tk.TclError:
+                pass
+        try:
+            from core.project import detect_quality
+
+            q = detect_quality(self.app.app_config)
+            self.quality.set(q)
+            self.quality_text.set(self._quality_help.get(q, "Valores próprios (nenhum preset bate exatamente)."))
+            active = getattr(self.app, "active", None)
+            if active is not None and not active.spec and getattr(self.app.selection_tab, "last_result", None) \
+                    is None:
+                self._next_attr = "selection_tab"
+                self.next_step.set("Próximo passo: rode a Seleção (TOPSIS) para escolher o perfil.")
             else:
-                var.set("")
+                pending = next(((a, label) for a, label in self.FLOW
+                                if self._state(a)[0].startswith(("○", "⚠"))), None)
+                if pending:
+                    self._next_attr = pending[0]
+                    self.next_step.set(f"Próximo passo sugerido: {pending[1]}.")
+                else:
+                    self._next_attr = ""
+                    self.next_step.set("Caminho principal completo. Arquivo › Relatório consolidado (Ctrl+Shift+E) junta tudo.")
+        except Exception:  # noqa: BLE001
+            pass
         if self.winfo_exists():
             self.after(2000, self._refresh)
 

@@ -55,6 +55,9 @@ CONFIG_HTAIL_INVERTED = "horizontal_tail_inverted"
 CONFIG_VTAIL = "vertical_tail"
 CONFIG_CUSTOM = "custom"
 
+#: Avaliadores aerodinâmicos 2D disponíveis.
+EVALUATORS = ("xfoil", "neuralfoil")
+
 VALID_CONFIGURATIONS = (
     CONFIG_WING,
     CONFIG_FLYING_WING,
@@ -285,6 +288,82 @@ class MetricSpec:
 
 
 @dataclass
+class FlightPhase:
+    """Uma fase de voo para as métricas ponderadas da seleção."""
+
+    name: str = "cruzeiro"
+    reynolds: float = 400000.0
+    weight: float = 1.0
+
+
+@dataclass
+class FlightPhasesConfig:
+    """Métricas do TOPSIS como média ponderada de vários Reynolds (fases de voo).
+
+    Ligado, cada perfil roda o XFOIL em cada Reynolds e cada métrica vira a
+    média ponderada pelos pesos das fases (renormalizados). Desligado, vale
+    o Reynolds do projeto.
+    """
+
+    enabled: bool = False
+    phases: List[FlightPhase] = field(default_factory=lambda: [
+        FlightPhase("decolagem", 200000.0, 0.4),
+        FlightPhase("subida", 300000.0, 0.2),
+        FlightPhase("cruzeiro", 400000.0, 0.4),
+    ])
+
+    def validate(self) -> None:
+        if self.enabled:
+            phases = [p if isinstance(p, FlightPhase) else FlightPhase(**p) for p in self.phases]
+            if not phases:
+                raise ConfigError("topsis.flight_phases: nenhuma fase.")
+            if any(p.reynolds <= 0 or p.weight < 0 for p in phases) or sum(p.weight for p in phases) <= 0:
+                raise ConfigError("topsis.flight_phases: Reynolds positivo e pesos não negativos (soma > 0).")
+
+
+@dataclass
+class RankingUncertaintyConfig:
+    """Ranking com incerteza (Monte Carlo nos pesos e nas métricas, tipo SMAA).
+
+    Attributes:
+        samples: Sorteios.
+        weight_spread: Dispersão relativa dos pesos (desvio do log-normal).
+        metric_noise_pct: Ruído relativo das métricas [%] (incerteza do XFOIL).
+    """
+
+    enabled: bool = False
+    samples: int = 400
+    weight_spread: float = 0.25
+    metric_noise_pct: float = 3.0
+    seed: int = 7
+
+    def validate(self) -> None:
+        if self.enabled and self.samples < 20:
+            raise ConfigError("topsis.uncertainty.samples deve ser >= 20.")
+        if self.weight_spread < 0 or self.metric_noise_pct < 0:
+            raise ConfigError("topsis.uncertainty: dispersões não podem ser negativas.")
+
+
+@dataclass
+class SelectionFiltersConfig:
+    """Restrições práticas aplicadas antes do TOPSIS (perfil reprovado sai da decisão).
+
+    Zero (ou falso) desliga cada filtro. Espessuras em fração da corda.
+    """
+
+    spar_x: float = 0.0
+    spar_min_thickness: float = 0.0
+    cm_abs_max: float = 0.0
+    min_te_thickness: float = 0.0
+    no_reflex: bool = False
+    max_curvature: float = 0.0
+
+    def active(self) -> bool:
+        return bool(self.spar_x > 0 or self.cm_abs_max > 0 or self.min_te_thickness > 0 or self.no_reflex
+                    or self.max_curvature > 0)
+
+
+@dataclass
 class WeightSensitivityConfig:
     """Configuração da análise de sensibilidade dos pesos."""
 
@@ -358,8 +437,21 @@ class TopsisConfig:
     weight_sensitivity: WeightSensitivityConfig = field(
         default_factory=WeightSensitivityConfig
     )
+    flight_phases: FlightPhasesConfig = field(default_factory=FlightPhasesConfig)
+    uncertainty: RankingUncertaintyConfig = field(default_factory=RankingUncertaintyConfig)
+    filters: SelectionFiltersConfig = field(default_factory=SelectionFiltersConfig)
+    #: Só os perfis da frente de Pareto (não dominados nos critérios ativos)
+    #: entram no TOPSIS.
+    pareto_only: bool = False
+    #: Quem calcula as polares da seleção: ``xfoil`` ou ``neuralfoil`` (rede
+    #: neural treinada sobre o XFOIL; ~1000× mais rápida, erro de poucos %).
+    evaluator: str = "xfoil"
 
     def validate(self) -> None:
+        self.flight_phases.validate()
+        self.uncertainty.validate()
+        if self.evaluator not in EVALUATORS:
+            raise ConfigError(f"topsis.evaluator deve ser um de {EVALUATORS}.")
         if self.configuration not in VALID_CONFIGURATIONS:
             raise ConfigError(f"topsis.configuration '{self.configuration}' inválida.")
         if self.normalization not in ("vector", "linear_max", "minmax", "zscore"):
@@ -519,6 +611,69 @@ class ShapeCoherenceConfig:
 
 
 @dataclass
+class RobustOptimizationConfig:
+    """Otimização robusta: o candidato é julgado também sob defeitos de fabricação.
+
+    Attributes:
+        rough_xtr: Transição forçada do caso rugoso (entelagem, fita, poeira)
+            [x/c]; 0 desliga o caso.
+        te_thickness: Bordo de fuga engrossado [fração da corda]; 0 desliga.
+        mode: ``pior`` (minimiza o pior J entre liso e defeitos) ou ``media``
+            ((1 − w)·J_liso + w·média dos defeitos).
+        weight: ``w`` do modo ``media``.
+    """
+
+    enabled: bool = False
+    rough_xtr: float = 0.05
+    te_thickness: float = 0.004
+    mode: str = "pior"
+    weight: float = 0.5
+
+    def validate(self) -> None:
+        if self.mode not in ("pior", "media"):
+            raise ConfigError("optimizer.robust.mode deve ser 'pior' ou 'media'.")
+        if not 0 <= self.rough_xtr < 1 or self.te_thickness < 0 or not 0 <= self.weight <= 1:
+            raise ConfigError("optimizer.robust: valores fora da faixa.")
+        if self.enabled and self.rough_xtr <= 0 and self.te_thickness <= 0:
+            raise ConfigError("optimizer.robust ligado sem nenhum defeito (rugosidade ou bordo de fuga).")
+
+
+@dataclass
+class MultipointConfig:
+    """Vários pontos de projeto (Reynolds), com J = média ponderada dos pontos."""
+
+    enabled: bool = False
+    points: List[FlightPhase] = field(default_factory=lambda: [
+        FlightPhase("decolagem", 200000.0, 0.5),
+        FlightPhase("cruzeiro", 400000.0, 0.5),
+    ])
+
+    def validate(self) -> None:
+        if self.enabled:
+            pts = [p if isinstance(p, FlightPhase) else FlightPhase(**p) for p in self.points]
+            if not pts or any(p.reynolds <= 0 or p.weight < 0 for p in pts) or sum(p.weight for p in pts) <= 0:
+                raise ConfigError("optimizer.multipoint: pontos com Reynolds positivo e pesos válidos.")
+
+
+@dataclass
+class ManufacturingConstraintsConfig:
+    """Restrições de fabricação do otimizador (0/falso desliga cada uma)."""
+
+    spar_x: float = 0.0
+    spar_min_thickness: float = 0.0
+    max_curvature: float = 0.0
+    no_reflex: bool = False
+    min_te_thickness: float = 0.0
+
+    def limits(self):
+        from xfoil.shapes import ManufacturingLimits
+
+        return ManufacturingLimits(spar_x=self.spar_x, spar_min_thickness=self.spar_min_thickness,
+                                   max_curvature=self.max_curvature, no_reflex=self.no_reflex,
+                                   min_te_thickness=self.min_te_thickness)
+
+
+@dataclass
 class OptimizerConfig:
     """Configuração do módulo de otimização."""
 
@@ -565,11 +720,21 @@ class OptimizerConfig:
     #: Inclinação de arrasto tolerada sem penalização [1/grau].
     drag_slope_limit: float = 0.0015
     prefilter: PrefilterConfig = field(default_factory=PrefilterConfig)
+    robust: RobustOptimizationConfig = field(default_factory=RobustOptimizationConfig)
+    multipoint: MultipointConfig = field(default_factory=MultipointConfig)
+    manufacturing: ManufacturingConstraintsConfig = field(default_factory=ManufacturingConstraintsConfig)
     shape_coherence: ShapeCoherenceConfig = field(
         default_factory=ShapeCoherenceConfig
     )
+    #: Quem avalia os candidatos: ``xfoil`` (com o pré-filtro opcional) ou
+    #: ``neuralfoil`` como avaliador único (sem XFOIL em nenhum momento).
+    evaluator: str = "xfoil"
 
     def validate(self) -> None:
+        self.robust.validate()
+        self.multipoint.validate()
+        if self.evaluator not in EVALUATORS:
+            raise ConfigError(f"optimizer.evaluator deve ser um de {EVALUATORS}.")
         if self.parameterization not in ("cst", "hicks_henne"):
             raise ConfigError("optimizer.parameterization inválida.")
         if self.algorithm not in ("differential_evolution", "nsga2", "nelder_mead"):
@@ -628,6 +793,10 @@ class RoughnessConfig:
     #: ``empirical``: modelo exponencial antigo, ``transition_sensitivity``.
     transition_model: str = "critical"
     critical_reynolds: float = 600.0
+    #: Faixas de α em que a transição da rugosidade é recalculada (camada
+    #: limite em cada faixa). 1 = uma camada limite só, no meio do intervalo
+    #: de referência (comportamento antigo).
+    alpha_bands: int = 3
 
 
 @dataclass
@@ -842,6 +1011,12 @@ class ConstructionConfig:
     #: Calcula a carga útil máxima (módulo 4) de cada caso e de cada amostra
     #: do lote, com a aeronave e a missão configuradas.
     payload_metric: bool = True
+    #: Casos que não convergem são refeitos uma vez com passo de α pela metade,
+    #: varredura nos dois sentidos e 50 % mais iterações.
+    retry_failed: bool = True
+    #: Reamostragens do bootstrap (intervalos de confiança da aprovação do
+    #: lote e dos índices de Sobol). 0 desliga.
+    bootstrap: int = 300
     #: Roda o perfil ideal com painelamentos diferentes para medir o ruído
     #: numérico do XFOIL; efeitos menores que ele são marcados.
     noise_check: bool = True
@@ -1330,6 +1505,12 @@ class Analysis3DConfig:
     #: seção cai depois do estol; ``patamar`` mantém o clmax (otimista).
     post_stall: str = "viterna"
     trim_control: str = ""
+    #: Etapas da análise completa que podem ser desligadas (Polar e
+    #: estabilidade › Calculado junto com esta análise).
+    lateral_derivatives: bool = True
+    tail_wake: bool = True
+    control_analysis: bool = True
+    crosswind_check: bool = True
     beta_max_deg: float = 15.0
     beta_step_deg: float = 2.5
 
@@ -2203,6 +2384,82 @@ class FlowConfig:
 
 
 @dataclass
+class NeuralFoilConfig:
+    """Avaliador NeuralFoil (usado quando ``topsis.evaluator`` ou
+    ``optimizer.evaluator`` é ``neuralfoil``).
+
+    Attributes:
+        model_size: Tamanho da rede: ``xxsmall`` … ``xxxlarge``. ``xlarge`` é
+            o padrão do pacote; os maiores erram menos e são um pouco mais lentos.
+    """
+
+    model_size: str = "xlarge"
+
+    def validate(self) -> None:
+        if self.model_size not in ("xxsmall", "xsmall", "small", "medium", "large", "xlarge", "xxlarge",
+                                   "xxxlarge"):
+            raise ConfigError("neuralfoil.model_size inválido.")
+
+
+@dataclass
+class FiguresConfig:
+    """Padrão das figuras gravadas em arquivo.
+
+    Attributes:
+        report_style: Liga o padrão de relatório: largura fixa, mesma fonte e
+            tamanhos em todas as figuras, rótulos em notação matemática
+            (``C_L``, ``α``…) e cópia vetorial.
+        width_cm: Largura da figura no documento [cm]; as fontes ficam no
+            tamanho real quando a figura entra com essa largura.
+        font_family: ``serif`` (combina com LaTeX) ou ``sans-serif``.
+        font_size: Tamanho base [pt] dos rótulos dos eixos; títulos +1, marcas
+            e legenda −1.
+        formats: Formatos gravados: ``png``, ``pdf``, ``svg`` (o primeiro do
+            nome do arquivo é sempre gravado).
+        dpi: Resolução do PNG no padrão de relatório.
+        math_labels: Troca CL, CD, CM, Cp, alpha… por notação matemática.
+    """
+
+    report_style: bool = False
+    width_cm: float = 15.0
+    font_family: str = "serif"
+    font_size: float = 10.0
+    formats: List[str] = field(default_factory=lambda: ["png", "pdf"])
+    dpi: int = 300
+    math_labels: bool = True
+
+    def validate(self) -> None:
+        if not 4.0 <= self.width_cm <= 40.0:
+            raise ConfigError("figures.width_cm deve ficar entre 4 e 40 cm.")
+        if self.font_family not in ("serif", "sans-serif"):
+            raise ConfigError("figures.font_family deve ser serif ou sans-serif.")
+        if not 6.0 <= self.font_size <= 16.0:
+            raise ConfigError("figures.font_size deve ficar entre 6 e 16 pt.")
+        bad = [f for f in self.formats if f not in ("png", "pdf", "svg", "eps")]
+        if bad:
+            raise ConfigError(f"figures.formats com formato desconhecido: {bad}")
+
+
+@dataclass
+class ProjectConfig:
+    """Identidade do projeto e o perfil ativo, que todas as abas usam.
+
+    Attributes:
+        name: Nome do projeto (aparece no título da janela).
+        active_airfoil: Perfil ativo: nome NACA de 4 dígitos ou caminho de um ``.dat``.
+        active_source: De onde veio o perfil ativo (seleção, otimização, editor…).
+        preset: Rótulo do assistente/preset usado na criação, só informativo.
+        notes: Anotações livres.
+    """
+
+    name: str = ""
+    active_airfoil: str = ""
+    active_source: str = ""
+    preset: str = ""
+    notes: str = ""
+
+
+@dataclass
 class AppConfig:
     """Configuração raiz da aplicação."""
 
@@ -2217,6 +2474,9 @@ class AppConfig:
     flow: FlowConfig = field(default_factory=FlowConfig)
     #: Campos da aba de pré-dimensionamento (nome do campo -> valor).
     design: Dict[str, Any] = field(default_factory=dict)
+    project: ProjectConfig = field(default_factory=ProjectConfig)
+    neuralfoil: NeuralFoilConfig = field(default_factory=NeuralFoilConfig)
+    figures: FiguresConfig = field(default_factory=FiguresConfig)
 
     # -- validação ---------------------------------------------------------- #
     def validate(self) -> None:
@@ -2228,6 +2488,8 @@ class AppConfig:
         self.performance.validate()
         self.structure.validate()
         self.flow.validate()
+        self.neuralfoil.validate()
+        self.figures.validate()
         # O otimizador só é validado quando efetivamente usado, pois um projeto
         # de seleção pura não precisa declarar objetivos.
 
@@ -2320,6 +2582,8 @@ def _coerce(hint: Any, value: Any) -> Any:
         return {k: _from_plain(MetricSpec, v) for k, v in (value or {}).items()}
     if text.startswith("List[ObjectiveTerm]"):
         return [_from_plain(ObjectiveTerm, v) for v in (value or [])]
+    if text.startswith("List[FlightPhase]") or text.startswith('List["FlightPhase"]'):
+        return [_from_plain(FlightPhase, v) if isinstance(v, dict) else v for v in (value or [])]
     if text.startswith("List[DragItemConfig]"):
         return [_from_plain(DragItemConfig, v) if isinstance(v, dict) else v for v in (value or [])]
     if text.startswith("List[AeroConstraint]"):
@@ -2360,6 +2624,13 @@ for _klass in (
     StallConfig,
     FlightConfig,
     MassItemConfig,
+    FlightPhase,
+    FlightPhasesConfig,
+    RobustOptimizationConfig,
+    MultipointConfig,
+    ManufacturingConstraintsConfig,
+    RankingUncertaintyConfig,
+    SelectionFiltersConfig,
     SlipstreamConfig,
     DragItemConfig,
     DragConfig,
@@ -2377,6 +2648,9 @@ for _klass in (
     MassBudgetConfig,
     TrimConfig,
     FlowConfig,
+    ProjectConfig,
+    NeuralFoilConfig,
+    FiguresConfig,
 ):
     _DATACLASS_REGISTRY[_klass.__name__] = _klass
 

@@ -1472,9 +1472,23 @@ def lot_requirements(result: ProfileSensitivity, loss_percent: float = 5.0,
     return req
 
 
-def lot_yield(result: ProfileSensitivity, requirements: Dict[str, float]) -> Dict[str, object]:
+def bootstrap_ci(flags: np.ndarray, n_boot: int = 300, seed: int = 3, level: float = 0.95):
+    """Intervalo de confiança (percentil) da proporção de ``flags`` verdadeiros."""
+    flags = np.asarray(flags, bool)
+    if n_boot <= 0 or flags.size < 2:
+        return float("nan"), float("nan")
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, flags.size, size=(int(n_boot), flags.size))
+    means = flags[idx].mean(axis=1)
+    lo, hi = np.percentile(means, [50 * (1 - level), 100 - 50 * (1 - level)])
+    return float(lo), float(hi)
+
+
+def lot_yield(result: ProfileSensitivity, requirements: Dict[str, float], n_boot: int = 0) -> Dict[str, object]:
     """Taxa de aprovação do lote: fração das amostras que atendem cada requisito
-    e todos ao mesmo tempo."""
+    e todos ao mesmo tempo; com ``n_boot`` > 0, intervalos de confiança de 95 %
+    por bootstrap (o lote é uma amostra finita: 30 perfis dão uma taxa com
+    incerteza de ±15 pontos)."""
     samples = [o for o in result.lot if o.ok]
     # O lote guarda também as amostras que não convergiram (sem métricas).
     n_total = len(result.lot)
@@ -1494,6 +1508,16 @@ def lot_yield(result: ProfileSensitivity, requirements: Dict[str, float]) -> Dic
     out["passed"] = passed
     # Amostra que não convergiu conta como reprovada.
     out["yield"] = float(passed.sum() / max(n_total, 1))
+    if n_boot > 0:
+        flags = np.concatenate([passed, np.zeros(max(n_total - len(samples), 0), bool)])
+        out["yield_ci"] = bootstrap_ci(flags, n_boot)
+        out["per_metric_ci"] = {}
+        for key, _, sense in YIELD_METRICS:
+            if key not in requirements:
+                continue
+            v = np.array([o.metrics.get(key, np.nan) for o in samples], float)
+            ok = ((v >= requirements[key]) if sense == ">=" else (v <= requirements[key])) & np.isfinite(v)
+            out["per_metric_ci"][key] = bootstrap_ci(ok, n_boot)
     return out
 
 

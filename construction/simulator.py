@@ -261,6 +261,10 @@ class ProfileSensitivity:
     noise_percent: Dict[str, float] = field(default_factory=dict)
     #: Reynolds adicionais: ``{Re: {"baseline": métricas, "<família>": % por métrica}}``.
     by_reynolds: Dict[float, Dict[str, Dict[str, float]]] = field(default_factory=dict)
+    #: Transição da rugosidade por faixa de α: ``[(α0, α1, α da camada limite)]``.
+    transition_bands: List[Tuple[float, float, float]] = field(default_factory=list)
+    #: Casos refeitos (``rótulo -> "convergiu" | "falhou de novo"``).
+    retried: Dict[str, str] = field(default_factory=dict)
 
     @property
     def robustness(self) -> float:
@@ -921,11 +925,21 @@ class ConstructionSensitivitySimulator:
         re_cases = self._reynolds_requests(airfoil, cases, baseline_xtr)
         requests += [r for _, _, r in re_cases]
 
+        # Transição da rugosidade por faixa de α: cada caso com rugosidade vira
+        # uma polar por faixa, com a transição tirada da camada limite daquela
+        # faixa, e as partes são costuradas depois.
+        banded = self._banded_requests(airfoil, all_cases, requests, baseline_xtr)
+
         polars = self.runner.run_batch(
             requests,
             n_workers=self.config.runtime.resolved_workers(),
             progress=self.progress,
         )
+        if banded:
+            polars = dict(polars)
+            for label, parts in banded.items():
+                polars[label] = _stitch([polars.get(r.name()) for r in parts], label)
+        polars = self._retry_failed(requests, dict(polars), banded)
 
         baseline_polar = polars.get(f"{airfoil.name}__baseline")
         if baseline_polar is None or baseline_polar.status == "failed":
@@ -945,6 +959,8 @@ class ConstructionSensitivitySimulator:
             profile=airfoil.name, baseline_metrics=baseline_metrics
         )
         result.roughness_model = getattr(transition, "model", "")
+        result.transition_bands = list(getattr(self, "_bands", []) or [])
+        result.retried = dict(getattr(self, "_retried", {}) or {})
 
         for case in cases:
             polar = polars.get(f"{airfoil.name}__{case.label}")
@@ -1121,6 +1137,87 @@ class ConstructionSensitivitySimulator:
             out[re][fam] = compute_degradation(base[re], m)[2]
         return out
 
+    def _banded_requests(self, airfoil: Airfoil, cases, requests: List[AnalysisRequest], baseline_xtr):
+        """Troca as requisições dos casos com rugosidade por uma por faixa de α."""
+        import copy as _copy
+
+        from construction.roughness import make_transition_fn
+
+        self._bands = []
+        rc = self.config.construction.roughness
+        n = int(getattr(rc, "alpha_bands", 1) or 1)
+        rough = [c for c in cases if float(c.parameters.get("roughness_k", c.parameters.get("k", 0.0)) or 0.0) > 0]
+        if (n <= 1 or not rough or not rc.enabled or not rc.force_transition or rc.transition_model != "critical"
+                or not hasattr(self.runner, "boundary_layer")):
+            return {}
+        an = self.config.analysis
+        edges = np.linspace(an.alpha_min, an.alpha_max, n + 1)
+        fns = []
+        for i in range(n):
+            centre = float(np.clip(0.5 * (edges[i] + edges[i + 1]), an.alpha_min, an.alpha_max))
+            bl = self.runner.boundary_layer(airfoil, self.config.xfoil, centre)
+            if bl is None:
+                logger.warning("%s: camada limite sem convergir em α = %.1f°; a faixa usa a transição única.",
+                               airfoil.name, centre)
+                fns.append(None)
+            else:
+                fns.append(make_transition_fn(rc, bl, self.config.xfoil.reynolds, baseline_xtr))
+            self._bands.append((float(edges[i]), float(edges[i + 1]), centre))
+        if all(f is None for f in fns):
+            self._bands = []
+            return {}
+        by_label = {r.name(): r for r in requests}
+        banded: Dict[str, List[AnalysisRequest]] = {}
+        for case in rough:
+            label = f"{airfoil.name}__{case.label}"
+            req = by_label.get(label)
+            if req is None:
+                continue
+            k = float(case.parameters.get("roughness_k", case.parameters.get("k", 0.0)))
+            parts = []
+            for i, fn in enumerate(fns):
+                band = _copy.copy(an)
+                band.alpha_min, band.alpha_max = float(edges[i]), float(edges[i + 1])
+                xt, xb = fn(k) if fn is not None else (req.xtr_top, req.xtr_bottom)
+                parts.append(AnalysisRequest(airfoil=req.airfoil, xfoil=req.xfoil, analysis=band, xtr_top=xt,
+                                             xtr_bottom=xb, label=f"{label}__faixa{i + 1}", tag=req.tag))
+            banded[label] = parts
+            requests.remove(req)
+            requests.extend(parts)
+        return banded
+
+    def _retry_failed(self, requests: List[AnalysisRequest], polars: Dict[str, Polar], banded) -> Dict[str, Polar]:
+        """Refaz uma vez os casos que não convergiram, com passo menor e mais iterações."""
+        import copy as _copy
+
+        self._retried = {}
+        if not getattr(self.config.construction, "retry_failed", True):
+            return polars
+        failed = [r for r in requests if polars.get(r.name()) is None or polars[r.name()].status == "failed"]
+        if not failed:
+            return polars
+        retry = []
+        for r in failed:
+            an = _copy.copy(r.analysis)
+            an.alpha_step = max(0.25 * float(r.analysis.alpha_step), float(r.analysis.alpha_step) * 0.5)
+            an.bidirectional_sweep = True
+            xf = _copy.copy(r.xfoil)
+            xf.max_iterations = int(float(xf.max_iterations) * 1.5)
+            retry.append(AnalysisRequest(airfoil=r.airfoil, xfoil=xf, analysis=an, xtr_top=r.xtr_top,
+                                         xtr_bottom=r.xtr_bottom, label=r.name(), tag=r.tag))
+        logger.info("Refazendo %d caso(s) que não convergiram (passo de α pela metade, mais iterações).",
+                    len(retry))
+        again = self.runner.run_batch(retry, n_workers=self.config.runtime.resolved_workers(), progress=self.progress)
+        for r in retry:
+            pol = again.get(r.name())
+            ok = pol is not None and pol.status != "failed"
+            self._retried[r.name().split("__", 1)[-1]] = "convergiu" if ok else "falhou de novo"
+            if ok:
+                polars[r.name()] = pol
+        for label, parts in (banded or {}).items():
+            polars[label] = _stitch([polars.get(p.name()) for p in parts], label)
+        return polars
+
     def _transition_model(self, airfoil: Airfoil, baseline_xtr):
         """Modelo de transição da rugosidade para este perfil.
 
@@ -1162,6 +1259,27 @@ class ConstructionSensitivitySimulator:
                     )
                 )
         return results
+
+
+def _stitch(parts: Sequence[Optional[Polar]], name: str) -> Polar:
+    """Junta as polares de cada faixa de α numa só (ordem de α, sem repetir as bordas)."""
+    good = [p for p in parts if p is not None and p.status != "failed" and p.data]
+    if not good:
+        return Polar(name=name, data={}, status="failed", messages=["nenhuma faixa de α convergiu"])
+    keys = set(good[0].data)
+    for p in good[1:]:
+        keys &= set(p.data)
+    alpha = np.concatenate([np.asarray(p.data["alpha"], float) for p in good])
+    order = np.argsort(alpha, kind="stable")
+    keep = np.ones(len(order), bool)
+    keep[1:] = np.diff(alpha[order]) > 1e-9
+    idx = order[keep]
+    data = {k: np.concatenate([np.asarray(p.data[k], float) for p in good])[idx] for k in keys}
+    meta = dict(good[0].metadata)
+    meta["alpha_bands"] = len(parts)
+    status = "ok" if len(good) == len(parts) else "partial"
+    msgs = [] if status == "ok" else [f"{len(parts) - len(good)} faixa(s) de α sem convergir"]
+    return Polar(name=name, data=data, metadata=meta, status=status, messages=msgs)
 
 
 def distinguishable(a: ProfileSensitivity, b: ProfileSensitivity) -> bool:

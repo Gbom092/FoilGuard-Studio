@@ -99,7 +99,7 @@ def _empirical_sampler(X: np.ndarray, rng: np.random.Generator):
 
 
 def sobol_indices(result, metric: str, n_base: int = 4096,
-                  seed: int = 11) -> Optional[Dict[str, object]]:
+                  seed: int = 11, n_boot: int = 0) -> Optional[Dict[str, object]]:
     """Índices de Sobol de uma métrica no lote.
 
     Returns:
@@ -126,14 +126,43 @@ def sobol_indices(result, metric: str, n_base: int = 4096,
         ST[i] = float(0.5 * np.mean((fA - fABi) ** 2) / var)  # Jansen
     S1, ST = np.clip(S1, 0.0, 1.0), np.clip(ST, 0.0, 1.0)
     S1 = np.minimum(S1, ST)
-    return {"names": names, "S1": S1, "ST": ST, "q2": float(model.q2), "n": int(len(y))}
+    out = {"names": names, "S1": S1, "ST": ST, "q2": float(model.q2), "n": int(len(y))}
+    if n_boot > 0:
+        # Bootstrap: reamostra o lote, reajusta a superfície de resposta e
+        # refaz o ST; o intervalo mostra quanto do índice é ruído do lote.
+        brng = np.random.default_rng(seed + 1)
+        sts = []
+        for _ in range(int(n_boot)):
+            pick = brng.integers(0, len(y), len(y))
+            Xb, yb = X[pick], y[pick]
+            if np.ptp(yb) <= 0:
+                continue
+            try:
+                mb = QuadraticSurrogate(Xb, yb)
+            except Exception:  # noqa: BLE001 - reamostra degenerada
+                continue
+            Ab, Bb = A[: n_base // 4], B[: n_base // 4]
+            fAb, fBb = mb.predict(Ab), mb.predict(Bb)
+            vb = float(np.var(np.concatenate([fAb, fBb])))
+            if vb <= 0:
+                continue
+            row = np.zeros(d)
+            for i in range(d):
+                ABi = Ab.copy()
+                ABi[:, i] = Bb[:, i]
+                row[i] = 0.5 * np.mean((fAb - mb.predict(ABi)) ** 2) / vb
+            sts.append(np.clip(row, 0.0, 1.0))
+        if len(sts) >= 10:
+            arr = np.array(sts)
+            out["ST_lo"], out["ST_hi"] = np.percentile(arr, 2.5, axis=0), np.percentile(arr, 97.5, axis=0)
+    return out
 
 
-def sobol_table(result, metrics: Sequence[str]) -> List[Dict[str, object]]:
-    """Uma linha por defeito, com S1 e ST de cada métrica (em %)."""
+def sobol_table(result, metrics: Sequence[str], n_boot: int = 0) -> List[Dict[str, object]]:
+    """Uma linha por defeito, com S1 e ST de cada métrica (em %), e o IC 95 % do ST por bootstrap."""
     from construction.simulator import LOT_PARAM_LABELS
 
-    data = {m: sobol_indices(result, m) for m in metrics}
+    data = {m: sobol_indices(result, m, n_boot=n_boot) for m in metrics}
     names: List[str] = []
     for d in data.values():
         if d:
@@ -147,5 +176,7 @@ def sobol_table(result, metrics: Sequence[str]) -> List[Dict[str, object]]:
             i = d["names"].index(n)
             row[f"{m} S1 [%]"] = round(100 * float(d["S1"][i]), 1)
             row[f"{m} ST [%]"] = round(100 * float(d["ST"][i]), 1)
+            if "ST_lo" in d:
+                row[f"{m} ST IC95 [%]"] = f"{100 * float(d['ST_lo'][i]):.0f}–{100 * float(d['ST_hi'][i]):.0f}"
         rows.append(row)
     return rows

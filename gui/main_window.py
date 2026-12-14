@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, List, Optional
 
 from core.config import DEFAULT_CONFIG_PATH, AppConfig, ConfigError, load_config
+from gui import prefs
+from gui.active_profile import ActiveProfile, ActiveProfileBar, optimized_candidates, winner_file
 from core.logging_setup import get_logger, setup_logging
 from core.missions import apply_mission
 from gui.aero_extra_tabs import DragPolarTab, HingeTab, SlipstreamTab
+from gui.airfoil_tools import AirfoilEditorTab, FlapTab, TunnelTab
 from gui.aircraft_interface import AircraftTab
 from gui.design_interface import DesignTab
 from gui.flow_interface import FlowTab
@@ -35,12 +39,23 @@ class MainWindow(tk.Tk):
 
     def __init__(self, config_path: Optional[Path | str] = None) -> None:
         super().__init__()
-        self.title("FoilGuard Studio — seleção, otimização e análise de perfis")
-        self.geometry("1360x880")
+        self.title("FoilGuard Studio")
+        self.geometry(prefs.get("geometry") or "1360x880")
         self.minsize(1100, 700)
+        if prefs.get("zoomed"):
+            try:
+                self.state("zoomed")
+            except tk.TclError:
+                pass
 
         self.config_path = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
         self.app_config: AppConfig = self._load_initial_config()
+        # Projeto aberto: um arquivo escolhido pelo usuário (a configuração
+        # padrão do programa não conta, para "Salvar" não sobrescrevê-la).
+        self.project_path: Optional[Path] = Path(config_path) if config_path else None
+        self.active = ActiveProfile(self)
+        self.cost_factors = dict(prefs.get("cost_factors", {}) or {})
+        self.advanced_mode = tk.BooleanVar(value=bool(prefs.get("advanced_mode", False)))
 
         prepare_workspace(self.app_config)
         setup_logging(
@@ -57,7 +72,12 @@ class MainWindow(tk.Tk):
         theme.init(self, self.dark_mode.get())
         self._apply_menubar(self.dark_mode.get())
         self.bind_all("<Control-d>", lambda _e: self._toggle_dark(flip=True))
+        self._bind_shortcuts()
+        self.active.subscribe(self._on_active_changed)
+        self._on_active_changed()
+        self._update_title()
         self.after(400, self._check_xfoil)
+        self.after(600, self._finish_ui)
 
     # ------------------------------------------------------------------ #
     def _load_initial_config(self) -> AppConfig:
@@ -81,37 +101,77 @@ class MainWindow(tk.Tk):
         """Menus: ``[(rótulo, [(tipo, rótulo, comando, atalho, variável)…])…]``."""
         return [
             ("Arquivo", [
-                ("command", "Carregar configuração…", self.load_configuration, None, None),
-                ("command", "Salvar configuração como…", self.save_configuration, None, None),
+                ("command", "Novo projeto (assistente)…", self.new_project, "Ctrl+N", None),
+                ("command", "Abrir projeto…", self.load_configuration, "Ctrl+O", None),
+                ("cascade", "Projetos recentes", self._recent_items),
+                ("command", "Salvar projeto", self.save_project, "Ctrl+S", None),
+                ("command", "Salvar projeto como…", self.save_configuration, "Ctrl+Shift+S", None),
                 ("separator",),
-                ("command", "Exportar relatório LaTeX…", self.export_latex, None, None),
+                ("cascade", "Qualidade das análises", self._quality_items),
+                ("separator",),
+                ("command", "Relatório consolidado do projeto (LaTeX)…", self.export_latex, "Ctrl+Shift+E", None),
                 ("separator",),
                 ("command", "Sair", self._on_close, None, None),
             ]),
             ("Ferramentas", [
+                ("command", "Verificar ambiente…", self.show_environment, None, None),
+                ("command", "Histórico de execuções…", self.show_history, "Ctrl+Shift+H", None),
+                ("separator",),
                 ("command", "Verificar instalação do XFOIL", self._check_xfoil_dialog, None, None),
                 ("command", "Definir caminho do XFOIL…", self._set_xfoil_path, None, None),
                 ("separator",),
                 ("command", "Limpar cache de análises", self._clear_cache, None, None),
             ]),
             ("Exibir", [
+                ("check", "Modo avançado (todas as opções)", self._advanced_toggled, "Ctrl+M", self.advanced_mode),
                 ("check", "Modo noturno", self._toggle_dark, "Ctrl+D", self.dark_mode),
             ]),
             ("Ajuda", [
+                ("command", "Manual desta aba", lambda: self.open_manual(), "F1", None),
+                ("command", "Manual completo", lambda: self.open_manual("all"), None, None),
+                ("command", "Atalhos de teclado", self._shortcuts_help, None, None),
+                ("separator",),
                 ("command", "Sobre", self._about, None, None),
             ]),
         ]
 
-    @staticmethod
-    def _fill_menu(menu: tk.Menu, items) -> None:
+    def _fill_menu(self, menu: tk.Menu, items) -> None:
         for item in items:
             if item[0] == "separator":
                 menu.add_separator()
+            elif item[0] == "cascade":
+                sub = tk.Menu(menu, tearoff=0, postcommand=None)
+                builder = item[2]
+                menu.add_cascade(label=item[1], menu=sub)
+                sub.configure(postcommand=lambda sub=sub, builder=builder: self._rebuild(sub, builder))
+                self._rebuild(sub, builder)
             elif item[0] == "check":
                 menu.add_checkbutton(label=item[1], command=item[2], accelerator=item[3] or "",
                                      variable=item[4])
             else:
                 menu.add_command(label=item[1], command=item[2], accelerator=item[3] or "")
+
+    def _rebuild(self, menu: tk.Menu, builder) -> None:
+        menu.delete(0, "end")
+        entries = builder()
+        if not entries:
+            menu.add_command(label="(vazio)", state="disabled")
+        for entry in entries:
+            if entry[0] == "radio":
+                menu.add_radiobutton(label=entry[1], command=entry[2], variable=entry[3], value=entry[1])
+            else:
+                menu.add_command(label=entry[1], command=entry[2])
+
+    def _recent_items(self):
+        return [("command", p, lambda p=p: self.open_project(p)) for p in prefs.recent_projects()]
+
+    def _quality_items(self):
+        from core.project import QUALITY_LEVELS, detect_quality
+
+        if not hasattr(self, "_quality_var"):
+            self._quality_var = tk.StringVar()
+        self._quality_var.set(detect_quality(self.app_config))
+        return [("radio", lvl, lambda lvl=lvl: self.apply_quality(lvl), self._quality_var) for lvl in QUALITY_LEVELS]
 
     def _build_menu(self) -> None:
         """Monta a barra de menus nativa e a barra própria do modo noturno.
@@ -153,16 +213,16 @@ class MainWindow(tk.Tk):
         from gui.flight_tabs import FlightTab, ctrl_rows, dyn_rows, flight_figures, wb_rows
         from gui.home import HomePage
 
-        self.rowconfigure(2, weight=1)
+        self.rowconfigure(3, weight=1)
         self.columnconfigure(0, weight=1)
 
-        self.context_bar = tk.StringVar(value="")
-        ttk.Label(self, textvariable=self.context_bar, anchor="w", padding=(10, 4),
-                  font=("", 9)).grid(row=1, column=0, sticky="ew")
+        self.profile_bar = ActiveProfileBar(self, self)
+        self.profile_bar.grid(row=1, column=0, sticky="ew")
+        self.context_bar = self.profile_bar.context
 
         notebook = ttk.Notebook(self)
         self.notebook = notebook
-        notebook.grid(row=2, column=0, sticky="nsew")
+        notebook.grid(row=3, column=0, sticky="nsew")
         self._locations = {}
         self._chains = {}
 
@@ -185,13 +245,19 @@ class MainWindow(tk.Tk):
 
         def add(sub, frame, attr, widget, text):
             setattr(self, attr, widget)
+            try:
+                widget._attr_name = attr
+            except AttributeError:
+                pass
             sub.add(widget, text=f"  {text}  ")
             self._locations[attr] = self._chains[id(sub)] + [(sub, widget)]
 
         steps = [
             ("1 · Perfil (2D)", "Escolha e refino do perfil com o XFOIL.",
              [("Seleção (TOPSIS)", "selection_tab"), ("Otimização", "optimization_tab"),
-              ("Sensibilidade construtiva", "sensitivity_tab"), ("Escoamento 2D", "flow_tab")]),
+              ("Editor de perfil", "editor_tab"), ("Flape", "flap_tab"),
+              ("Sensibilidade construtiva", "sensitivity_tab"), ("Túnel × XFOIL", "tunnel_tab"),
+              ("Escoamento 2D", "flow_tab")]),
             ("2 · Pré-dimensionamento", "Dimensões iniciais da aeronave com o perfil escolhido.",
              [("Pré-dimensionamento", "design_tab")]),
             ("3 · Aeronave (3D)", "Geometria da aeronave e as análises que a usam, por área.",
@@ -222,7 +288,10 @@ class MainWindow(tk.Tk):
         frame, sub = group("1 · Perfil (2D)")
         add(sub, frame, "selection_tab", SelectionTab(sub, self), "Seleção (TOPSIS)")
         add(sub, frame, "optimization_tab", OptimizationTab(sub, self), "Otimização")
+        add(sub, frame, "editor_tab", AirfoilEditorTab(sub, self), "Editor de perfil")
+        add(sub, frame, "flap_tab", FlapTab(sub, self), "Flape")
         add(sub, frame, "sensitivity_tab", SensitivityTab(sub, self), "Sensibilidade construtiva")
+        add(sub, frame, "tunnel_tab", TunnelTab(sub, self), "Túnel × XFOIL")
         add(sub, frame, "flow_tab", FlowTab(sub, self), "Escoamento 2D")
 
         frame, sub = group("2 · Pré-dimensionamento")
@@ -301,51 +370,51 @@ class MainWindow(tk.Tk):
         self.status = tk.StringVar(value="Pronto.")
         ttk.Label(
             self, textvariable=self.status, relief="sunken", anchor="w", padding=(8, 3)
-        ).grid(row=3, column=0, sticky="ew")
+        ).grid(row=4, column=0, sticky="ew")
         self.after(500, self._refresh_context_bar)
 
     def export_latex(self) -> None:
-        """Junta os últimos resultados de cada análise num relatório LaTeX."""
-        from iolayer import latex
+        """Relatório consolidado do projeto em LaTeX, na ordem do relatório técnico."""
+        from iolayer import project_report
+        from core.project import project_title
 
-        folder = filedialog.askdirectory(title="Pasta do relatório LaTeX")
+        folder = filedialog.askdirectory(title="Pasta do relatório consolidado",
+                                         initialdir=prefs.last_folder("relatorio", str(Path.cwd())))
         if not folder:
             return
-        aircraft_dir = Path(self.app_config.runtime.outputs_dir) / "aircraft"
-        sections = []
+        prefs.remember_folder("relatorio", folder)
         try:
-            base = getattr(self.aircraft_tab, "last_result", None)
-            if base is not None and getattr(base, "polar", None) is not None:
-                sections += latex.aircraft_sections(base)
-            stall = getattr(getattr(self.stall_tab, "last_result", None), "result", None)
-            if stall is not None:
-                sections.append(latex.stall_section(stall, aircraft_dir / "estol" / "figuras"))
-            wake = getattr(getattr(self.tail_wake_tab, "last_result", None), "result", None)
-            if wake is not None:
-                sections.append(latex.tail_wake_section(wake, aircraft_dir / "esteira_profundor" / "figuras"))
-            wing = getattr(getattr(self.winglet_tab, "last_result", None), "study", None)
-            if wing is not None:
-                sections.append(latex.winglet_section(wing, aircraft_dir / "winglet" / "figuras"))
-            flight = getattr(self.flight_tab, "last_result", None)
-            if flight is not None:
-                sections += latex.flight_sections(flight)
-            for tab, fn in ((self.drag_tab, latex.drag_polar_section),
-                            (self.slipstream_tab, latex.slipstream_section),
-                            (self.hinge_tab, latex.hinge_section)):
-                extra = getattr(tab, "last_result", None)
-                if extra is not None and getattr(extra, "result", None) is not None:
-                    sections.append(fn(extra))
-            if not sections:
-                messagebox.showinfo("LaTeX", "Nenhuma análise rodada nesta sessão ainda.")
+            sections = project_report.collect(self)
+            if len(sections) <= 1:
+                messagebox.showinfo("Relatório", "Nenhuma análise rodada nesta sessão ainda. Rode as etapas "
+                                                 "(Seleção, Otimização, Aeronave, Missão…) e exporte de novo.")
                 return
-            name = self.aircraft_tab.aircraft.name
-            main = latex.write_sections(sections, Path(folder), title=f"Relatório de aerodinâmica: {name}")
+            main = project_report.write_project(
+                sections, Path(folder), title=f"Relatório de aerodinâmica: {project_title(self.app_config)}")
         except Exception as exc:  # noqa: BLE001
-            logger.exception("exportação LaTeX")
-            messagebox.showerror("LaTeX", str(exc))
+            logger.exception("relatório consolidado")
+            messagebox.showerror("Relatório", str(exc))
             return
-        messagebox.showinfo("LaTeX", f"{len(sections)} seções gravadas.\n\n{main}\n\nCada seção está em "
-                                     "secoes/ para incluir com \\input no relatório da equipe.")
+        self.status.set(f"Relatório consolidado: {main}. Compilando o PDF, se houver LaTeX instalado…")
+
+        def work():
+            pdf = project_report.compile_pdf(main)
+            self.after(0, lambda: done(pdf))
+
+        def done(pdf):
+            extra = (f"PDF compilado: {pdf.name}." if pdf else
+                     "Sem LaTeX instalado aqui (latexmk/pdflatex): compile relatorio_projeto.tex no Overleaf "
+                     "ou no seu editor.")
+            self.status.set(f"Relatório consolidado pronto. {extra}")
+            messagebox.showinfo("Relatório consolidado", (
+                f"{len(sections)} seções gravadas em\n{main.parent}\n\n{extra}\n\n"
+                "Figuras e tabelas são numeradas pelo LaTeX, com sumário e listas no início. Cada seção está "
+                "em secoes/ para entrar com \\input no relatório da equipe; os trechos [completar] são a "
+                "discussão de engenharia."))
+
+        import threading
+
+        threading.Thread(target=work, daemon=True).start()
 
     def goto(self, attr: str) -> None:
         """Abre o grupo, a área e a subaba de ``attr`` (ex.: ``"aircraft_tab"``)."""
@@ -370,6 +439,7 @@ class MainWindow(tk.Tk):
 
         try:
             self.context_bar.set(status_line(self))
+            self.profile_bar.refresh()
         except Exception:  # noqa: BLE001 - barra informativa não pode derrubar nada
             pass
         self.after(2000, self._refresh_context_bar)
@@ -389,7 +459,17 @@ class MainWindow(tk.Tk):
             self.configure(cursor="")
 
     def _on_close(self) -> None:
-        """Encerra a thread do túnel de vento antes de fechar."""
+        """Lembra janela e aba, e encerra as threads antes de fechar."""
+        try:
+            zoomed = self.state() == "zoomed"
+            prefs.set("zoomed", zoomed)
+            if not zoomed:
+                prefs.set("geometry", self.geometry())
+            current = self._current_attr()
+            if current:
+                prefs.set("last_tab", current)
+        except tk.TclError:
+            pass
         try:
             self.flow_tab.shutdown()
             self.design_tab.shutdown()
@@ -437,6 +517,8 @@ class MainWindow(tk.Tk):
             self.drag_tab,
             self.slipstream_tab,
             self.hinge_tab,
+            self.flap_tab,
+            self.tunnel_tab,
         ]
 
     def _load_tabs_from_config(self) -> None:
@@ -478,30 +560,94 @@ class MainWindow(tk.Tk):
     def load_configuration(self) -> None:
         """Carrega uma configuração de arquivo."""
         path = filedialog.askopenfilename(
-            title="Carregar configuração",
-            filetypes=[("YAML/JSON", "*.yaml *.yml *.json"), ("Todos", "*.*")],
+            title="Abrir projeto",
+            initialdir=prefs.last_folder("projeto", str(Path.cwd())),
+            filetypes=[("Projeto / configuração", "*.yaml *.yml *.json"), ("Todos", "*.*")],
         )
-        if not path:
-            return
+        if path:
+            self.open_project(path)
+
+    def open_project(self, path: str | Path, remember: bool = True) -> bool:
+        """Abre um projeto (arquivo de configuração) e distribui para as abas."""
         try:
-            self.app_config = AppConfig.load(path)
-            self.app_config.validate()
+            config = AppConfig.load(path)
+            config.validate()
         except (ConfigError, OSError) as exc:
-            messagebox.showerror("Configuração", str(exc))
-            return
+            messagebox.showerror("Projeto", str(exc))
+            return False
+        self.app_config = config
         self.config_path = Path(path)
+        if remember:
+            self.project_path = Path(path)
+            prefs.add_recent_project(path)
+            prefs.remember_folder("projeto", Path(path).parent)
+        self.active._cache = ("", None)
+        self.active.changed_at = 0.0
         self._load_tabs_from_config()
-        self.status.set(f"Configuração carregada de {Path(path).name}.")
+        self._on_active_changed()
+        self._update_title()
+        self.status.set(f"Projeto aberto: {Path(path).name}.")
+        return True
+
+    def save_project(self) -> None:
+        """Salva no arquivo do projeto aberto; sem projeto, pergunta onde."""
+        if self.project_path is None:
+            self.save_configuration()
+        else:
+            self._save_to(self.project_path)
+
+    def new_project(self) -> None:
+        from gui.dialogs import ask_new_project
+
+        config = ask_new_project(self)
+        if config is None:
+            return
+        self.app_config = config
+        self.project_path = None
+        self.active._cache = ("", None)
+        self._load_tabs_from_config()
+        self._on_active_changed()
+        self._update_title()
+        self.goto("home")
+        self.status.set(f"Projeto '{config.project.name}' criado. Salve com Ctrl+S. Próximo passo: "
+                        "1 · Perfil (2D) › Seleção (TOPSIS).")
+
+    def apply_quality(self, level: str) -> None:
+        from core.project import QUALITY_TEXT, apply_quality
+
+        config = self.collect_config()
+        apply_quality(config, level)
+        self.app_config = config
+        self._load_tabs_from_config()
+        self.status.set(f"Qualidade '{level}': {QUALITY_TEXT[level]}")
+
+    def collect_config(self) -> AppConfig:
+        """Configuração atual com os campos de todas as abas aplicados."""
+        config = self.app_config.copy()
+        for tab in self._tabs_for_saving():
+            try:
+                tab.apply_to_config(config)
+            except ValueError:
+                continue
+        return config
 
     def save_configuration(self) -> None:
         """Salva a configuração atual (com os campos das abas aplicados)."""
+        from core.project import project_title
+        from iolayer.file_manager import safe_filename
+
         path = filedialog.asksaveasfilename(
-            title="Salvar configuração",
+            title="Salvar projeto como",
             defaultextension=".yaml",
-            filetypes=[("YAML", "*.yaml"), ("JSON", "*.json")],
+            initialdir=prefs.last_folder("projeto", str(Path.cwd())),
+            initialfile=safe_filename(project_title(self.app_config)) + ".yaml",
+            filetypes=[("Projeto (YAML)", "*.yaml"), ("JSON", "*.json")],
         )
         if not path:
             return
+        self._save_to(Path(path))
+
+    def _save_to(self, path: Path) -> None:
         # Todas as abas, e não só as três primeiras: os valores digitados vivem
         # nos widgets até a aba ser aplicada ou executada. Deixar uma aba de
         # fora aqui salva silenciosamente os valores **antigos** daquela seção,
@@ -526,6 +672,10 @@ class MainWindow(tk.Tk):
         # execução usaria valores diferentes dos que acabaram de ser salvos.
         self.app_config = config
         self.config_path = Path(path)
+        self.project_path = Path(path)
+        prefs.add_recent_project(path)
+        prefs.remember_folder("projeto", Path(path).parent)
+        self._update_title()
         # Redistribui o que foi gravado: campos compartilhados entre abas
         # convergem para o valor salvo, e as abas passam a mostrar exatamente o
         # que está no arquivo. Sem isto, uma aba continuaria exibindo um número
@@ -538,7 +688,206 @@ class MainWindow(tk.Tk):
                 "lidas e ficaram com os valores anteriores:\n\n"
                 + "\n".join(f"• {item}" for item in ignored),
             )
-        self.status.set(f"Configuração salva em {Path(path).name}.")
+        self.status.set(f"Projeto salvo em {Path(path).name}.")
+
+    # ------------------------------------------------------------------ #
+    # Usabilidade: perfil ativo, modo avançado, ajuda, histórico, atalhos
+    # ------------------------------------------------------------------ #
+    def _finish_ui(self) -> None:
+        """Passos que precisam das abas montadas: dicas, modo, última aba, ambiente."""
+        from gui.advanced import AdvancedMode
+        from gui.field_help import attach_all
+
+        attach_all(self)
+        self._advanced = AdvancedMode(self)
+        self._advanced.apply(self.advanced_mode.get())
+        last = prefs.get("last_tab")
+        if last and last in self._locations:
+            try:
+                self.goto(last)
+            except tk.TclError:
+                pass
+        self._preflight_tick()
+        if not prefs.get("env_checked"):
+            prefs.set("env_checked", True)
+            self.show_environment(first_run=True)
+
+    def set_advanced(self, advanced: bool) -> None:
+        self.advanced_mode.set(bool(advanced))
+        self._advanced_toggled()
+
+    def _advanced_toggled(self) -> None:
+        on = bool(self.advanced_mode.get())
+        prefs.set("advanced_mode", on)
+        mode = getattr(self, "_advanced", None)
+        if mode is not None:
+            n = mode.apply(on)
+            self.status.set("Modo avançado: todas as opções à vista." if on else
+                            f"Modo básico: {n} caixa(s) de ajuste fino ocultas (os valores continuam valendo).")
+
+    def _current_attr(self) -> str:
+        current = self._current_tab()
+        for attr, chain in self._locations.items():
+            if chain and chain[-1][1] is current:
+                return attr
+        try:
+            if str(self.notebook.select()) == str(self._locations["home"][0][1]):
+                return "home"
+        except (KeyError, tk.TclError):
+            pass
+        return ""
+
+    def open_manual(self, tab: str = "") -> None:
+        import webbrowser
+
+        from core.help_doc import manual_url
+
+        if tab == "all":
+            tab = ""
+        elif not tab:
+            tab = self._current_attr()
+        try:
+            webbrowser.open(manual_url(self.app_config.runtime.outputs_dir, tab))
+        except OSError as exc:
+            messagebox.showerror("Manual", str(exc))
+
+    def show_history(self) -> None:
+        from gui.dialogs import HistoryWindow
+
+        HistoryWindow(self)
+
+    def show_environment(self, first_run: bool = False) -> None:
+        from gui.dialogs import EnvironmentWindow
+
+        EnvironmentWindow(self, first_run=first_run)
+
+    def _bind_shortcuts(self) -> None:
+        self.bind_all("<Control-n>", lambda _e: self.new_project())
+        self.bind_all("<Control-o>", lambda _e: self.load_configuration())
+        self.bind_all("<Control-s>", lambda _e: self.save_project())
+        self.bind_all("<Control-S>", lambda _e: self.save_configuration())
+        self.bind_all("<Control-H>", lambda _e: self.show_history())
+        self.bind_all("<Control-m>", lambda _e: self.set_advanced(not self.advanced_mode.get()))
+        self.bind_all("<Control-r>", lambda _e: self.run_current())
+        self.bind_all("<Control-E>", lambda _e: self.export_latex())
+        self.bind_all("<F5>", lambda _e: self.run_current())
+        self.bind_all("<F1>", lambda _e: self.open_manual())
+        self.bind_all("<Escape>", lambda _e: self._cancel_current(), add="+")
+        for k in range(1, 6):
+            self.bind_all(f"<Alt-Key-{k}>", lambda _e, k=k: self._goto_group(k))
+        self.bind_all("<Alt-Key-0>", lambda _e: self.goto("home"))
+
+    def _goto_group(self, k: int) -> None:
+        try:
+            self.notebook.select(k)
+        except tk.TclError:
+            pass
+
+    def run_current(self) -> None:
+        tab = self._current_tab()
+        start = getattr(tab, "start", None)
+        if callable(start) and hasattr(tab, "run_button"):
+            if str(tab.run_button.cget("state")) != "disabled":
+                start()
+        else:
+            self.status.set("Esta aba não tem execução (Ctrl+R vale nas abas com o botão Executar).")
+
+    def _cancel_current(self) -> None:
+        tab = self._current_tab()
+        if hasattr(tab, "cancel_button") and str(tab.cancel_button.cget("state")) != "disabled":
+            tab.cancel()
+
+    def _shortcuts_help(self) -> None:
+        messagebox.showinfo("Atalhos de teclado", (
+            "Ctrl+N   novo projeto (assistente)\n"
+            "Ctrl+O   abrir projeto\n"
+            "Ctrl+S   salvar projeto   ·   Ctrl+Shift+S   salvar como\n"
+            "Ctrl+R ou F5   rodar a aba atual   ·   Esc   cancelar\n"
+            "Ctrl+Shift+H   histórico de execuções\n"
+            "Ctrl+Shift+E   relatório consolidado do projeto (LaTeX)\n"
+            "Ctrl+M   modo básico / avançado\n"
+            "Ctrl+D   modo noturno\n"
+            "F1   manual da aba atual\n"
+            "Alt+0   Início   ·   Alt+1 … Alt+5   grupos 1 a 5\n\n"
+            "Os campos aceitam vírgula ou ponto como separador decimal."))
+
+    def _update_title(self) -> None:
+        from core.project import project_title
+
+        name = project_title(self.app_config, self.project_path)
+        where = f" ({self.project_path.name})" if self.project_path else " (não salvo)"
+        self.title(f"FoilGuard Studio · {name}{where}")
+        try:
+            self.profile_bar.refresh()
+        except (AttributeError, tk.TclError):
+            pass
+
+    def _preflight_tick(self) -> None:
+        tab = self._current_tab()
+        refresh = getattr(tab, "refresh_preflight", None)
+        if callable(refresh) and not (getattr(tab, "_thread", None) and tab._thread.is_alive()):
+            refresh()
+        self.after(1500, self._preflight_tick)
+
+    def _on_active_changed(self) -> None:
+        """Repassa o perfil ativo às abas que trabalham com um perfil só."""
+        spec = self.active.spec
+        try:
+            self.profile_bar.refresh()
+        except (AttributeError, tk.TclError):
+            pass
+        if not spec:
+            return
+        for attr in ("editor_tab", "flap_tab", "tunnel_tab"):
+            picker = getattr(getattr(self, attr, None), "picker", None)
+            if picker is not None:
+                picker.var.set(spec)
+        editor = getattr(self, "editor_tab", None)
+        if editor is not None and self.active.airfoil() is not None:
+            try:
+                editor._load()
+            except Exception:  # noqa: BLE001
+                pass
+        foil = self.active.airfoil()
+        if foil is None:
+            return
+        flow = getattr(self, "flow_tab", None)
+        if flow is not None and hasattr(flow, "set_airfoil"):
+            try:
+                flow.set_airfoil(foil)
+                flow.profile_var.set(foil.name)
+            except Exception:  # noqa: BLE001
+                pass
+        cfd = getattr(self, "openfoam_tab", None)
+        if cfd is not None and hasattr(cfd, "airfoil"):
+            try:
+                cfd.airfoil = foil
+                cfd.profile_var.set(foil.name)
+                cfd.info.set(foil.name)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def on_run_finished(self, tab: Any, result: Any, summary: str, numbers: dict, seconds: float) -> None:
+        """Chamado por toda aba ao terminar bem: histórico, custo e oferta de perfil."""
+        from core import cost
+        from core.history import record
+
+        attr = getattr(tab, "_attr_name", type(tab).__name__)
+        reports = (getattr(result, "outputs", {}) or {}).get("report") or []
+        started = time.time() - seconds
+        record(self.app_config, attr, getattr(tab, "title_text", attr), started, seconds, summary, numbers,
+               reports[0] if reports else None)
+        estimate = getattr(tab, "_last_estimate", None)
+        if estimate is not None and seconds > 5:
+            raw = estimate.seconds / (self.cost_factors.get(attr) or 1.0)
+            factor = cost.update_factor(self.cost_factors.get(attr), raw, seconds)
+            if factor:
+                self.cost_factors[attr] = factor
+                prefs.set("cost_factors", self.cost_factors)
+        if attr == "selection_tab":
+            self.profile_bar.propose(winner_file(result), "seleção")
+        elif attr == "optimization_tab":
+            self.profile_bar.propose_many(optimized_candidates(self, result), "otimização")
 
     def _check_xfoil(self) -> None:
         """Verifica o XFOIL em segundo plano na abertura."""

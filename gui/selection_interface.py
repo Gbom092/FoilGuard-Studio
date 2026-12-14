@@ -57,6 +57,15 @@ class SelectionTab(BaseTab):
     # ------------------------------------------------------------------ #
     def build_specific_controls(self, parent: ttk.Frame) -> None:
         """Configuração aerodinâmica, missão, métricas, pesos e sensibilidade."""
+        from gui.evaluator_box import EvaluatorBox
+
+        self.evaluator = EvaluatorBox(
+            parent, "XFOIL (referência; segundos por polar)",
+            "NeuralFoil no lugar do XFOIL (~10 ms por polar)",
+            "O NeuralFoil é uma rede treinada sobre o XFOIL: erro típico de poucos % em CL e CD, menos "
+            "certeza perto do estol (CLmax e α de estol). Bom para triar centenas de perfis; para a "
+            "decisão final, rode o topo do ranking no XFOIL.")
+        self.evaluator.pack(fill="x", padx=6, pady=6)
         # --- configuração aerodinâmica ------------------------------------ #
         config_box = ttk.LabelFrame(parent, text="Configuração aerodinâmica")
         config_box.pack(fill="x", padx=6, pady=6)
@@ -171,6 +180,47 @@ class SelectionTab(BaseTab):
         self.flow_top.grid(row=1, column=0, sticky="w")
         self.flow_re.grid(row=1, column=1, sticky="w")
 
+        # --- fases de voo, filtros, Pareto e incerteza ---------------------- #
+        ext = ttk.LabelFrame(parent, text="Decisão: fases de voo, filtros, Pareto e incerteza")
+        ext.pack(fill="x", padx=6, pady=6)
+        ttk.Label(ext, text=("A carga útil (payload_kg) é uma métrica da tabela acima: marque e dê o peso. Ela usa "
+                             "a asa, a propulsão e a pista de Missão › Carga útil."), foreground="#666666",
+                  font=("", 8), wraplength=520, justify="left").grid(row=0, column=0, columnspan=4, sticky="w",
+                                                                    padx=6)
+        self.phases_on = tk.BooleanVar(value=False)
+        ttk.Checkbutton(ext, text="Métricas ponderadas por fase de voo (vários Reynolds)",
+                        variable=self.phases_on).grid(row=1, column=0, columnspan=4, sticky="w", **PADDING)
+        self.phases = LabeledEntry(ext, "Fases (nome Re peso; …)",
+                                   "decolagem 200000 0.4; subida 300000 0.2; cruzeiro 400000 0.4", "str",
+                                   width=46, tooltip="Cada perfil roda o XFOIL em cada Reynolds; as métricas viram "
+                                                     "a média ponderada pelos pesos.")
+        self.phases.grid(row=2, column=0, columnspan=4, sticky="ew")
+        self.pareto_only = tk.BooleanVar(value=False)
+        ttk.Checkbutton(ext, text="Só a frente de Pareto entra no TOPSIS", variable=self.pareto_only).grid(
+            row=3, column=0, columnspan=4, sticky="w", **PADDING)
+        self.unc_on = tk.BooleanVar(value=False)
+        ttk.Checkbutton(ext, text="Ranking com incerteza (Monte Carlo nos pesos e nas métricas)",
+                        variable=self.unc_on).grid(row=4, column=0, columnspan=4, sticky="w", **PADDING)
+        self.unc_n = LabeledEntry(ext, "Sorteios", 400, "int", width=7)
+        self.unc_w = LabeledEntry(ext, "Dispersão dos pesos [%]", 25.0, "float", width=7)
+        self.unc_m = LabeledEntry(ext, "Ruído das métricas [%]", 3.0, "float", width=7,
+                                  tooltip="Incerteza típica do XFOIL: 2 a 5 % em CL e CD.")
+        for i, w in enumerate((self.unc_n, self.unc_w, self.unc_m)):
+            w.grid(row=5 + i // 2, column=(i % 2) * 2, columnspan=2, sticky="w")
+        ttk.Label(ext, text="Filtros práticos (0 = desligado; quem reprova sai da decisão):",
+                  font=("", 8, "bold")).grid(row=7, column=0, columnspan=4, sticky="w", padx=6, pady=(6, 0))
+        self.f_spar_x = LabeledEntry(ext, "Longarina x/c", 0.0, "float", width=7)
+        self.f_spar_t = LabeledEntry(ext, "Espessura mín. na longarina [%]", 0.0, "float", width=7)
+        self.f_cm = LabeledEntry(ext, "|CMref| máximo", 0.0, "float", width=7)
+        self.f_te = LabeledEntry(ext, "Bordo de fuga mín. [%]", 0.0, "float", width=7)
+        self.f_curv = LabeledEntry(ext, "Curvatura máx. [1/c]", 0.0, "float", width=7,
+                                   tooltip="Fora dos primeiros 5 % da corda. Entelagem e balsa: ~10 a 20.")
+        for i, w in enumerate((self.f_spar_x, self.f_spar_t, self.f_cm, self.f_te, self.f_curv)):
+            w.grid(row=8 + i // 2, column=(i % 2) * 2, columnspan=2, sticky="w")
+        self.f_reflex = tk.BooleanVar(value=False)
+        ttk.Checkbutton(ext, text="Sem reflexo no bordo de fuga", variable=self.f_reflex).grid(
+            row=11, column=0, columnspan=4, sticky="w", **PADDING)
+
         # --- sensibilidade dos pesos ---------------------------------------- #
         sens_box = ttk.LabelFrame(parent, text="Análise de sensibilidade dos pesos")
         sens_box.pack(fill="x", padx=6, pady=6)
@@ -243,6 +293,7 @@ class SelectionTab(BaseTab):
     def load_from_config(self, config: AppConfig) -> None:
         """Preenche a aba a partir da configuração."""
         super().load_from_config(config)
+        self.evaluator.load(config.topsis.evaluator, config.neuralfoil.model_size)
         self.configuration.set(
             CONFIG_LABELS.get(config.topsis.configuration, CONFIG_LABELS[CONFIG_WING])
         )
@@ -262,6 +313,24 @@ class SelectionTab(BaseTab):
         self.flow_top.set(config.flow.report_top_n)
         self.flow_re.set(config.flow.lbm_reynolds)
 
+        t = config.topsis
+        self.phases_on.set(t.flight_phases.enabled)
+        self.phases.set("; ".join(
+            f"{getattr(p, 'name', '')} {getattr(p, 'reynolds', 0):g} {getattr(p, 'weight', 0):g}"
+            for p in t.flight_phases.phases))
+        self.pareto_only.set(t.pareto_only)
+        self.unc_on.set(t.uncertainty.enabled)
+        self.unc_n.set(t.uncertainty.samples)
+        self.unc_w.set(100 * t.uncertainty.weight_spread)
+        self.unc_m.set(t.uncertainty.metric_noise_pct)
+        f = t.filters
+        self.f_spar_x.set(f.spar_x)
+        self.f_spar_t.set(100 * f.spar_min_thickness)
+        self.f_cm.set(f.cm_abs_max)
+        self.f_te.set(100 * f.min_te_thickness)
+        self.f_curv.set(f.max_curvature)
+        self.f_reflex.set(f.no_reflex)
+
         sens = config.topsis.weight_sensitivity
         self.sensitivity_enabled.set(sens.enabled)
         self.weight_min.set(sens.weight_min)
@@ -272,6 +341,7 @@ class SelectionTab(BaseTab):
     def apply_to_config(self, config: AppConfig) -> None:
         """Transfere os campos da aba para a configuração."""
         self.apply_common_to_config(config)
+        self.evaluator.apply(config, config.topsis)
 
         config.topsis.configuration = _LABEL_TO_CONFIG.get(
             self.configuration.get(), CONFIG_WING
@@ -294,6 +364,33 @@ class SelectionTab(BaseTab):
             for name, spec in collected.items()
         }
 
+        from core.config import FlightPhase
+
+        t = config.topsis
+        t.flight_phases.enabled = bool(self.phases_on.get())
+        phases = []
+        for chunk in str(self.phases.get("") or "").split(";"):
+            parts = chunk.split()
+            if len(parts) >= 3:
+                try:
+                    phases.append(FlightPhase(" ".join(parts[:-2]), float(parts[-2]), float(parts[-1])))
+                except ValueError:
+                    raise ValueError(f"Fase de voo inválida: '{chunk.strip()}' (use: nome Re peso).")
+        if phases:
+            t.flight_phases.phases = phases
+        t.pareto_only = bool(self.pareto_only.get())
+        t.uncertainty.enabled = bool(self.unc_on.get())
+        t.uncertainty.samples = max(20, self.unc_n.get(400))
+        t.uncertainty.weight_spread = self.unc_w.get(25.0) / 100.0
+        t.uncertainty.metric_noise_pct = self.unc_m.get(3.0)
+        f = t.filters
+        f.spar_x = self.f_spar_x.get(0.0)
+        f.spar_min_thickness = self.f_spar_t.get(0.0) / 100.0
+        f.cm_abs_max = self.f_cm.get(0.0)
+        f.min_te_thickness = self.f_te.get(0.0) / 100.0
+        f.max_curvature = self.f_curv.get(0.0)
+        f.no_reflex = bool(self.f_reflex.get())
+
         trim = config.analysis.trim
         trim.tail_volume = self.trim_vh.get(trim.tail_volume)
         trim.tail_area_ratio = self.trim_sh.get(trim.tail_area_ratio)
@@ -313,6 +410,9 @@ class SelectionTab(BaseTab):
         sens.optimize_weights = bool(self.optimize_weights.get())
 
     # ------------------------------------------------------------------ #
+    def evaluator_for(self, config: AppConfig) -> str:
+        return config.topsis.evaluator
+
     def execute(self, context: RunContext) -> SelectionResult:
         """Executa o pipeline de seleção."""
         return run_selection(

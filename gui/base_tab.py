@@ -89,7 +89,10 @@ class BaseTab(ttk.Frame):
 
         header = ttk.Frame(self)
         header.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 2))
-        ttk.Label(header, text=self.title_text, font=("", 12, "bold")).pack(anchor="w")
+        ttk.Label(header, text=self.title_text, font=("", 12, "bold")).pack(side="left", anchor="w")
+        ttk.Button(header, text="?", width=3, command=self.open_help).pack(side="right")
+        ttk.Label(header, text="Ctrl+R roda · F1 abre o manual desta aba", foreground="#888888",
+                  font=("", 8)).pack(side="right", padx=8)
 
         paned = ttk.PanedWindow(self, orient="horizontal")
         paned.grid(row=1, column=0, sticky="nsew", padx=8, pady=6)
@@ -123,6 +126,9 @@ class BaseTab(ttk.Frame):
         )
         ttk.Button(folder_box, text="Selecionar pasta…", command=self._choose_folder).grid(
             row=0, column=1, **PADDING
+        )
+        ttk.Button(folder_box, text="Só o perfil ativo", command=self.use_active_profile).grid(
+            row=1, column=1, **PADDING
         )
         self.filter_var = tk.StringVar()
         ttk.Label(folder_box, text="Apenas estes perfis (opcional):").grid(
@@ -172,9 +178,13 @@ class BaseTab(ttk.Frame):
             self.after(2000, self._refresh_project_summary)
 
     def _build_actions(self, parent: ttk.Frame) -> None:
-        """Botões de execução."""
+        """Estimativa de custo, avisos dos campos e botões de execução."""
+        self.preflight = tk.StringVar(value="")
+        self.preflight_label = ttk.Label(parent, textvariable=self.preflight, wraplength=520, justify="left",
+                                         font=("", 9))
+        self.preflight_label.pack(fill="x", padx=10, pady=(8, 0))
         box = ttk.Frame(parent)
-        box.pack(fill="x", padx=6, pady=10)
+        box.pack(fill="x", padx=6, pady=(4, 10))
         self.run_button = ttk.Button(box, text="▶  Executar", command=self.start)
         self.run_button.pack(side="left", padx=4)
         self.cancel_button = ttk.Button(
@@ -191,18 +201,29 @@ class BaseTab(ttk.Frame):
 
     def _build_monitor(self, parent: ttk.Frame) -> None:
         """Painel de progresso, log e resultados."""
-        parent.rowconfigure(2, weight=1)
+        parent.rowconfigure(3, weight=1)
         parent.columnconfigure(0, weight=1)
 
         self.progress = ProgressPanel(parent)
         self.progress.grid(row=0, column=0, sticky="ew", padx=6, pady=6)
 
+        self.summary_box = ttk.LabelFrame(parent, text="Resumo")
+        self.summary_text = tk.StringVar(value="")
+        ttk.Label(self.summary_box, textvariable=self.summary_text, wraplength=460, justify="left",
+                  font=("", 10)).pack(fill="x", padx=8, pady=(4, 2))
+        row = ttk.Frame(self.summary_box)
+        row.pack(fill="x", padx=4, pady=(0, 4))
+        self.summary_report = ttk.Button(row, text="Abrir relatório", command=self.open_report)
+        self.summary_report.pack(side="left", padx=2)
+        ttk.Button(row, text="Abrir pasta", command=self.open_outputs).pack(side="left", padx=2)
+        ttk.Button(row, text="Histórico…", command=lambda: self.app.show_history()).pack(side="left", padx=2)
+
         self.results = ttk.Frame(parent)
-        self.results.grid(row=1, column=0, sticky="ew", padx=6)
+        self.results.grid(row=2, column=0, sticky="ew", padx=6)
         self.build_results_panel(self.results)
 
         log_box = ttk.LabelFrame(parent, text="Log de execução")
-        log_box.grid(row=2, column=0, sticky="nsew", padx=6, pady=6)
+        log_box.grid(row=3, column=0, sticky="nsew", padx=6, pady=6)
         log_box.rowconfigure(0, weight=1)
         log_box.columnconfigure(0, weight=1)
         self.log = LogPanel(log_box)
@@ -307,7 +328,7 @@ class BaseTab(ttk.Frame):
                 on_message=lambda text: self._queue.put(("log", "INFO", text)),
                 should_cancel=self._cancel.is_set,
             )
-            context = build_context(config, reporter)
+            context = build_context(config, reporter, evaluator=self.evaluator_for(config))
             result = self.execute(context)
             self._queue.put(("done", result))
         except PipelineCancelled as exc:
@@ -363,6 +384,7 @@ class BaseTab(ttk.Frame):
                 self.report_button.configure(state="normal")
             self.progress.stage.set("concluído")
             self.on_success(event[1])
+            self._after_success(event[1])
 
         elif kind == "cancelled":
             self._finish()
@@ -374,10 +396,129 @@ class BaseTab(ttk.Frame):
             self.progress.stage.set("erro")
             logger.error("Falha na execução: %s", event[1])
             self.log.append("ERROR", event[2])
-            messagebox.showerror(
-                "Erro na execução",
-                f"{event[1]}\n\nO detalhamento completo está no log da aba.",
-            )
+            from core.error_help import friendly
+
+            messagebox.showerror("Erro na execução", friendly(event[1]))
+
+    # ------------------------------------------------------------------ #
+    # Resumo, histórico, perfil ativo, custo e validação
+    # ------------------------------------------------------------------ #
+    def evaluator_for(self, config: Any) -> str:
+        """Avaliador das polares desta aba (``xfoil`` por padrão)."""
+        return "xfoil"
+
+    @property
+    def attr_name(self) -> str:
+        return getattr(self, "_attr_name", "") or type(self).__name__
+
+    def _after_success(self, result: Any) -> None:
+        """Resumo em linguagem simples, histórico, calibração do custo e oferta de perfil."""
+        from core.summaries import summarize
+
+        seconds = time.perf_counter() - self._started_at
+        try:
+            text, numbers = summarize(self.attr_name, result)
+        except Exception:  # noqa: BLE001
+            text, numbers = "Concluído.", {}
+        if self._failures + len(self._failed_items):
+            from core.error_help import explain
+
+            hit = explain("XFOIL não convergiu")
+            if hit and self._failed_items:
+                text += f" {len(self._failed_items)} caso(s) do XFOIL falharam: {hit[1]}"
+        self.summary_text.set(text)
+        self.summary_report.configure(state="normal" if self._outputs.get("report") else "disabled")
+        self.summary_box.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 4))
+        hook = getattr(self.app, "on_run_finished", None)
+        if hook is not None:
+            try:
+                hook(self, result, text, numbers, seconds)
+            except Exception:  # noqa: BLE001 - registro auxiliar não pode derrubar a aba
+                logger.debug("on_run_finished", exc_info=True)
+
+    def open_help(self) -> None:
+        opener = getattr(self.app, "open_manual", None)
+        if opener is not None:
+            opener(self.attr_name)
+
+    def use_active_profile(self) -> None:
+        """Aponta a pasta e o filtro para o perfil ativo do projeto."""
+        active = getattr(self.app, "active", None)
+        path = active.dat_file() if active is not None else None
+        if path is None:
+            messagebox.showinfo("Perfil ativo", "Nenhum perfil ativo. Escolha um na barra do topo (Trocar perfil…).")
+            return
+        self.folder_var.set(str(Path(path).resolve().parent))
+        self.filter_var.set(Path(path).stem)
+
+    #: Abas cujo ``apply_to_config`` é lido a cada poucos segundos para a estimativa.
+    PREFLIGHT_APPLY = ("selection_tab", "optimization_tab", "sensitivity_tab", "mission_tab")
+
+    def preflight_text(self) -> str:
+        """Avisos dos campos e estimativa de custo para a linha acima do botão Executar."""
+        from gui.widgets import LabeledEntry
+
+        bad, out_of_range = [], 0
+        panel = getattr(self.app, "project_panel", None)
+        if panel is not None:
+            for w in panel.winfo_children():
+                for e in [w] + list(w.winfo_children()):
+                    if isinstance(e, LabeledEntry) and e.problem() and e.get(default=None) is None:
+                        bad.append(f"{e.label_text} (Início › Parâmetros do projeto): {e.problem()}")
+        stack = [self]
+        while stack:
+            w = stack.pop()
+            if isinstance(w, LabeledEntry):
+                try:
+                    visible = w.winfo_ismapped()
+                except tk.TclError:
+                    visible = False
+                msg = w.problem() if visible else ""
+                if msg and w.get(default=None) is None:
+                    bad.append(f"{w.label_text}: {msg}")
+                elif msg:
+                    out_of_range += 1
+                continue
+            stack.extend(w.winfo_children())
+        lines = []
+        if bad:
+            lines.append("⚠ Corrija antes de rodar: " + "; ".join(bad[:3]) + (" …" if len(bad) > 3 else ""))
+        if out_of_range:
+            lines.append(f"⚠ {out_of_range} campo(s) fora da faixa usual (passe o mouse no ⚠ ao lado do campo).")
+        if self.attr_name in self.PREFLIGHT_APPLY and not bad:
+            from core import cost
+
+            config = self.app.app_config.copy()
+            try:
+                self.apply_to_config(config)
+                config.validate()
+            except Exception as exc:  # noqa: BLE001
+                from core.error_help import explain
+
+                hit = explain(str(exc))
+                lines.append(f"⚠ {exc}" + (f" {hit[1]}" if hit and hit[0] != 'Algum campo tem valor inválido.'
+                                            else ""))
+                return "\n".join(lines)
+            estimator = cost.ESTIMATORS.get(self.attr_name)
+            if estimator is not None:
+                n = cost.count_profiles(self.folder_var.get(), self.profile_filter()) if self.uses_profiles else 1
+                factor = (getattr(self.app, "cost_factors", {}) or {}).get(self.attr_name)
+                est = cost.calibrated(estimator(config, n), factor)
+                self._last_estimate = est
+                lines.append("Estimativa: " + est.text())
+        return "\n".join(lines)
+
+    def refresh_preflight(self) -> None:
+        try:
+            text = self.preflight_text()
+        except Exception as exc:  # noqa: BLE001
+            text = ""
+            logger.debug("preflight: %s", exc)
+        self.preflight.set(text)
+        try:
+            self.preflight_label.configure(foreground="#B35400" if text.startswith("⚠") else "")
+        except tk.TclError:
+            pass
 
     def _finish(self) -> None:
         """Restaura os botões ao fim da execução."""

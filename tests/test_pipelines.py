@@ -37,6 +37,28 @@ class TestSelectionPipeline:
         assert len(result.winners) >= 1
         assert result.topsis.weights.sum() == pytest.approx(1.0)
 
+    def test_fases_carga_util_filtros_pareto_e_incerteza(self, context, profiles_folder):
+        from core.config import MetricSpec
+
+        t = context.config.topsis
+        t.flight_phases.enabled = True
+        t.metrics["payload_kg"] = MetricSpec(criterion="benefit", weight=1.0, enabled=True)
+        t.uncertainty.enabled = True
+        t.uncertainty.samples = 50
+        first = run_selection(context, input_folder=profiles_folder, generate_plots=False, generate_report=False)
+        cms = sorted(abs(m["CMref"]) for m in first.metrics.values())
+        t.filters.spar_x = 0.25
+        t.filters.spar_min_thickness = 0.10                  # todos passam
+        t.filters.cm_abs_max = 0.5 * (cms[-1] + cms[-2])     # o mais arqueado sai
+        result = run_selection(context, input_folder=profiles_folder, generate_plots=False)
+        assert result.phase_metrics and all(len(v) == 3 for v in result.phase_metrics.values())
+        assert all("payload_kg" in result.metrics[n] for n in result.metrics)
+        assert result.filtered and all("CMref" in m for m in result.filtered.values())
+        assert set(result.matrix.alternatives).isdisjoint(result.filtered)
+        assert result.pareto
+        rows = result.uncertainty.rows()
+        assert rows and abs(sum(r["1º lugar [%]"] for r in rows) - 100) < 1e-6
+
     def test_coefficient_files_written_with_metadata(self, context, profiles_folder):
         run_selection(context, input_folder=profiles_folder,
                       generate_plots=False, generate_report=False)
@@ -152,6 +174,27 @@ class TestOptimizationPipeline:
         assert item.n_evaluations > 0
         assert item.optimized.validate(repair=True).valid
         assert "CLmax" in item.gains
+
+    def test_robusta_multiponto_carga_util_e_fabricacao(self, small_config, tmp_path, single_profile):
+        cfg = small_config
+        cfg.optimizer.objectives = [ObjectiveTerm("payload_kg", "maximize", 0.5),
+                                    ObjectiveTerm("CL_CDref", "maximize", 0.5)]
+        cfg.optimizer.robust.enabled = True
+        cfg.optimizer.multipoint.enabled = True
+        cfg.optimizer.manufacturing.spar_x = 0.25
+        cfg.optimizer.manufacturing.spar_min_thickness = 0.10
+        context = build_context(cfg, root=tmp_path)
+        result = run_optimization(context, input_folder=single_profile,
+                                  generate_plots=False, generate_report=True)
+        item = result.results[0]
+        assert "payload_kg" in item.original_metrics
+        cases = item.case_summary["original"]
+        assert set(cases) == {"decolagem", "decolagem·rugoso", "decolagem·BF grosso",
+                              "cruzeiro", "cruzeiro·rugoso", "cruzeiro·BF grosso"}
+        assert item.best_objective <= item.initial_objective + 1e-6
+        from xfoil.shapes import thickness_at
+
+        assert thickness_at(item.optimized, 0.25) >= 0.10 - 1e-3
 
     def test_parameterization_exported(self, small_config, tmp_path, single_profile):
         context = build_context(small_config, root=tmp_path)
@@ -517,6 +560,24 @@ class TestAircraftPipeline:
             assert item.cd == pytest.approx(
                 item.cd_induced + item.cd_viscous + item.cd_parasite
             )
+
+    def test_etapas_desligadas(self, context, profiles_folder, plane):
+        a3 = context.config.performance.analysis3d
+        a3.alpha_max, a3.alpha_step, a3.n_reynolds = 8.0, 2.0, 1
+        a3.lateral_derivatives = a3.tail_wake = a3.control_analysis = False
+        context.config.performance.drag.enabled = True
+        context.config.performance.slipstream.enabled = True
+        context.config.performance.slipstream.diameter_m = 0.36
+        context.config.performance.slipstream.thrust_n = 20.0
+        result = run_aircraft(
+            context, aircraft=plane, profiles_folder=profiles_folder,
+            compute_payload=False, generate_plots=False, generate_report=False,
+        )
+        assert result.lateral is None and result.tail_wake is None and result.controls is None
+        assert result.polar.points[0].cd_parasite == pytest.approx(
+            __import__("aircraft.drag_buildup", fromlist=["x"]).parasite_buildup(
+                plane, context.config.performance.drag, a3.velocity_ms, a3.kinematic_viscosity).total)
+        assert any(s.q_ratio > 1.5 for s in result.polar.points[0].strips)
 
     def test_tables_and_report(self, context, profiles_folder, plane):
         context.config.performance.analysis3d.alpha_max = 8.0

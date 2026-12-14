@@ -87,6 +87,14 @@ class SelectionResult:
     #: Perfis que ficaram fora do ranking final por não passarem pelo
     #: pré-filtro da robustez ``(perfil, motivo)``.
     robustness_excluded: List[Tuple[str, str]] = field(default_factory=list)
+    #: Métricas de cada fase de voo, por perfil (``topsis.flight_phases``).
+    phase_metrics: Dict[str, Dict[str, Dict[str, float]]] = field(default_factory=dict)
+    #: Perfis reprovados pelos filtros práticos ``perfil -> motivo``.
+    filtered: Dict[str, str] = field(default_factory=dict)
+    #: Perfis da frente de Pareto nos critérios ativos.
+    pareto: List[str] = field(default_factory=list)
+    #: Ranking com incerteza (Monte Carlo), quando ligado.
+    uncertainty: object = None
 
     @property
     def n_analyzed(self) -> int:
@@ -162,7 +170,8 @@ def run_selection(
         )
 
     # ------------------------------------------------------------------ #
-    reporter.stage("Análise XFOIL")
+    reporter.stage("Análise XFOIL" if getattr(context.runner, "name", "") != "NeuralFoil"
+                   else "Análise NeuralFoil")
     if reporter.cancelled():
         raise PipelineCancelled("cancelado antes da análise XFOIL")
 
@@ -242,6 +251,26 @@ def run_selection(
     reporter.message(f"Métricas calculadas para {len(result.metrics)} perfil(is).")
 
     # ------------------------------------------------------------------ #
+    if config.topsis.flight_phases.enabled:
+        reporter.stage("Fases de voo (vários Reynolds)")
+        _flight_phase_metrics(context, result, airfoils)
+        if reporter.cancelled():
+            raise PipelineCancelled("cancelado nas fases de voo")
+    if _uses_metric(config, "payload_kg"):
+        reporter.stage("Carga útil por perfil")
+        from performance.payload_metric import PayloadEvaluator
+
+        evaluator = PayloadEvaluator(config.performance, workspace.root)
+        names = list(result.metrics)
+        for k, name in enumerate(names, start=1):
+            result.metrics[name]["payload_kg"] = evaluator(polars[name], result.metrics[name])
+            reporter.progress(k, len(names), name, "ok")
+        best = max(names, key=lambda n: result.metrics[n].get("payload_kg", float("-inf"))
+                   if np.isfinite(result.metrics[n].get("payload_kg", float("nan"))) else float("-inf"))
+        reporter.message(f"Carga útil calculada; maior: {best} com "
+                         f"{result.metrics[best].get('payload_kg', float('nan')):.2f} kg.")
+
+    # ------------------------------------------------------------------ #
     reporter.stage("TOPSIS")
     if reporter.cancelled():
         raise PipelineCancelled("cancelado antes do TOPSIS")
@@ -251,7 +280,28 @@ def run_selection(
         ranked_metrics = _construction_robustness(context, result)
         reporter.stage("TOPSIS")
 
+    if config.topsis.filters.active():
+        from topsis.extensions import apply_filters
+
+        kept, removed = apply_filters(result.airfoils, ranked_metrics, config.topsis.filters)
+        result.filtered = removed
+        if removed:
+            reporter.message(f"{len(removed)} perfil(is) reprovado(s) nos filtros práticos e fora da decisão: "
+                             f"{', '.join(list(removed)[:8])}{'…' if len(removed) > 8 else ''}.")
+        if not kept:
+            raise ValueError("Nenhum perfil passou nos filtros práticos (longarina, CM, bordo de fuga…).")
+        ranked_metrics = {k: ranked_metrics[k] for k in kept}
+
     matrix = build_decision_matrix(ranked_metrics, config.topsis)
+    from topsis.extensions import pareto_mask
+
+    mask = pareto_mask(matrix)
+    result.pareto = [a for a, m in zip(matrix.alternatives, mask) if m]
+    if config.topsis.pareto_only and 2 <= len(result.pareto) < len(matrix.alternatives):
+        reporter.message(f"Só a frente de Pareto entra no TOPSIS: {len(result.pareto)} de "
+                         f"{len(matrix.alternatives)} perfis.")
+        ranked_metrics = {k: ranked_metrics[k] for k in result.pareto}
+        matrix = build_decision_matrix(ranked_metrics, config.topsis)
     result.matrix = matrix
 
     weights = None
@@ -290,6 +340,19 @@ def run_selection(
     result.topsis = topsis_result
     result.winners = topsis_result.top_n(config.topsis.top_n_winners)
 
+    unc = config.topsis.uncertainty
+    if unc.enabled:
+        reporter.stage("Ranking com incerteza (Monte Carlo)")
+        from topsis.extensions import uncertain_ranking
+
+        result.uncertainty = uncertain_ranking(
+            matrix, config.topsis, topsis_result.weights, samples=unc.samples, weight_spread=unc.weight_spread,
+            metric_noise_pct=unc.metric_noise_pct, seed=unc.seed, cancelled=reporter.cancelled)
+        top = result.uncertainty.rows()[0] if result.uncertainty.rows() else None
+        if top:
+            reporter.message(f"{top['perfil']} fica em 1º em {top['1º lugar [%]']:.0f} % dos "
+                             f"{result.uncertainty.samples} sorteios.")
+
     # ------------------------------------------------------------------ #
     if config.topsis.weight_sensitivity.enabled:
         reporter.stage("Sensibilidade do ranking aos pesos")
@@ -324,6 +387,14 @@ def run_selection(
     }
     if result.weight_sensitivity:
         extra_sheets["robustez_pesos"] = result.weight_sensitivity.table()
+    if result.uncertainty is not None:
+        extra_sheets["ranking_incerteza"] = result.uncertainty.rows()
+    if result.filtered:
+        extra_sheets["filtrados"] = [{"perfil": k, "motivo": v} for k, v in result.filtered.items()]
+    if result.phase_metrics:
+        extra_sheets["fases_de_voo"] = [
+            {"perfil": n, "fase": ph, **{k: v for k, v in m.items() if isinstance(v, (int, float))}}
+            for n, phases in result.phase_metrics.items() for ph, m in phases.items()]
 
     result.outputs["ranking"] = save_table(
         ranking_rows, workspace.rankings, "ranking", extra_sheets=extra_sheets
@@ -388,6 +459,50 @@ def run_selection(
         f"vencedor = {result.winners[0] if result.winners else 'n/d'}."
     )
     return result
+
+
+def _uses_metric(config: AppConfig, name: str) -> bool:
+    spec = config.topsis.metrics.get(name)
+    return bool(spec is not None and spec.enabled and spec.weight > 0)
+
+
+def _flight_phase_metrics(context: RunContext, result: SelectionResult, airfoils) -> None:
+    """Roda o XFOIL em cada fase de voo e troca as métricas pela média ponderada."""
+    import copy as _copy
+
+    from core.config import FlightPhase
+    from topsis.extensions import weighted_phase_metrics
+
+    config = context.config
+    reporter = context.reporter
+    phases = [p if isinstance(p, FlightPhase) else FlightPhase(**p) for p in config.topsis.flight_phases.phases]
+    names = [a for a in airfoils if a.name in result.metrics]
+    per: Dict[str, Dict[str, Dict[str, float]]] = {a.name: {} for a in names}
+    for ph in phases:
+        cfg = _copy.deepcopy(config.xfoil)
+        cfg.reynolds = float(ph.reynolds)
+        requests = [AnalysisRequest(airfoil=a, xfoil=cfg, analysis=config.analysis, tag=f"fase_{ph.name}")
+                    for a in names]
+        reporter.message(f"Fase '{ph.name}': Re = {ph.reynolds:,.0f}, peso {ph.weight:g}.".replace(",", "."))
+        polars = context.runner.run_batch(requests, n_workers=config.runtime.resolved_workers(),
+                                          progress=reporter.progress)
+        for name, pol in dict(polars).items():
+            if pol.status == "failed":
+                continue
+            try:
+                per[name][ph.name] = compute_metrics(pol, config.analysis)
+            except ValueError:
+                continue
+        if reporter.cancelled():
+            return
+    weights = {ph.name: float(ph.weight) for ph in phases}
+    for name, by_phase in per.items():
+        if by_phase:
+            result.phase_metrics[name] = by_phase
+            result.metrics[name] = weighted_phase_metrics(by_phase, weights)
+        else:
+            result.failures.append((name, "nenhuma fase de voo convergiu"))
+            result.metrics.pop(name, None)
 
 
 def _uses_robustness(config: AppConfig) -> bool:
@@ -577,7 +692,7 @@ def build_selection_report(context: RunContext, result: SelectionResult) -> Path
     )
 
     report.heading("1. Parâmetros da análise")
-    report.key_values(config_summary(config))
+    report.key_values(config_summary(config, str(getattr(context.runner, 'executable', 'XFOIL'))))
     report.paragraph(
         "<strong>Justificativa dos pesos iniciais:</strong> "
         + preset_rationale(config.topsis.configuration)
@@ -664,6 +779,42 @@ def build_selection_report(context: RunContext, result: SelectionResult) -> Path
             items = "".join(f"<li><code>{n}</code>: {why}</li>" for n, why in result.robustness_excluded[:60])
             report.note(f"<strong>Fora do ranking final ({len(result.robustness_excluded)}):</strong>"
                         f"<ul>{items}</ul>", kind="note")
+
+    if result.uncertainty is not None:
+        report.heading("2.2. Ranking com incerteza")
+        unc = config.topsis.uncertainty
+        report.paragraph(
+            f"{result.uncertainty.samples} sorteios: pesos com dispersão log-normal de "
+            f"{100 * unc.weight_spread:.0f} % em torno dos do especialista e ruído de {unc.metric_noise_pct:g} % "
+            "nas métricas (incerteza típica do XFOIL). A tabela mostra com que frequência cada perfil "
+            "ficou em 1º e entre os três primeiros: um vencedor que só ganha numa fração pequena dos "
+            "sorteios não é uma escolha robusta.")
+        report.table(result.uncertainty.rows()[:20], highlight_first=True)
+        img = plots_dir / "ranking_incerteza.png"
+        try:
+            from topsis.extensions import uncertainty_figure
+
+            img.parent.mkdir(parents=True, exist_ok=True)
+            if uncertainty_figure(result.uncertainty, img):
+                report.image(img, "Probabilidade de cada posição")
+        except Exception:  # noqa: BLE001
+            pass
+    if result.pareto:
+        report.heading("2.3. Frente de Pareto")
+        report.paragraph(
+            f"{len(result.pareto)} perfil(is) não dominado(s) nos critérios ativos (nenhum outro é melhor ou "
+            "igual em todos e melhor em pelo menos um): "
+            + ", ".join(f"<code>{n}</code>" for n in result.pareto[:40])
+            + (" — só eles entraram no TOPSIS." if config.topsis.pareto_only else "."))
+    if result.filtered:
+        report.heading("2.4. Reprovados nos filtros práticos")
+        report.table([{"perfil": k, "motivo": v} for k, v in result.filtered.items()])
+    if result.phase_metrics:
+        report.heading("2.5. Fases de voo")
+        report.paragraph("Métricas usadas no TOPSIS = média ponderada das fases: " + ", ".join(
+            f"{getattr(p, 'name', p.get('name') if isinstance(p, dict) else p)} "
+            f"(Re {getattr(p, 'reynolds', 0):,.0f}, peso {getattr(p, 'weight', 0):g})".replace(",", ".")
+            for p in config.topsis.flight_phases.phases) + ".")
 
     report.heading("3. Pesos e critérios")
     if topsis:

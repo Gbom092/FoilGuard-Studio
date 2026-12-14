@@ -129,6 +129,8 @@ class DecisionMatrix:
 #: Métricas que não saem da polar e são calculadas por outro módulo durante a
 #: seleção, só quando habilitadas no TOPSIS.
 DERIVED_METRICS: Dict[str, str] = {
+    "payload_kg": "Carga útil máxima [kg] na decolagem com a asa e a missão de Missão › Carga útil "
+                  "(asa finita, propulsão, pista); a calcular por perfil",
     "robustness": "Robustez construtiva 1/(1+S) sob defeitos simulados (módulo 3); "
                   "roda o XFOIL nos perfis com defeitos",
 }

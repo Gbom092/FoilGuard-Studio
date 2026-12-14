@@ -342,6 +342,18 @@ class SensitivityTab(BaseTab):
                        "construction.monte_carlo.distributions no arquivo de configuração.",
                   foreground="#666666", font=("", 8), wraplength=520, justify="left").grid(
             row=4, column=0, columnspan=2, sticky="w", padx=6)
+        self.alpha_bands = LabeledEntry(rel_box, "Faixas de α da transição da rugosidade", 3, "int", width=6,
+                                        tooltip="A transição causada pela rugosidade é recalculada com a camada "
+                                                "limite de cada faixa (1 = uma só, no meio da referência). Cada "
+                                                "faixa a mais é uma polar a mais por caso com rugosidade.")
+        self.alpha_bands.grid(row=5, column=0, columnspan=2, sticky="w")
+        self.retry_on = tk.BooleanVar(value=True)
+        ttk.Checkbutton(rel_box, text="Refazer casos sem convergir (passo de α menor, mais iterações)",
+                        variable=self.retry_on).grid(row=6, column=0, columnspan=2, sticky="w", **PADDING)
+        self.bootstrap = LabeledEntry(rel_box, "Reamostragens do bootstrap (IC 95 %; 0 = desliga)", 300, "int",
+                                      width=6, tooltip="Intervalo de confiança da aprovação do lote e dos "
+                                                       "índices de Sobol.")
+        self.bootstrap.grid(row=7, column=0, columnspan=2, sticky="w")
         rel_box.columnconfigure(0, weight=1)
 
         # --- índice de sensibilidade ------------------------------------------- #
@@ -455,6 +467,9 @@ class SensitivityTab(BaseTab):
         self.rek_crit.set(construction.roughness.critical_reynolds)
         self.payload_on.set(construction.payload_metric)
         self.noise_on.set(construction.noise_check)
+        self.alpha_bands.set(getattr(construction.roughness, "alpha_bands", 3))
+        self.retry_on.set(getattr(construction, "retry_failed", True))
+        self.bootstrap.set(getattr(construction, "bootstrap", 300))
         self.extra_re.set(", ".join(f"{r:g}" for r in construction.extra_reynolds))
         self.mc_enabled.set(construction.monte_carlo.enabled)
         self.mc_n.set(construction.monte_carlo.n_realizations)
@@ -548,6 +563,9 @@ class SensitivityTab(BaseTab):
             construction.roughness.critical_reynolds)
         construction.payload_metric = bool(self.payload_on.get())
         construction.noise_check = bool(self.noise_on.get())
+        construction.roughness.alpha_bands = max(1, self.alpha_bands.get(3))
+        construction.retry_failed = bool(self.retry_on.get())
+        construction.bootstrap = max(0, self.bootstrap.get(300))
         construction.extra_reynolds = [r for r in _parse_list(self.extra_re.get(), []) if r > 0]
         construction.monte_carlo.lot_samples = max(
             0, self.mc_lot.get(construction.monte_carlo.lot_samples)

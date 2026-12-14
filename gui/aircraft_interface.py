@@ -72,7 +72,11 @@ class AircraftTab(BaseTab):
                        command=lambda: self.app.goto("geometry_page")).pack(side="right")
         from gui.aircraft_info import LinkedAnalysesBox
 
-        LinkedAnalysesBox(parent, self.app).pack(fill="x", padx=6, pady=6)
+        self.lateral_on = tk.BooleanVar(value=True)
+        self.tail_wake_on = tk.BooleanVar(value=True)
+        self.controls_on = tk.BooleanVar(value=True)
+        self.crosswind_on = tk.BooleanVar(value=True)
+        LinkedAnalysesBox(parent, self.app, self).pack(fill="x", padx=6, pady=6)
         self._build_analysis_box(parent)
         self._build_structure_box(self.structure_parent or parent)
         self._build_takeoff_box(self.takeoff_parent or parent)
@@ -1298,6 +1302,11 @@ class AircraftTab(BaseTab):
         self.battery_resistance.set(propulsion.battery.internal_resistance_ohm)
 
         self.plane_file.set(config.performance.aircraft_file)
+        a3 = config.performance.analysis3d
+        self.lateral_on.set(bool(getattr(a3, "lateral_derivatives", True)))
+        self.tail_wake_on.set(bool(getattr(a3, "tail_wake", True)))
+        self.controls_on.set(bool(getattr(a3, "control_analysis", True)))
+        self.crosswind_on.set(bool(getattr(a3, "crosswind_check", True)))
         self.velocity.set(settings.velocity_ms)
         self.n_reynolds.set(settings.n_reynolds)
         self.alpha3d_min.set(settings.alpha_min)
@@ -1394,6 +1403,19 @@ class AircraftTab(BaseTab):
         structure.use_estimated_mass = bool(self.use_estimated_mass.get())
 
         config.performance.aircraft_file = self.plane_file.get().strip()
+        settings.lateral_derivatives = bool(self.lateral_on.get())
+        settings.tail_wake = bool(self.tail_wake_on.get())
+        settings.control_analysis = bool(self.controls_on.get())
+        settings.crosswind_check = bool(self.crosswind_on.get())
+        # Esteira da hélice e build-up de arrasto moram nas próprias subabas,
+        # mas entram nesta análise: os campos delas vão junto.
+        for name in ("slipstream_tab", "drag_tab"):
+            other = getattr(self.app, name, None)
+            if other is not None:
+                try:
+                    other.apply_to_config(config)
+                except Exception:  # noqa: BLE001 - campo inválido lá não trava esta análise
+                    logger.warning("Configuração de '%s' ignorada.", name)
         settings.velocity_ms = self.velocity.get(settings.velocity_ms)
         settings.n_reynolds = max(1, self.n_reynolds.get(settings.n_reynolds))
         settings.alpha_min = self.alpha3d_min.get(settings.alpha_min)

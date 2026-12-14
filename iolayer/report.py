@@ -317,9 +317,11 @@ def _fmt(value: Any) -> str:
     return html.escape(str(value))
 
 
-def config_summary(config: AppConfig) -> Dict[str, Any]:
+def config_summary(config: AppConfig, evaluator: str = "") -> Dict[str, Any]:
     """Resumo dos parâmetros de análise, para a abertura do relatório."""
+    head: Dict[str, Any] = {"Avaliador das polares": evaluator} if evaluator else {}
     return {
+        **head,
         "Reynolds": config.xfoil.reynolds,
         "Mach": config.xfoil.mach,
         "Ncrit": config.xfoil.ncrit,

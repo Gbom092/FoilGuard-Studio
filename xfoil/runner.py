@@ -732,6 +732,50 @@ class XfoilRunner:
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 
+    def cp_distribution(self, airfoil, xfoil_cfg: XfoilConfig, alpha: float,
+                        iterations: int = 300) -> Optional[Dict[str, np.ndarray]]:
+        """Distribuição de Cp num ângulo (comando ``CPWR``), viscosa.
+
+        Returns:
+            ``{"x", "y", "cp"}`` na ordem dos painéis do XFOIL, ou ``None``.
+        """
+        workdir = Path(tempfile.mkdtemp(prefix="xfoil_cp_"))
+        try:
+            airfoil.to_dat(workdir / "airfoil.dat", header=airfoil.name[:60])
+            lines = build_geometry_setup(xfoil_cfg, "airfoil.dat")
+            lines.append("OPER")
+            lines += build_solver_setup(xfoil_cfg, xfoil_cfg.xtr_top, xfoil_cfg.xtr_bottom)
+            lines += [f"VISC {xfoil_cfg.reynolds:.1f}", f"MACH {xfoil_cfg.mach:.4f}",
+                      f"ITER {int(iterations)}"]
+            steps = np.arange(0.0, float(alpha), 1.0 if alpha >= 0 else -1.0).tolist() + [float(alpha)]
+            lines += [f"ALFA {a:.3f}" for a in steps]
+            lines += ["CPWR cp.txt", "", "QUIT"]
+            out, _ = self._run_process("\n".join(lines) + "\n", workdir)
+            path = workdir / "cp.txt"
+            if not path.is_file() or "Convergence failed" in out.split("a = ")[-1]:
+                return None
+            rows = []
+            for line in path.read_text(errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) < 2 or parts[0].startswith("#"):
+                    continue
+                try:
+                    vals = [float(v) for v in parts[:3]]
+                except ValueError:
+                    continue
+                rows.append(vals if len(vals) == 3 else [vals[0], float("nan"), vals[1]])
+            if len(rows) < 20:
+                return None
+            arr = np.array(rows)
+            return {"x": arr[:, 0], "y": arr[:, 1], "cp": arr[:, 2]}
+        except XfoilCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("CPWR falhou: %s", exc)
+            return None
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
     # ------------------------------------------------------------------ #
     def _execute_once(
         self, request: AnalysisRequest, iterations: int, attempt: int

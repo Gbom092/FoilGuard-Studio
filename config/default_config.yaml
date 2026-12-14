@@ -78,6 +78,30 @@ topsis:
   # perfil; só os robustness_top_k primeiros de um TOPSIS preliminar sem ela
   # são analisados e entram no ranking final (0 = todos).
   robustness_top_k: 15
+  # Fases de voo: métricas = média ponderada em vários Reynolds (custo: uma polar por fase)
+  flight_phases:
+    enabled: false
+    phases:
+      - {name: decolagem, reynolds: 200000.0, weight: 0.4}
+      - {name: subida, reynolds: 300000.0, weight: 0.2}
+      - {name: cruzeiro, reynolds: 400000.0, weight: 0.4}
+  # Ranking com incerteza (Monte Carlo nos pesos e nas métricas)
+  uncertainty:
+    enabled: false
+    samples: 400
+    weight_spread: 0.25        # dispersão log-normal dos pesos
+    metric_noise_pct: 3.0      # ruído relativo das métricas [%]
+    seed: 7
+  # Filtros práticos (0/false = desligado); quem reprova sai do TOPSIS
+  filters:
+    spar_x: 0.0
+    spar_min_thickness: 0.0    # fração da corda
+    cm_abs_max: 0.0
+    min_te_thickness: 0.0
+    no_reflex: false
+    max_curvature: 0.0
+  pareto_only: false           # só a frente de Pareto entra no TOPSIS
+  evaluator: xfoil             # xfoil | neuralfoil (rede treinada sobre o XFOIL, ~10 ms por polar)
 
   # Critérios: benefit | cost | target | min_bound | max_bound
   metrics:
@@ -173,6 +197,28 @@ optimizer:
 
   # Coerência de forma: impede que a otimização mude a família do perfil
   # (por exemplo, removendo o reflex de um perfil de asa voadora).
+  # Avaliador dos candidatos: xfoil | neuralfoil (avaliador único, sem XFOIL)
+  evaluator: xfoil
+  # Otimização robusta: julga o candidato também com defeitos de fabricação
+  robust:
+    enabled: false
+    rough_xtr: 0.05            # caso rugoso: transição forçada [x/c]; 0 = sem
+    te_thickness: 0.004        # caso de bordo de fuga grosso [fração da corda]; 0 = sem
+    mode: pior                 # pior | media
+    weight: 0.5                # peso dos defeitos no modo média
+  # Vários pontos de projeto: J = média ponderada dos pontos
+  multipoint:
+    enabled: false
+    points:
+      - {name: decolagem, reynolds: 200000.0, weight: 0.5}
+      - {name: cruzeiro, reynolds: 400000.0, weight: 0.5}
+  # Restrições de fabricação (0/false = desligada)
+  manufacturing:
+    spar_x: 0.0
+    spar_min_thickness: 0.0
+    max_curvature: 0.0
+    no_reflex: false
+    min_te_thickness: 0.0
   shape_coherence:
     enabled: true
     camber_station: 0.028
@@ -238,6 +284,7 @@ construction:
     # camada limite do XFOIL; empirical: modelo exponencial (transition_sensitivity).
     transition_model: critical
     critical_reynolds: 600.0
+    alpha_bands: 3              # faixas de α em que a transição da rugosidade é recalculada
 
   waviness:
     enabled: true
@@ -345,6 +392,8 @@ construction:
   # extras (ex.: [150000] para a decolagem).
   payload_metric: true
   noise_check: true
+  retry_failed: true           # refaz casos sem convergir (passo menor, mais iterações)
+  bootstrap: 300               # reamostragens do IC 95 % (lote e Sobol); 0 desliga
   extra_reynolds: []
   yield_loss_percent: 5.0
   requirements: {}
@@ -462,6 +511,11 @@ performance:
     camber_correction: true
     nonlinear_lift: true        # cl de cada faixa limitado pela polar viscosa (estol se espalhando)
     post_stall: viterna         # viterna | patamar (pós-estol das seções)
+    # Etapas da análise completa (Polar e estabilidade › Calculado junto)
+    lateral_derivatives: true   # derivadas látero-direcionais e varredura em β
+    tail_wake: true             # esteira da asa no profundor
+    control_analysis: true      # autoridade e trimagem dos comandos
+    crosswind_check: true       # vento de través (se o vento > 0)
     # Comando que equilibra a aeronave em cada ângulo da polar. "auto" escolhe
     # o de maior momento de arfagem, um nome escolhe aquele comando, e vazio
     # deixa os comandos neutros. Ligado, cada ponto da polar passa a ser de voo
@@ -750,3 +804,26 @@ runtime:
   quarantine_failed: true
   quarantine_dirname: _com_erro
   duplicates_dirname: _duplicados
+
+# Projeto: nome e perfil ativo (NACA de 4 dígitos ou caminho de um .dat).
+# O assistente (Arquivo > Novo projeto) e a barra do topo preenchem estes campos.
+project:
+  name: ''
+  active_airfoil: ''
+  active_source: ''
+  preset: ''
+  notes: ''
+
+# Avaliador NeuralFoil (quando topsis.evaluator ou optimizer.evaluator = neuralfoil).
+neuralfoil:
+  model_size: xlarge          # xxsmall … xxxlarge; maior = erra menos, um pouco mais lento
+
+# Figuras gravadas em arquivo: padrão de relatório (largura, fonte, notação, PDF vetorial).
+figures:
+  report_style: false
+  width_cm: 15.0
+  font_family: serif
+  font_size: 10.0
+  formats: [png, pdf]
+  dpi: 300
+  math_labels: true

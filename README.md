@@ -74,6 +74,7 @@ Sete módulos que compartilham a mesma camada de análise:
 8. [Análise de sensibilidade dos pesos](#8-análise-de-sensibilidade-dos-pesos)
 9. [Módulo 2 — Otimização](#9-módulo-2--otimização)
 10. [Módulo 3 — Sensibilidade construtiva](#10-módulo-3--sensibilidade-construtiva)
+    - [10A. Ferramentas 2D: editor, flape, nervuras e túnel](#10a-ferramentas-2d-editor-flape-nervuras-e-túnel)
 11. [Módulo 4 — Desempenho de missão](#11-módulo-4--desempenho-de-missão)
 12. [Módulo 5 — Aeronave completa](#12-módulo-5--aeronave-completa)
 13. [Interpretação dos resultados](#13-interpretação-dos-resultados)
@@ -309,7 +310,7 @@ mais, por área:
 | grupo | subabas |
 |---|---|
 | **Início** | mapa clicável das etapas com o que já foi calculado na sessão, **parâmetros do projeto** (XFOIL, faixa de α das polares 2D, execução) e primeiros passos |
-| **1 · Perfil (2D)** | Seleção (TOPSIS) · Otimização · Sensibilidade construtiva · Escoamento 2D |
+| **1 · Perfil (2D)** | Seleção (TOPSIS) · Otimização · Editor de perfil · Flape · Sensibilidade construtiva · Túnel × XFOIL · Escoamento 2D |
 | **2 · Pré-dimensionamento** | Pré-dimensionamento (usa o perfil escolhido na seleção) |
 | **3 · Aeronave (3D)** | **Geometria** · **Aerodinâmica** (Polar e estabilidade, Polar de arrasto, Estol, Hélice (esteira), Winglet / endplate) · **Estabilidade** (Estabilidade estática, Esteira × profundor, Estabilidade dinâmica) · **Controle** (Autoridade de controle, Charneira e servos) · **Desempenho** (Desempenho em voo) · **Cargas** (Peso e balanceamento, Diagrama V-n) · **Estruturas** (Estrutura) |
 | **4 · Missão** | Decolagem · Carga útil |
@@ -322,8 +323,106 @@ mais, por área:
   Esteira × profundor, Winglet e Missão usam todas a mesma.
 - **Estrutura** e **Decolagem** guardam os parâmetros que entram na análise
   completa da aeronave; têm um botão para rodá-la e mostram o resultado.
-- A barra acima das abas mostra sempre a aeronave, a pasta de perfis 3D e o
-  perfil escolhido na seleção.
+- A barra acima das abas mostra o projeto, o **perfil ativo**, o Reynolds e a
+  qualidade das análises, além da aeronave e da pasta de perfis 3D.
+
+### Projeto, perfil ativo e ajuda na tela
+
+**Projetos.** Um projeto é o próprio arquivo de configuração (YAML) com o
+bloco `project` (nome, perfil ativo e de onde ele veio). *Arquivo → Novo
+projeto* (`Ctrl+N`) abre um assistente de cinco perguntas: nome, missão,
+faixa de Reynolds do voo (com uma calculadora `Re = V·c/ν`), pista e
+rápido/equilibrado/preciso. Ele aplica a missão, põe o Reynolds do XFOIL na
+média geométrica da faixa, monta as fases de voo e os pontos do multiponto
+com as pontas da faixa e escolhe a qualidade. *Abrir* (`Ctrl+O`), *Salvar*
+(`Ctrl+S`), *Salvar como* (`Ctrl+Shift+S`) e *Projetos recentes* ficam no
+menu Arquivo. Configurações antigas abrem como projeto sem nome.
+
+**Qualidade das análises** (*Arquivo → Qualidade* ou o quadro Projeto do
+Início) mexe só no custo, nunca nos critérios:
+
+| campo | Rápido | Equilibrado | Preciso |
+|---|---|---|---|
+| painéis do XFOIL | 160 | 220 | 300 |
+| passo de α 2D [°] | 0,5 | 0,25 | 0,25 |
+| população × gerações da otimização | 4 × 30 | 6 × 60 | 10 × 100 |
+| realizações / lote de Monte Carlo | 5 / 15 | 10 / 30 | 20 / 60 |
+| bootstrap / sorteios do ranking com incerteza | 100 / 200 | 300 / 400 | 1000 / 1000 |
+| passo de α 3D [°] | 2 | 1 | 0,5 |
+
+**Perfil ativo.** Um só para o programa inteiro, mostrado na barra do topo.
+*Trocar perfil…* aceita um NACA de 4 dígitos, um `.dat` ou um perfil da
+última seleção; *Ver no editor* abre o Editor com ele. O Editor, o Flape, o
+Túnel × XFOIL, o Escoamento 2D e o CFD já abrem com o perfil ativo, e as abas
+que leem pasta têm o botão *Só o perfil ativo* (aponta a pasta e o filtro para
+ele). Quando a seleção, a otimização ou o editor produzem um perfil novo, uma
+faixa azul pergunta se ele vira o ativo; nada troca sozinho. Numa otimização
+com vários perfis, a faixa traz a lista dos que melhoraram, na ordem do ranking
+final e com os ganhos principais (ex.: "1º NACA4412_optimized: CLmax +6,1 %,
+L/D +2,3 %"); quem não melhorou fica de fora. Depois de uma
+troca, as etapas que dependem do perfil aparecem como "⚠ desatualizado" no
+Início, e o quadro Projeto sugere o próximo passo do caminho principal.
+
+**Modo básico e avançado.** No modo básico (padrão) as caixas de ajuste fino
+ficam ocultas: método de decisão, fases/filtros/incerteza e sensibilidade dos
+pesos na Seleção; algoritmo, restrições geométricas, robustez e parada na
+Otimização; Monte Carlo, mapa, confiabilidade e índice na Sensibilidade; e as
+caixas equivalentes no CFD, no Escoamento 2D e no Estol. Os valores delas
+continuam valendo. *Exibir → Modo avançado* (`Ctrl+M`), ou um clique na linha
+"▸ N caixas ocultas", mostra tudo.
+
+**Dicas e validação na hora.** Passar o mouse sobre um campo mostra o que ele
+faz, o efeito de subir ou descer e a faixa usual. Um texto que não é número, ou
+um valor fora da faixa usual, ganha um ⚠ ao lado (a dica diz o motivo). Valor
+fora da faixa não impede a execução; texto inválido aparece em laranja acima do
+botão Executar. Os campos aceitam vírgula ou ponto decimal.
+
+**Estimativa de custo.** Seleção, Otimização, Sensibilidade e Carga útil
+mostram acima do botão Executar quantas polares e quanto tempo a execução deve
+levar com os campos atuais (fases de voo, robustez, multiponto e Monte Carlo
+multiplicam). Depois de cada execução a razão real/estimado é guardada por aba
+e corrige as próximas estimativas naquele computador. Na otimização o número é
+um teto: a busca costuma parar antes por falta de melhoria.
+
+**Resumo, histórico e comparação.** Ao terminar, o quadro *Resumo* diz o
+resultado em uma ou duas frases (vencedor, distância para o 2º, chance de ser
+1º com incerteza, estabilidade quanto aos pesos, ganhos da otimização (uma
+linha por perfil, na ordem do ranking, quando há vários), defeito
+que mais pesa, carga útil e quem a limita), com *Abrir relatório* e *Abrir
+pasta*. Cada execução bem-sucedida vai para `outputs/historico/` (resumo,
+números-chave e a configuração usada). *Ferramentas → Histórico*
+(`Ctrl+Shift+H`) lista as execuções, compara duas lado a lado (resultados e
+o que mudou na configuração) e restaura a configuração de uma delas.
+
+**Erros traduzidos.** As mensagens de erro dizem o que aconteceu e o que fazer
+(XFOIL não convergiu, executável não encontrado, tempo esgotado, arquivo
+aberto no Excel…); a mensagem técnica vem no fim e no log da aba.
+
+**Ambiente.** Na primeira abertura, e em *Ferramentas → Verificar ambiente*,
+uma tabela mostra XFOIL, pacotes Python e OpenFOAM, o que cada falta impede e
+como resolver.
+
+**Manual na tela.** O botão `?` de cada aba e `F1` abrem este manual no
+navegador, já na seção da aba atual (o README é convertido para
+`outputs/manual/manual.html`, sem internet).
+
+**Atalhos.**
+
+| tecla | ação |
+|---|---|
+| `Ctrl+R` ou `F5` | roda a aba atual |
+| `Esc` | cancela a execução da aba atual |
+| `Ctrl+N` / `Ctrl+O` / `Ctrl+S` | novo / abrir / salvar projeto |
+| `Ctrl+Shift+H` | histórico de execuções |
+| `Ctrl+Shift+E` | relatório consolidado do projeto (LaTeX) |
+| `Ctrl+M` | modo básico / avançado |
+| `Ctrl+D` | modo noturno |
+| `F1` | manual da aba atual |
+| `Alt+0` … `Alt+5` | Início e grupos 1 a 5 |
+
+O programa lembra o tamanho da janela, a última aba aberta, as últimas pastas
+usadas, o modo básico/avançado e os projetos recentes
+(`~/.foilguard_studio.json`).
 
 **Modo noturno.** Menu *Exibir → Modo noturno* (ou `Ctrl+D`) troca a interface
 inteira para cores escuras, inclusive os gráficos na tela e as janelas que
@@ -547,6 +646,64 @@ critérios configuráveis.
 A curva de CL é suavizada por média móvel de fase zero antes da detecção. Se o
 estol não ocorre dentro da faixa analisada, o valor é marcado como `truncated`
 e deve ser lido como um **limite inferior**.
+
+### Avaliador: XFOIL ou NeuralFoil
+
+A caixa **Avaliador aerodinâmico** (Seleção e Otimização) escolhe quem calcula
+as polares:
+
+- **XFOIL** (padrão): a referência do programa.
+- **NeuralFoil**: rede neural treinada sobre milhões de execuções do XFOIL
+  (`pip install neuralfoil`). Uma polar inteira sai em ~10 ms, contra segundos
+  do XFOIL, e o XFOIL nem precisa estar instalado. O erro típico é de poucos %
+  em CL e CD dentro da faixa de treino; perto do estol a rede tem menos certeza,
+  então CLmax e α de estol são os números mais incertos. Cada polar guarda a
+  `analysis_confidence` da rede (mínima e média na faixa de referência); se a
+  média na faixa de referência fica abaixo de 0,5 (geometria que a rede não
+  conhece), a polar vem marcada como parcial, com aviso. A transição forçada
+  (rugosidade) é repassada à rede; Mach não (modelo incompressível). O tamanho
+  da rede vai de `xxsmall` a `xxxlarge` (`xlarge` é o padrão).
+
+Na **Seleção**, o NeuralFoil serve para triar centenas de perfis em segundos;
+para a decisão final, rode o topo do ranking no XFOIL. Na **Otimização**, ele
+vira o **avaliador único**: todos os candidatos, os casos robustos e
+multiponto e as métricas do perfil final vêm da rede, sem XFOIL em nenhum
+momento (o pré-filtro, que também é a rede, é desligado). Com cada avaliação
+em milissegundos dá para usar população e gerações bem maiores; o ótimo
+encontrado é o ótimo da rede, então confira o perfil final no XFOIL antes de
+construir. O avaliador usado aparece no topo dos relatórios
+("Avaliador das polares") e na estimativa de custo.
+
+```yaml
+topsis:
+  evaluator: neuralfoil      # xfoil | neuralfoil
+optimizer:
+  evaluator: neuralfoil      # avaliador único
+neuralfoil:
+  model_size: xlarge
+```
+
+### Decisão: carga útil, fases de voo, filtros, Pareto e incerteza
+
+Caixa **"Decisão: fases de voo, filtros, Pareto e incerteza"** na aba Seleção
+(`topsis/extensions.py`). Tudo é opcional e desligado por padrão.
+
+- **Carga útil (`payload_kg`)**: critério que pode ser marcado como qualquer
+  outra métrica. Roda a missão (Missão › Carga útil) com a polar de cada perfil
+  e devolve a carga útil em kg. Custa uma simulação de missão por perfil.
+- **Fases de voo**: cada métrica vira a média ponderada das polares em vários
+  Reynolds, por exemplo `decolagem 2e5 0.4; subida 3e5 0.2; cruzeiro 4e5 0.4`.
+  Uma polar a mais por fase e por perfil.
+- **Filtros práticos**: espessura mínima na longarina, |CMref| máximo, BF
+  mínimo, sem reflex, curvatura máxima. Quem reprova sai do TOPSIS e aparece na
+  aba `filtrados` do XLSX com o motivo.
+- **Pareto**: marca os perfis não dominados; com `pareto_only` só eles entram
+  no TOPSIS.
+- **Ranking com incerteza**: Monte Carlo sobre os pesos (log-normal) e sobre as
+  métricas (ruído relativo). Saem a probabilidade de cada perfil ficar em 1º, o
+  rank médio e o intervalo de 90 % (aba `ranking_incerteza` e
+  `outputs/plots/selection/ranking_incerteza.png`). Se dois perfis dividem a
+  probabilidade de 1º lugar, a escolha entre eles não é decidida pelos números.
 
 ### Saídas
 
@@ -850,6 +1007,25 @@ B = β · Σ [max(0, −u_k − θ)]²
 
 Somado às restrições explícitas (`CM ≥ …`, `CD ≤ …`, `α_estol ≥ …`) e às
 geométricas, isso mantém as soluções **aerodinamicamente equilibradas**.
+
+### Robustez, pontos de projeto e fabricação
+
+Caixa **"Robustez, pontos de projeto e fabricação"** na aba Otimização.
+
+- **Otimização robusta**: cada candidato também é avaliado com defeitos de
+  fabricação, transição forçada (rugosidade, `rough_xtr`) e bordo de fuga
+  grosso (`te_thickness`). Modo `pior`: vale o pior caso. Modo `media`:
+  `J = (1 − w)·limpo + w·média(defeitos)`. Cada caso extra é uma polar a mais
+  por candidato.
+- **Multiponto**: vários Reynolds com peso, por exemplo decolagem e cruzeiro.
+  O objetivo é a soma ponderada dos pontos, cada um normalizado pelo perfil
+  original no mesmo ponto.
+- **Carga útil como objetivo**: `payload_kg` (maximizar) usa a missão.
+- **Restrições de fabricação**: espessura na longarina, curvatura máxima,
+  sem reflex, BF mínimo. Violação vira penalidade na fase de geometria, antes
+  de gastar XFOIL.
+
+O relatório traz a tabela por caso (`caso, métrica, original, otimizado`).
 
 ### Restrições
 
@@ -1272,6 +1448,19 @@ problema e qual a chance de falha. Todos ficam em
   combinado, com a transição da rugosidade recalculada também. A página
   "Outros Reynolds" mostra o efeito de cada defeito em cada Reynolds.
 
+### Transição por faixa de α, casos refeitos e intervalos de confiança
+
+- **Transição por faixa de α** (`roughness.alpha_bands`): com o modelo de
+  Reynolds crítico, a posição de transição da rugosidade é recalculada em cada
+  faixa de α a partir da camada-limite daquela faixa, e as polares são
+  costuradas. Antes era uma posição única para a polar inteira.
+- **Casos refeitos** (`retry_failed`): casos sem convergir são refeitos com
+  passo de α pela metade, varredura nos dois sentidos e 1,5× iterações. O
+  relatório lista os que foram refeitos.
+- **Bootstrap** (`bootstrap`): IC 95 % do rendimento do lote (coluna
+  "IC 95 %") e dos índices de Sobol (coluna "ST IC95"). Um ST cujo intervalo
+  cruza o de outro parâmetro não define qual pesa mais. 0 desliga.
+
 ### Relatório em PDF
 
 Além do `relatorio_sensibilidade.html`, a análise grava
@@ -1297,6 +1486,47 @@ menos de `tolerance_stall_deg` (padrão 1°) e tira menos de `tolerance_clmax`
 Em Sensibilidade construtiva, o botão **Gráficos do perfil selecionado** (ou um clique duplo no
 ranking) abre os gráficos e a tabela de tolerâncias numa janela
 interativa, com zoom.
+
+---
+
+## 10A. Ferramentas 2D: editor, flape, nervuras e túnel
+
+Abas do grupo **1 · Perfil (2D)**. O perfil de entrada pode ser um NACA de 4
+dígitos, um `.dat` ou o vencedor da última seleção.
+
+### Editor de perfil (`xfoil/shapes.py`)
+
+Decompõe o perfil em espessura e arqueamento numa malha cosseno e recompõe
+após as edições: mistura com outro perfil, espessura máxima, arqueamento
+máximo, fator do raio do BA, espessura do BF e flape. Mostra a geometria e as
+distribuições de espessura e arqueamento antes e depois. **Enviar para a
+seleção** grava o `.dat` em `inputs/profiles_selection`.
+
+**Nervuras em DXF** (`construction/ribs.py`): cordas em mm como lista
+(`300 280 250`) ou como afilamento `raiz ponta n`. Cada nervura sai com o
+contorno recuado pela espessura do revestimento, o furo da longarina (círculo
+ou retângulo) em x/c e o BF cortado onde fica mais fino que o mínimo. DXF R12,
+abre em qualquer CAD ou cortadora a laser. A ferramenta avisa quando a
+longarina não cabe.
+
+### Flape (`xfoil/flap_study.py`)
+
+Gira o trecho atrás da charneira (x/c e posição vertical da charneira) para
+cada deflexão e roda as polares. Saídas em `outputs/flape/<perfil>/`:
+
+- polares por deflexão, com CLmax, αL0, cm0, L/D máx e CDmin de cada uma;
+- eficácia τ = ∂α0/∂δ comparada à teoria de perfil fino,
+  `τ = 1 − (θf − sen θf)/π` com `cos θf = 1 − 2·x_h` (0,61 para x_h = 0,75);
+- Ch 2D da integral de Cp sobre o flape (positivo = BF para baixo), que
+  alimenta a aba Charneira e servos;
+- os `.dat` defletidos, se pedido.
+
+### Túnel × XFOIL (`pipelines/airfoil_tools.py`)
+
+Lê uma polar medida (CSV ou texto, colunas α, CL, CD, CM; cabeçalho detectado)
+e compara com o XFOIL livre e com transição forçada (rugosidade). Mostra
+ΔCLmax, o RMS de CL na faixa comum de α e ΔCDmin, o que indica qual das duas
+hipóteses fica mais perto do ensaio. Saída em `outputs/tunel/<perfil>/tunel_xfoil.png`.
 
 ---
 
@@ -1780,21 +2010,66 @@ linhas e sem arrays temporários: ~30× mais rápido que o numpy numa malha de
 1300 painéis. Sem numba (ou com `AERO_NO_NUMBA=1`) o numpy é usado; os dois
 batem em 1e-15 (`tests/test_vlm_audit.py`).
 
-### Exportação para LaTeX
+### Relatório consolidado do projeto (LaTeX)
 
-Cada análise de voo grava `outputs/aircraft/voo/latex/`. O menu **Arquivo ›
-Exportar relatório LaTeX…** junta os últimos resultados da sessão (polar 3D,
-estabilidade lateral, estol, esteira, winglet, peso e balanceamento,
-desempenho, V-n, dinâmica, controle, polar de arrasto, esteira da hélice e
-charneira) numa pasta com:
+**Arquivo › Relatório consolidado do projeto** (`Ctrl+Shift+E`) junta os
+últimos resultados da sessão num documento LaTeX só, na ordem do relatório
+técnico:
 
-- `secoes/*.tex`, uma por assunto, para incluir com `\input` no relatório;
-- `figuras/` com as figuras usadas;
-- `relatorio.tex`, que compila sozinho (pdflatex, `booktabs`, `graphicx`,
-  `babel` em português) para conferir.
+1. metodologia e parâmetros (avaliador de cada etapa, Reynolds, faixa de α);
+2. seleção do perfil (ranking, pesos, ranking com incerteza, polares);
+3. otimização (ranking final, ganhos, original × otimizado);
+4. flape; 5. sensibilidade construtiva;
+6. aeronave: polar 3D, estabilidade lateral, polar de arrasto, estol, esteira
+   da hélice, winglet, esteira × profundor;
+7. estabilidade dinâmica, autoridade de controle, charneira e servos;
+8. peso e balanceamento, desempenho, diagrama V-n;
+9. missão: carga útil por perfil.
 
-Tabelas em `booktabs` com vírgula decimal; cada seção traz um
-`[completar: discussão…]` no lugar do texto que depende do projeto.
+Só entram as etapas que rodaram. A pasta escolhida recebe
+`relatorio_projeto.tex` (sumário, lista de figuras e de tabelas), `secoes/`
+com um `.tex` por etapa, numerados na ordem, para entrar com `\input` no
+relatório da equipe, e `figuras/`. Figuras e tabelas são numeradas pelo LaTeX
+(`\caption` + `\label`), e cada seção cita as suas pelo número ("Os resultados
+desta etapa estão na Tabela 2 e nas Figuras 1, 2 e 3"). Com o padrão de
+relatório das figuras ligado, entra a cópia vetorial em PDF. As legendas levam
+notação matemática (C_L, α). Tabelas em `booktabs` com vírgula decimal; a
+discussão de engenharia fica como `[completar]`. Se houver `latexmk` ou
+`pdflatex` no computador, o PDF é compilado na hora; senão, compile no Overleaf
+ou no seu editor.
+
+Cada análise de voo também grava `outputs/aircraft/voo/latex/` por conta
+própria.
+
+### Figuras no padrão do relatório
+
+No Início, a caixa **Figuras dos relatórios** liga o padrão de relatório.
+Com ele, **toda** figura gravada em arquivo, de qualquer módulo, sai:
+
+- com a mesma largura no documento (15 cm por padrão), de modo que as fontes
+  ficam no tamanho real quando a figura entra com essa largura
+  (`\includegraphics[width=15cm]{…}`);
+- com uma fonte só (serifada STIX, que combina com o LaTeX, ou sem serifa) em
+  três níveis: eixos no tamanho base, títulos 1 pt maiores, marcas e legenda
+  1 pt menores;
+- com rótulos em notação matemática: `CL` → C_L, `CLmax` → C_L,max,
+  `CDref` → C_D,ref, `CL/CD`, `Cp`, `alpha`/α, `x/c`;
+- nos formatos marcados (PNG a 300 dpi + PDF vetorial por padrão; SVG
+  opcional).
+
+A figura é ajustada só durante a gravação e volta ao que era: os gráficos
+na tela não mudam. Desligado, as figuras saem como antes.
+
+```yaml
+figures:
+  report_style: true
+  width_cm: 15.0
+  font_family: serif        # serif | sans-serif
+  font_size: 10.0
+  formats: [png, pdf]       # png, pdf, svg
+  dpi: 300
+  math_labels: true
+```
 
 ### Efeito solo, pelo método das imagens
 

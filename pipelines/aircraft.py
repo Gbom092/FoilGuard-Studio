@@ -106,6 +106,10 @@ class AircraftPipelineResult:
     outputs: Dict[str, List[Path]] = field(default_factory=dict)
 
 
+class _Skipped(Exception):
+    """Etapa desligada pelo usuário."""
+
+
 def run_aircraft(
     context: RunContext,
     aircraft: Optional[Aircraft] = None,
@@ -214,6 +218,9 @@ def run_aircraft(
     parasite = parasite_for_analysis(plane, performance)
     if performance.drag.enabled:
         reporter.message(f"Arrasto parasita pelo build-up de componentes: CD0 = {parasite:.4f}.")
+    if performance.slipstream.enabled and not settings.runtime_propellers:
+        reporter.message("Atenção: esteira da hélice ligada, mas sem diâmetro ou tração (nem modelo de "
+                         "propulsão que os dê); a polar sai sem a esteira.")
     if settings.runtime_propellers:
         p0 = settings.runtime_propellers[0]
         reporter.message(
@@ -237,14 +244,20 @@ def run_aircraft(
         reporter.message(f"Atenção: {warning}")
 
     # ------------------------------------------------------------------ #
-    reporter.stage("Estabilidade látero-direcional")
     lateral_analyzer: Optional[LateralAnalyzer] = None
     lateral_alpha = 0.0
     try:
-        reference_alpha = (
+        lateral_alpha = (
             polar.trim_alpha if math.isfinite(polar.trim_alpha)
             else (polar.best_efficiency().alpha if polar.best_efficiency() else 0.0)
         )
+    except Exception:  # noqa: BLE001
+        lateral_alpha = 0.0
+    try:
+        if not settings.lateral_derivatives:
+            raise _Skipped()
+        reporter.stage("Estabilidade látero-direcional")
+        reference_alpha = lateral_alpha
         lateral_analyzer = LateralAnalyzer(plane, mesh=analyzer.mesh)
         lateral_alpha = reference_alpha
         outcome.lateral = lateral_analyzer.evaluate(reference_alpha)
@@ -268,12 +281,14 @@ def run_aircraft(
 
         for note in outcome.lateral.warnings():
             reporter.message(f"Atenção: {note}")
+    except _Skipped:
+        reporter.message("Derivadas látero-direcionais desligadas.")
     except Exception as error:  # pragma: no cover - proteção de pipeline
         outcome.failures.append(("estabilidade lateral", str(error)))
         logger.error("[ERROR] estabilidade lateral não calculada: %s", error)
 
     # ------------------------------------------------------------------ #
-    if plane.horizontal_tail is not None:
+    if plane.horizontal_tail is not None and settings.tail_wake:
         reporter.stage("Esteira da asa no profundor")
         try:
             outcome.tail_wake = _run_tail_wake(plane, polar, analyzer, settings, reporter)
@@ -319,7 +334,7 @@ def run_aircraft(
             logger.error("[ERROR] carga útil não calculada: %s", error)
 
     # ------------------------------------------------------------------ #
-    if performance.mission.crosswind_ms > 0 and lateral_analyzer is not None:
+    if performance.mission.crosswind_ms > 0 and lateral_analyzer is not None and settings.crosswind_check:
         # Depois da carga útil de propósito: é da trajetória que sai a
         # velocidade de rotação, e é nela que a derrapagem por vento de
         # través é maior.
@@ -340,7 +355,7 @@ def run_aircraft(
 
     # ------------------------------------------------------------------ #
     controls = ControlAnalyzer(plane, mesh=analyzer.mesh)
-    if controls.has_controls():
+    if controls.has_controls() and settings.control_analysis:
         reporter.stage("Superfícies de controle")
         try:
             outcome.controls = _assess_controls(

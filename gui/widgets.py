@@ -42,11 +42,18 @@ class LabeledEntry(ttk.Frame):
     ) -> None:
         super().__init__(master)
         self.kind = kind
+        self.label_text = label
+        self.range: Tuple[Optional[float], Optional[float]] = (None, None)
         self.variable = tk.StringVar(value="" if value is None else str(value))
 
         ttk.Label(self, text=label).grid(row=0, column=0, sticky="w", **PADDING)
         self.entry = ttk.Entry(self, textvariable=self.variable, width=width)
         self.entry.grid(row=0, column=1, sticky="w", **PADDING)
+        # Marcador de valor inválido ou fora da faixa usual (validação na hora).
+        self.warning = ttk.Label(self, text="⚠", foreground="#C25E00", font=("", 10, "bold"))
+        self._warning_text = ""
+        _attach_tooltip(self.warning, lambda: self._warning_text)
+        self.variable.trace_add("write", lambda *_a: self._validate())
         if tooltip:
             # ``wraplength`` não é enfeite: sem ele a dica vira uma linha só,
             # e uma dica longa estica a coluna inteira do formulário — os
@@ -57,6 +64,40 @@ class LabeledEntry(ttk.Frame):
                 wraplength=TOOLTIP_WRAP, justify="left",
             ).grid(row=1, column=0, columnspan=2, sticky="w", padx=6)
         self.columnconfigure(1, weight=1)
+
+    def set_range(self, lo: Optional[float], hi: Optional[float]) -> None:
+        """Faixa plausível: fora dela o campo ganha um ⚠ (sem bloquear a execução)."""
+        self.range = (lo, hi)
+        self._validate()
+
+    def problem(self) -> str:
+        """Texto do problema do valor atual, ou ``""`` se estiver bom."""
+        text = self.variable.get().strip()
+        if not text or self.kind == "str":
+            return ""
+        value = self.get(default=None)
+        if value is None:
+            kind = "um número inteiro" if self.kind == "int" else "um número"
+            return f"'{text}' não é {kind}."
+        lo, hi = self.range
+        if lo is not None and value < lo:
+            return f"{value:g} está abaixo da faixa usual ({lo:g} a {hi:g})." if hi is not None else \
+                f"{value:g} está abaixo do usual (mín. {lo:g})."
+        if hi is not None and value > hi:
+            return f"{value:g} está acima da faixa usual ({lo:g} a {hi:g})." if lo is not None else \
+                f"{value:g} está acima do usual (máx. {hi:g})."
+        return ""
+
+    def _validate(self) -> None:
+        msg = self.problem()
+        self._warning_text = msg
+        try:
+            if msg:
+                self.warning.grid(row=0, column=2, sticky="w")
+            else:
+                self.warning.grid_remove()
+        except tk.TclError:
+            pass
 
     def set_enabled(self, enabled: bool) -> None:
         """Habilita ou desabilita o campo, mantendo o rótulo legível."""
@@ -71,7 +112,7 @@ class LabeledEntry(ttk.Frame):
             if self.kind == "float":
                 return float(text.replace(",", "."))
             if self.kind == "int":
-                return int(float(text))
+                return int(float(text.replace(",", ".")))
             return text
         except ValueError:
             return default
@@ -354,8 +395,8 @@ def _to_float(text: str, default: Optional[float]) -> Optional[float]:
         return default
 
 
-def _attach_tooltip(widget: tk.Widget, text: str) -> None:
-    """Anexa uma dica de contexto a um widget."""
+def _attach_tooltip(widget: tk.Widget, text: Any) -> None:
+    """Anexa uma dica de contexto a um widget (``text`` pode ser uma função)."""
     if not text:
         return
 
@@ -364,13 +405,16 @@ def _attach_tooltip(widget: tk.Widget, text: str) -> None:
     def show(_event: tk.Event) -> None:
         if tip["window"] is not None:
             return
+        content = text() if callable(text) else text
+        if not content:
+            return
         x = widget.winfo_rootx() + 20
         y = widget.winfo_rooty() + widget.winfo_height() + 4
         window = tk.Toplevel(widget)
         window.wm_overrideredirect(True)
         window.wm_geometry(f"+{x}+{y}")
         tk.Label(
-            window, text=text, background="#FFFFE0", relief="solid",
+            window, text=content, background="#FFFFE0", foreground="#1A1A1A", relief="solid",
             borderwidth=1, font=("", 8), justify="left", wraplength=340,
         ).pack()
         tip["window"] = window
@@ -381,8 +425,8 @@ def _attach_tooltip(widget: tk.Widget, text: str) -> None:
             window.destroy()
             tip["window"] = None
 
-    widget.bind("<Enter>", show)
-    widget.bind("<Leave>", hide)
+    widget.bind("<Enter>", show, add="+")
+    widget.bind("<Leave>", hide, add="+")
 
 
 def set_branch_enabled(widget: tk.Misc, enabled: bool) -> None:
