@@ -70,6 +70,8 @@ class ControlAuthority:
     rudder: Dict[str, object] = field(default_factory=dict)
     trims: List[TrimLine] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    #: Fator viscoso do comando de arfagem na rotação (XFOIL / perfil fino).
+    pitch_effectiveness: float = 1.0
 
     def summary(self) -> Dict[str, object]:
         out: Dict[str, object] = {
@@ -77,6 +79,8 @@ class ControlAuthority:
             "V de rotação [m/s]": self.v_rotation,
             "trem principal x [m]": self.gear_x,
         }
+        if abs(self.pitch_effectiveness - 1.0) > 1e-6:
+            out["eficácia viscosa do comando de arfagem (XFOIL / VLM)"] = self.pitch_effectiveness
         for r in self.rotation:
             out[f"θ̈ na rotação, CG {r.name} [°/s²]"] = r.at_vr
             out[f"menor V de rotação, CG {r.name} [m/s]"] = r.v_min_rotation
@@ -114,7 +118,7 @@ def _gear_moment(solver, aircraft, alpha, deflections, speed, rho, polar_curve, 
 
 def analyze_control(aircraft, polar_curve, roles: Dict[str, str], wb, perf, dyn, mass: float, rho: float,
                     thrust_model, electric: bool, cfg, perf_cfg, v_rotation: float,
-                    crosswind_ms: float) -> ControlAuthority:
+                    crosswind_ms: float, effectiveness=None) -> ControlAuthority:
     from aircraft.controls import ControlAnalyzer
 
     pitch, roll, yaw = roles.get("pitch", ""), roles.get("roll", ""), roles.get("yaw", "")
@@ -136,12 +140,17 @@ def analyze_control(aircraft, polar_curve, roles: Dict[str, str], wb, perf, dyn,
         dmax = der.max_deflection
         # Curso que cabra: mesmo sinal de Cm_delta (momento positivo = cabrar).
         delta = math.copysign(dmax, der.cm_delta)
+        # O VLM superestima a eficácia de um flape simples; com as polares
+        # defletidas do XFOIL a deflexão vira a equivalente viscosa.
+        k = effectiveness.factor(pitch, delta) if effectiveness is not None else 1.0
+        res.pitch_effectiveness = float(k)
+        delta_vlm = delta * k
         speeds = np.linspace(0.5 * perf.stall_speed, 1.6 * max(v_rotation, perf.stall_speed), 25)
         cases = [("carregado", wb.loaded), ("vazio", wb.empty)]
         for name, case in cases:
             cg = (case.cg_x, case.cg_z)
             m = case.mass_kg
-            acc = np.array([_gear_moment(ground.solver, aircraft, perf_cfg.ground_alpha_deg, {pitch: delta}, v, rho,
+            acc = np.array([_gear_moment(ground.solver, aircraft, perf_cfg.ground_alpha_deg, {pitch: delta_vlm}, v, rho,
                                          polar_curve, m, cg, gear, thrust_at(v), cfg.thrust_line_z_m, iyy)
                             for v in speeds])
             at_vr = float(np.interp(v_rotation, speeds, acc))
@@ -150,7 +159,7 @@ def analyze_control(aircraft, polar_curve, roles: Dict[str, str], wb, perf, dyn,
                                              float(okv.min()) if okv.size else float("nan")))
         # Limite dianteiro: CG que dá exatamente a aceleração mínima em VR.
         xs = np.linspace(wb.loaded.cg_x - 0.6 * mac, gear_x - 0.01 * mac, 40)
-        acc = np.array([_gear_moment(ground.solver, aircraft, perf_cfg.ground_alpha_deg, {pitch: delta}, v_rotation,
+        acc = np.array([_gear_moment(ground.solver, aircraft, perf_cfg.ground_alpha_deg, {pitch: delta_vlm}, v_rotation,
                                      rho, polar_curve, mass, (x, wb.loaded.cg_z), gear, thrust_at(v_rotation),
                                      cfg.thrust_line_z_m, iyy) for x in xs])
         good = xs[acc >= cfg.rotation_accel_deg_s2]

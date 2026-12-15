@@ -255,7 +255,8 @@ class FlightTab(BaseTab):
         bar = ttk.Frame(parent)
         bar.grid(row=1, column=0, sticky="w", pady=4)
         self.view_button = ttk.Button(bar, text="Ver gráficos…", state="disabled", command=self._view)
-        self.view_button.pack(side="left")
+        # Os gráficos aparecem na página Gráficos da própria aba; o botão fica
+        # fora da tela (o atalho continua existindo para quem o chama).
         self.latex_button = ttk.Button(bar, text="Abrir pasta LaTeX", state="disabled", command=self._open_latex)
         self.latex_button.pack(side="left", padx=6)
 

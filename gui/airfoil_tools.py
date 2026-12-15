@@ -101,7 +101,8 @@ class _ToolTab(BaseTab):
         self.tree.column("v", width=170, anchor="e")
         self.tree.grid(row=0, column=0, sticky="ew")
         self.view_button = ttk.Button(parent, text="Ver gráficos…", state="disabled", command=self._view)
-        self.view_button.grid(row=1, column=0, sticky="w", pady=4)
+        # Os gráficos aparecem na página Gráficos da própria aba; o botão fica
+        # fora da tela (o atalho continua existindo para quem o chama).
 
     def _view(self) -> None:
         from gui.aircraft3d_tabs import ImageViewer

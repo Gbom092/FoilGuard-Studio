@@ -332,6 +332,20 @@ perfil só ficam agrupadas em *Ferramentas de um perfil* (recolhido).
   seleção, melhor otimizado, perfil salvo no editor), sem trocar o que já está
   carregado nelas.
 - **Abas da aeronave** mostram o resumo da aeronave da Geometria.
+- **Resultado primeiro:** ao terminar, o topo do lado direito mostra o estado
+  ("Concluído em 3 min 12 s", falhas com atalho para o log, menu ⋯ com
+  relatório, pasta e histórico), o resumo em texto, até quatro números-chave
+  da aba (vencedor e nota na Seleção; CLmax, margem estática, L/D máx e carga
+  útil na Polar e estabilidade; início do estol e margem do aileron no Estol;
+  Vs, Vmax e RC no Desempenho…), a lista curta dos primeiros quando há ranking
+  (com *Abrir no editor*, *Otimizar este*, *Copiar para perfis 3D* na linha
+  escolhida; duplo clique faz a primeira) e os botões de **próximo passo**:
+  *Otimizar os 3 primeiros* e *Copiar os 3 para perfis 3D* (Seleção), *Abrir
+  o melhor no editor* (Otimização), *Ver o estol* e *Rodar desempenho em voo*
+  (Polar e estabilidade), *Aplicar washout* sugerido (Estol), V-n, controle e
+  dinâmica (Desempenho). Embaixo ficam as páginas *Detalhes* (as tabelas de
+  sempre), *Gráficos* e *Log*; durante a execução aparecem o progresso e o
+  log.
 - **Gráficos na própria aba:** à direita, as páginas *Resultados*, *Gráficos*
   e *Log*. Ao terminar, a aba abre em *Gráficos (N)* com as figuras que a
   execução gravou (lista no topo, ◀ ▶ para passar, *Abrir* em tamanho real).
@@ -2485,6 +2499,21 @@ sustentação nula da correção não linear e o arrasto de perfil passam a ser
 interpolados pela deflexão daquele ponto (fora de ±15° satura). O momento de
 perfil continua o da polar sem deflexão, porque o do comando já sai do VLM.
 Na primeira análise são mais polares no XFOIL; depois vêm do cache.
+
+**Eficácia viscosa do comando.** O VLM põe o comando como curvatura de perfil
+fino, que superestima um flape simples. Com as polares defletidas, o fator
+`k = Δcl(XFOIL) / Δcl(perfil fino)` de cada comando (a 2° de α da seção, no
+Reynolds do meio; τ de perfil fino ≈ 0,61 para dobradiça a 75 %) multiplica a
+deflexão que entra no VLM na polar trimada, na aba Estol e na **rotação da
+decolagem** (Desempenho em voo › Autoridade de controle, que mostra o fator).
+Fora da faixa calculada o fator fica o da maior deflexão.
+
+**Trimagem rápida.** Na varredura trimada com a correção não linear, cada
+ângulo parte da deflexão prevista pela tendência dos anteriores e corrige pela
+secante dos dois últimos solves; o ponto neutro (comando fixo) deixa de ser um
+solve à parte: o Cm dele sai da mesma secante. No DV26 a polar trimada caiu
+de 92 s para 43 s e a aba Estol trimada de 235 s para 97 s, com o mesmo
+resultado (CL dentro de 0,001, margem estática igual).
 
 A aba **Estol** também resolve a aeronave **trimada** pelo mesmo comando
 (caixa *Aeronave trimada*, `stall.trimmed`), com as polares defletidas: numa

@@ -417,6 +417,10 @@ class AircraftAnalyzer:
     #: Abaixo desta correção o ponto já está equilibrado [graus].
     TRIM_TOLERANCE_DEG = 1e-4
 
+    #: Com a correção não linear (cada solve custa segundos), 0,01° basta: o
+    #: Cm que sobra é da ordem de 1e-4, abaixo da incerteza da própria polar.
+    TRIM_TOLERANCE_NONLINEAR_DEG = 0.01
+
     def _resolve_trim_control(self, requested: str) -> str:
         """Descobre qual comando equilibra a aeronave.
 
@@ -458,11 +462,28 @@ class AircraftAnalyzer:
         return best
 
     def _pitch_power(self, alpha_deg: float, control: str) -> float:
-        """Eficácia em arfagem de um comando, por radiano."""
+        """Eficácia em arfagem de um comando, por radiano (com o fator viscoso, se houver)."""
         step = self.TRIM_STEP_DEG
-        plus = self.solver.solve(alpha_deg, deflections={control: +step})
-        minus = self.solver.solve(alpha_deg, deflections={control: -step})
+        effect = self._effectiveness()
+        k = effect.factor(control, -step) if effect is not None else 1.0
+        plus = self.solver.solve(alpha_deg, deflections={control: +step * k})
+        minus = self.solver.solve(alpha_deg, deflections={control: -step * k})
         return (plus.cm - minus.cm) / (2.0 * math.radians(step))
+
+    def _effectiveness(self):
+        """Fator viscoso dos comandos, quando o banco tem polares defletidas."""
+        if getattr(self, "_effect_ready", False):
+            return self._effect
+        self._effect_ready = True
+        self._effect = None
+        bank = self.bank
+        if (bank is not None and getattr(bank, "has_flaps", lambda: False)() and self.config.viscous
+                and getattr(self.config, "flap_polars", True)):
+            from aircraft.strip import ControlEffectiveness
+
+            re = float(np.median(self._reynolds)) if np.size(self._reynolds) else 3e5
+            self._effect = ControlEffectiveness(bank, self.aircraft, re)
+        return self._effect
 
     # ------------------------------------------------------------------ #
     #: Acima deste ``cl`` local a solução não descreve nenhum escoamento real.
@@ -480,22 +501,35 @@ class AircraftAnalyzer:
         Raises:
             VLMError: Solução singular ou fisicamente implausível.
         """
+        last = getattr(self, "_last_trim", None)
+        if (self.trim_control and self._nonlinear_enabled() and last is not None and len(last) > 3
+                and abs(alpha_deg - last[0]) <= self.WARM_START_SPAN):
+            # Varredura trimada com a correção não linear: o ponto neutro (um
+            # solve não linear inteiro) é dispensável. Parte-se da deflexão
+            # prevista pela tendência e o Cm com o comando fixo sai da
+            # eficácia medida entre os dois solves (secante).
+            point, deflection, clamped, cm_neutral = self._trim_point(alpha_deg, None)
+            point.deflection = float(deflection)
+            point.cm_neutral = float(cm_neutral)
+            point.trim_clamped = bool(clamped)
+            return point
+
         neutral = self._solve(alpha_deg)
         self._check_solution(neutral, alpha_deg)
         neutral_point = self._assemble(neutral)
         if not self.trim_control:
             return neutral_point
 
-        point, deflection, clamped = self._trim_point(alpha_deg, neutral_point)
+        point, deflection, clamped, _cm0 = self._trim_point(alpha_deg, neutral_point)
         point.deflection = float(deflection)
         point.cm_neutral = float(neutral_point.cm)
         point.trim_clamped = bool(clamped)
         return point
 
     def _trim_point(
-        self, alpha_deg: float, neutral: AeroPoint
-    ) -> Tuple[AeroPoint, float, bool]:
-        r"""Ponto equilibrado, a deflexão que o equilibra e se o curso saturou.
+        self, alpha_deg: float, neutral: Optional[AeroPoint]
+    ) -> Tuple[AeroPoint, float, bool, float]:
+        r"""Ponto equilibrado, a deflexão, se o curso saturou e o Cm com o comando neutro.
 
         O alvo é o momento **total** do ponto — não o do VLM. Ele inclui ainda
         o momento de perfil das faixas e o de Munk da fuselagem, que não
@@ -503,34 +537,66 @@ class AircraftAnalyzer:
         termo potencial deixaria um resíduo que cresce com o ângulo de ataque,
         e a polar não seria de voo equilibrado coisa nenhuma.
 
-        A primeira estimativa vem da eficácia do comando; como o termo viscoso
-        muda um pouco quando as faixas se recarregam, uma ou duas correções de
-        Newton com a mesma inclinação fecham a conta.
+        A primeira deflexão vem da tendência da varredura (ou da eficácia do
+        comando no VLM linear); as correções seguintes usam a secante dos dois
+        últimos solves, que já carrega a eficácia viscosa. Sem ``neutral``, o
+        Cm com o comando fixo é estimado pela mesma secante.
         """
         power = self._pitch_power(alpha_deg, self.trim_control)
         if abs(power) < 1e-9:
-            return neutral, 0.0, False
+            if neutral is None:
+                neutral = self._assemble(self._solve(alpha_deg))
+            return neutral, 0.0, False, neutral.cm
 
         limit = self.trim_limit
-        deflection = 0.0
         clamped = False
+        history: List[Tuple[float, float, AeroPoint]] = []
+        if neutral is not None:
+            history.append((0.0, neutral.cm, neutral))
+        last = getattr(self, "_last_trim", None)
+        near = last is not None and abs(alpha_deg - last[0]) <= self.WARM_START_SPAN
+        guess = last[1] + last[2] * (alpha_deg - last[0]) if near else None
+        known_slope = last[3] if (near and len(last) > 3 and last[3] * power > 0) else power
+        if guess is not None:
+            deflection = guess
+        elif neutral is not None:
+            deflection = math.degrees(-neutral.cm / power)
+        else:
+            deflection = 0.0
         point = neutral
-
+        slope = known_slope
         for _ in range(self.TRIM_ITERATIONS):
-            correction = math.degrees(-point.cm / power)
-            if abs(correction) < self.TRIM_TOLERANCE_DEG:
-                break
-            deflection += correction
             if limit > 0 and abs(deflection) > limit:
                 deflection = math.copysign(limit, deflection)
                 clamped = True
             solution = self._solve(alpha_deg, {self.trim_control: deflection})
             self._check_solution(solution, alpha_deg)
             point = self._assemble(solution)
+            history.append((deflection, point.cm, point))
             if clamped:
                 break
-
-        return point, deflection, clamped
+            d1, c1, _ = history[-1]
+            if len(history) >= 2:
+                d0, c0, _ = history[-2]
+                if abs(d1 - d0) > 1e-6:
+                    secant = (c1 - c0) / math.radians(d1 - d0)
+                    if secant * power > 0 and abs(power) / 3.0 <= abs(secant) <= 3.0 * abs(power):
+                        slope = secant
+            correction = math.degrees(-c1 / slope)
+            tolerance = (self.TRIM_TOLERANCE_NONLINEAR_DEG if self._nonlinear_enabled()
+                         else self.TRIM_TOLERANCE_DEG)
+            if abs(correction) < tolerance:
+                break
+            deflection = d1 + correction
+        # O ponto devolvido é o último resolvido, com a deflexão dele.
+        deflection, cm_final, point = history[-1]
+        cm_neutral = neutral.cm if neutral is not None else cm_final - slope * math.radians(deflection)
+        if not clamped:
+            rate = last[2] if near else 0.0
+            if near and abs(alpha_deg - last[0]) > 1e-9:
+                rate = (deflection - last[1]) / (alpha_deg - last[0])
+            self._last_trim = (float(alpha_deg), float(deflection), float(rate), float(slope))
+        return point, deflection, clamped, float(cm_neutral)
 
     #: Iterações máximas da correção não linear por ponto.
     NONLINEAR_ITERATIONS = 60
@@ -700,8 +766,12 @@ class AircraftAnalyzer:
         do estol; com ``"patamar"`` ela fica no clmax (otimista).
         """
         flaps = self._strip_flaps(deflections)
+        # O VLM recebe a deflexão corrigida pela eficácia viscosa do comando
+        # (polares defletidas); as polares das faixas usam a deflexão real.
+        effect = self._effectiveness()
+        deflections_vlm = effect.scale(dict(deflections)) if (effect is not None and deflections) else deflections
         if not self._nonlinear_enabled():
-            linear = self.solver.solve(alpha_deg, deflections=deflections)
+            linear = self.solver.solve(alpha_deg, deflections=deflections_vlm)
             linear.strip_flaps = flaps
             return linear
         mesh = self.mesh
@@ -711,7 +781,7 @@ class AircraftAnalyzer:
         post = self._post_stall
 
         def evaluate(twist: np.ndarray):
-            sol = self.solver.solve(alpha_deg, deflections=deflections,
+            sol = self.solver.solve(alpha_deg, deflections=deflections_vlm,
                                     strip_twist=twist if np.any(twist) else None)
             qr = sol.strip_q_ratio if sol.strip_q_ratio is not None else 1.0
             # ``cl`` local: dentro da esteira da hélice a faixa vê pressão
@@ -758,7 +828,7 @@ class AircraftAnalyzer:
         if post:
             # Resposta do cl de cada faixa a uma torção uniforme de 1°: a
             # "inclinação 3D" usada no passo de Newton diagonal.
-            probe = self.solver.solve(alpha_deg, deflections=deflections,
+            probe = self.solver.solve(alpha_deg, deflections=deflections_vlm,
                                       strip_twist=np.full(mesh.n_strips, math.radians(1.0)))
             qr0 = probe.strip_q_ratio if probe.strip_q_ratio is not None else 1.0
             a_3d = np.maximum((probe.strip_cl - state["sol"].strip_cl) / qr0 / math.radians(1.0), 0.5)
@@ -793,7 +863,7 @@ class AircraftAnalyzer:
                     # Convergência lenta (faixas além do estol acopladas):
                     # matriz dcl/dθ do VLM para o Newton completo, refeita se o
                     # resíduo ainda não caiu dez iterações depois.
-                    jac = self._twist_jacobian(alpha_deg, deflections, twist, state["sol"].strip_cl)
+                    jac = self._twist_jacobian(alpha_deg, deflections_vlm, twist, state["sol"].strip_cl)
                     q_j = state["sol"].strip_q_ratio
                     if q_j is not None:
                         jac = jac / q_j[:, None]
@@ -1050,6 +1120,7 @@ class AircraftAnalyzer:
         angles = sorted(angles)
         interrupted = False
         self._warm_twist, self._warm_alpha = None, float("nan")
+        self._last_trim = None
         self._nl_log = []
         polar = AircraftPolar(
             aircraft=self.aircraft.name, ground_height=self.ground_height

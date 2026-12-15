@@ -177,8 +177,16 @@ def run_flight(context: RunContext, aircraft: Aircraft, profiles_folder: Optiona
             v_rot = pl.takeoff.rotation_speed_ms
         if not (math.isfinite(v_rot) and v_rot > 0):
             v_rot = mission.rotation_margin * perf.stall_speed
+        effect = None
+        bank = getattr(base, "bank", None)
+        if (bank is not None and getattr(bank, "has_flaps", lambda: False)()
+                and getattr(perf_cfg.analysis3d, "flap_polars", True)):
+            from aircraft.strip import ControlEffectiveness
+
+            levels = list(getattr(base, "reynolds", []) or []) or [3e5]
+            effect = ControlEffectiveness(bank, loaded, float(np.median(levels)))
         out.control = analyze_control(loaded, curve, roles, wb, perf, out.dynamics, mass, rho, model, electric,
-                                      cfg, perf_cfg.aircraft, v_rot, mission.crosswind_ms)
+                                      cfg, perf_cfg.aircraft, v_rot, mission.crosswind_ms, effectiveness=effect)
         wb.forward_limit = out.control.forward_cg_limit
         if math.isfinite(wb.forward_limit):
             for c in wb.cases:

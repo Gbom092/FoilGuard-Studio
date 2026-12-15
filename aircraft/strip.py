@@ -778,3 +778,79 @@ def maybe_add_flap_polars(bank, runner, airfoils, aircraft, levels, settings, xf
     return add_flap_polars(bank, runner, airfoils, hinges, lv, xfoil, analysis,
                            n_workers=n_workers, progress=progress)
 
+
+def thin_flap_tau(hinge: float) -> float:
+    r"""Eficácia do flape na teoria de perfil fino: :math:`\tau = 1 - (\theta_h - \sin\theta_h)/\pi`.
+
+    Com :math:`\cos\theta_h = 1 - 2 x_h` (dobradiça em :math:`x_h` da corda);
+    :math:`\Delta c_l = 2\pi\,\tau\,\delta`. Para 25 % de corda, τ ≈ 0,61.
+    """
+    theta = math.acos(float(np.clip(1.0 - 2.0 * hinge, -1.0, 1.0)))
+    return 1.0 - (theta - math.sin(theta)) / math.pi
+
+
+class ControlEffectiveness:
+    """Fator viscoso da eficácia de cada comando: Δcl do XFOIL / Δcl do perfil fino.
+
+    O VLM põe o comando como curvatura de perfil fino, que superestima o
+    efeito de um flape simples (a camada limite na dobradiça e no bordo de
+    fuga come parte dele, mais ainda em deflexões grandes). Com as polares
+    defletidas no banco, o fator sai delas, num α de referência e no
+    Reynolds do meio; o VLM passa a receber ``fator × deflexão``.
+    """
+
+    #: α de referência da seção [°] (trecho linear da polar).
+    ALPHA_REF = 2.0
+
+    def __init__(self, bank: "SectionPolarBank", aircraft, reynolds: float) -> None:
+        self.bank = bank
+        self.reynolds = float(reynolds)
+        self._cache: Dict[Tuple[str, float], float] = {}
+        self.members: Dict[str, List[Tuple[str, float]]] = {}
+        for surface in aircraft.surfaces:
+            sections = sorted(surface.sections, key=lambda sec: sec.y)
+            for item in surface.controls:
+                key = item.name.strip().lower()
+                for k, sec in enumerate(sections):
+                    nxt = sections[k + 1] if k + 1 < len(sections) else sec
+                    lo, hi = min(sec.y, nxt.y), max(sec.y, nxt.y)
+                    if hi >= item.y_start and lo <= item.y_end:
+                        for foil in (sec.airfoil, nxt.airfoil):
+                            pair = (foil, round(float(item.hinge_chord), 3))
+                            if foil and pair not in self.members.setdefault(key, []):
+                                self.members[key].append(pair)
+
+    def available(self, name: str) -> bool:
+        return any((foil, h) in self.bank.flap_variants for foil, h in self.members.get(name.strip().lower(), []))
+
+    def factor(self, name: str, delta: float) -> float:
+        """Fator em [0,2; 1,1]; 1 sem polares defletidas ou com deflexão nula."""
+        if abs(delta) < 0.5:
+            delta = math.copysign(0.5, delta if delta else 1.0)
+        key = (name.strip().lower(), round(float(delta), 1))
+        if key in self._cache:
+            return self._cache[key]
+        values = []
+        for foil, hinge in self.members.get(key[0], []):
+            table = self.bank.flap_variants.get((foil, hinge))
+            if not table:
+                continue
+            # Além da maior deflexão calculada, o fator fica o da ponta da
+            # tabela (o banco satura; o fator, não).
+            d = float(np.clip(delta, min(table), max(table)))
+            if abs(d) < 0.5:
+                d = math.copysign(0.5, delta)
+            base = self.bank.cl_at_alpha(foil, foil, 0.0, self.ALPHA_REF, self.reynolds)
+            flapped = self.bank.cl_at_alpha(foil, foil, 0.0, self.ALPHA_REF, self.reynolds, flap=(hinge, d))
+            thin = 2.0 * math.pi * thin_flap_tau(hinge) * math.radians(d)
+            if math.isfinite(base) and math.isfinite(flapped) and abs(thin) > 1e-9:
+                values.append((flapped - base) / thin)
+        value = float(np.clip(np.mean(values), 0.2, 1.1)) if values else 1.0
+        self._cache[key] = value
+        return value
+
+    def scale(self, deflections: Optional[Dict[str, float]]) -> Optional[Dict[str, float]]:
+        if not deflections:
+            return deflections
+        return {k: float(v) * self.factor(k, float(v)) for k, v in deflections.items()}
+

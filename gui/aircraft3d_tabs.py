@@ -245,7 +245,7 @@ class TailWakeTab(BaseTab):
         self.tree.column("v", width=130, anchor="e")
         self.tree.grid(row=0, column=0, sticky="ew")
         self.view_button = ttk.Button(parent, text="Ver gráficos…", state="disabled", command=self._view)
-        self.view_button.grid(row=1, column=0, sticky="w", pady=4)
+        # Gráficos na página Gráficos da aba (botão fora da tela).
 
     def apply_to_config(self, config: AppConfig) -> None:
         # Lido aqui, na thread da interface: ``execute`` roda em outra thread.

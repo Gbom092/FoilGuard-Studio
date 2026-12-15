@@ -24,7 +24,7 @@ import traceback
 import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.config import AppConfig
 from core.logging_setup import ROOT_LOGGER_NAME, CallbackHandler, get_logger
@@ -205,17 +205,16 @@ class BaseTab(ttk.Frame):
         self.progress = ProgressPanel(parent)
         self.progress.grid(row=0, column=0, sticky="ew", padx=6, pady=6)
 
-        self.summary_box = ttk.LabelFrame(parent, text="Resumo")
+        # Resultado primeiro: estado, resumo, números, lista curta e próximos passos.
+        from gui.result_header import ResultHeader
+
+        self.result_header = ResultHeader(parent, self)
+        self.result_header.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 4))
+        self.result_header.grid_remove()
         self.summary_text = tk.StringVar(value="")
-        ttk.Label(self.summary_box, textvariable=self.summary_text, wraplength=460, justify="left",
-                  font=("", 10)).pack(fill="x", padx=8, pady=(4, 2))
-        row = ttk.Frame(self.summary_box)
-        row.pack(fill="x", padx=4, pady=(0, 4))
-        self.summary_report = ttk.Button(row, text="Abrir relatório", command=self.open_report)
-        self.summary_report.pack(side="left", padx=2)
-        self.report_button = self.summary_report
-        ttk.Button(row, text="Abrir pasta", command=self.open_outputs).pack(side="left", padx=2)
-        ttk.Button(row, text="Histórico…", command=lambda: self.app.show_history()).pack(side="left", padx=2)
+        # Botão fora da tela: o "Abrir relatório" agora mora no topo do resultado.
+        self.report_button = ttk.Button(parent, text="Abrir relatório", command=self.open_report)
+        self.summary_report = self.report_button
 
         # Resultados, gráficos e log em páginas: o que acabou de sair fica à frente.
         from gui.figure_gallery import FigureGallery
@@ -226,7 +225,7 @@ class BaseTab(ttk.Frame):
         self.build_results_panel(self.results)
         self._has_results = bool(self.results.winfo_children())
         if self._has_results:
-            self.monitor_book.add(self.results, text="  Resultados  ")
+            self.monitor_book.add(self.results, text="  Detalhes  ")
         self.gallery = FigureGallery(self.monitor_book)
         self.monitor_book.add(self.gallery, text="  Gráficos  ")
         log_box = ttk.Frame(self.monitor_book)
@@ -236,6 +235,21 @@ class BaseTab(ttk.Frame):
         self.log.grid(row=0, column=0, sticky="nsew")
         self.monitor_book.add(log_box, text="  Log  ")
         self._log_page = log_box
+
+    def show_log(self) -> None:
+        try:
+            self.monitor_book.select(self._log_page)
+        except tk.TclError:
+            pass
+
+    # Ganchos do painel de resultados (sobrescrever nas abas) ----------- #
+    def next_actions(self, result: Any) -> List[Tuple[str, Any]]:
+        """Botões de próximo passo: ``[(rótulo, função)]``."""
+        return []
+
+    def row_actions(self) -> List[Tuple[str, Any]]:
+        """Ações sobre a linha escolhida da lista curta: ``[(rótulo, função(chave))]``."""
+        return []
 
     def show_figures(self, result: Any) -> int:
         """Põe na aba de gráficos as figuras da última execução; devolve quantas."""
@@ -315,6 +329,7 @@ class BaseTab(ttk.Frame):
         self._failed_items = set()
         self._started_at = time.perf_counter()
         self._wall_started = time.time()
+        self.result_header.show_running()
         self.log.clear()
         try:
             self.monitor_book.select(self._log_page)
@@ -438,6 +453,10 @@ class BaseTab(ttk.Frame):
             self.log.append("ERROR", event[2])
             from core.error_help import friendly
 
+            try:
+                self.result_header.show_error(friendly(event[1]))
+            except Exception:  # noqa: BLE001
+                pass
             messagebox.showerror("Erro na execução", friendly(event[1]))
 
     # ------------------------------------------------------------------ #
@@ -467,8 +486,11 @@ class BaseTab(ttk.Frame):
             if hit and self._failed_items:
                 text += f" {len(self._failed_items)} caso(s) do XFOIL falharam: {hit[1]}"
         self.summary_text.set(text)
-        self.summary_report.configure(state="normal" if self._outputs.get("report") else "disabled")
-        self.summary_box.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 4))
+        failures = len(self._failed_items) + len(getattr(result, "failures", []) or [])
+        try:
+            self.result_header.show_result(result, seconds, text, failures)
+        except Exception:  # noqa: BLE001 - o painel nunca derruba a aba
+            logger.debug("painel de resultados", exc_info=True)
         hook = getattr(self.app, "on_run_finished", None)
         if hook is not None:
             try:

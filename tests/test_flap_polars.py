@@ -84,3 +84,25 @@ def test_sem_variantes_nada_muda():
     a = AircraftAnalyzer(plane, _bank(False), cfg, trim_control="elevon").evaluate(4.0)
     b = AircraftAnalyzer(plane, _bank(False), cfg, trim_control="elevon").evaluate(4.0)
     assert a.cl == pytest.approx(b.cl)
+
+
+def test_eficacia_viscosa_do_comando():
+    from aircraft.strip import ControlEffectiveness, thin_flap_tau
+
+    assert thin_flap_tau(0.75) == pytest.approx(0.609, abs=0.002)
+    eff = ControlEffectiveness(_bank(), _flying_wing(), 2e5)
+    k = eff.factor("elevon", -10.0)
+    # Banco sintético: Δα0 de 4° para 10° de flape → Δcl 0,42 contra 0,67 do perfil fino.
+    assert k == pytest.approx(0.105 * 4.0 / (2 * math.pi * thin_flap_tau(0.75) * math.radians(10.0)), rel=0.05)
+    assert eff.scale({"elevon": -10.0})["elevon"] == pytest.approx(-10.0 * k)
+    assert ControlEffectiveness(_bank(False), _flying_wing(), 2e5).factor("elevon", -10.0) == 1.0
+
+
+def test_trimagem_usa_a_eficacia_viscosa():
+    cfg = Analysis3DConfig(alpha_min=2, alpha_max=6, alpha_step=2, nonlinear_lift=True)
+    plane = _flying_wing()
+    thin = AircraftAnalyzer(plane, _bank(False), cfg, trim_control="elevon").evaluate(6.0)
+    visc = AircraftAnalyzer(plane, _bank(True), cfg, trim_control="elevon").evaluate(6.0)
+    # Comando menos eficaz: precisa de mais deflexão para o mesmo equilíbrio.
+    assert abs(visc.deflection) > abs(thin.deflection) * 1.2
+    assert abs(visc.cm) < 2e-3

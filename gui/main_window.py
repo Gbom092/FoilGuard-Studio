@@ -24,6 +24,9 @@ from gui.mission_interface import MissionTab
 from gui.optimization_interface import OptimizationTab
 from gui.selection_interface import SelectionTab
 from gui.sensitivity_interface import SensitivityTab
+from gui.tab_actions import install as _install_tab_actions
+
+_install_tab_actions()
 from iolayer.file_manager import prepare_workspace
 from xfoil.runner import check_xfoil
 
