@@ -244,9 +244,23 @@ class OptimizationTab(BaseTab):
         self.mf_reflex = tk.BooleanVar(value=False)
         ttk.Checkbutton(rob, text="Sem reflexo no bordo de fuga", variable=self.mf_reflex).grid(
             row=8, column=0, columnspan=4, sticky="w", **PADDING)
+        self.mf_stations = LabeledEntry(
+            rob, "Espessura mín. em estações (x/c: t %)", "", "str", width=26,
+            tooltip="Pares separados por ponto e vírgula, ex.: 0,6: 6; 0,75: 4; 0,9: 2 (espessura em % da "
+                    "corda). Segura a parte de trás do perfil, que a espessura mín. global não segura.")
+        self.mf_stations.grid(row=9, column=0, columnspan=4, sticky="w")
+        self.mf_gap = LabeledEntry(
+            rob, "Bordo de fuga aberto, TGAP [%] (0 = como a forma der)", 0.0, "float", width=7,
+            tooltip="Abertura fixa do bordo de fuga, em % da corda, aplicada ao perfil de partida, a cada "
+                    "candidato e ao resultado (como o GDES › TGAP do XFOIL). Ex.: 0,5 % para entelagem/balsa.")
+        self.mf_gap_blend = LabeledEntry(rob, "Mistura do TGAP [c]", 0.8, "float", width=6,
+                                         tooltip="Até onde, a partir do bordo de fuga, a abertura se espalha "
+                                                 "(0,8 = padrão do XFOIL).")
+        self.mf_gap.grid(row=10, column=0, columnspan=2, sticky="w")
+        self.mf_gap_blend.grid(row=10, column=2, columnspan=2, sticky="w")
         ttk.Label(rob, text=("Cada caso extra é uma polar a mais por candidato: robusta com os dois defeitos "
                              "em dois pontos são 6 polares por candidato."), foreground="#666666", font=("", 8),
-                  wraplength=540, justify="left").grid(row=9, column=0, columnspan=4, sticky="w", padx=6)
+                  wraplength=540, justify="left").grid(row=11, column=0, columnspan=4, sticky="w", padx=6)
 
         # --- critérios de parada ---------------------------------------------- #
         stop_box = ttk.LabelFrame(parent, text="Critérios de parada")
@@ -345,6 +359,9 @@ class OptimizationTab(BaseTab):
         self.mf_curv.set(mf.max_curvature)
         self.mf_te.set(100 * mf.min_te_thickness)
         self.mf_reflex.set(mf.no_reflex)
+        self.mf_stations.set(format_stations(getattr(mf, "thickness_stations", []) or []))
+        self.mf_gap.set(100 * getattr(mf, "te_gap", 0.0))
+        self.mf_gap_blend.set(getattr(mf, "te_gap_blend", 0.8))
 
         self.thickness_min.set(opt.geometry.thickness_min)
         self.thickness_max.set(opt.geometry.thickness_max)
@@ -414,6 +431,9 @@ class OptimizationTab(BaseTab):
         mf.max_curvature = self.mf_curv.get(0.0)
         mf.min_te_thickness = self.mf_te.get(0.0) / 100.0
         mf.no_reflex = bool(self.mf_reflex.get())
+        mf.thickness_stations = parse_stations(self.mf_stations.get(""))
+        mf.te_gap = self.mf_gap.get(0.0) / 100.0
+        mf.te_gap_blend = self.mf_gap_blend.get(0.8)
 
         opt.geometry.thickness_min = self.thickness_min.get(opt.geometry.thickness_min)
         opt.geometry.thickness_max = self.thickness_max.get(opt.geometry.thickness_max)
@@ -668,3 +688,35 @@ def _pct(value) -> str:
     if number != number:  # nan
         return "n/d"
     return f"{number:+.2f}"
+
+
+def parse_stations(text: str) -> list:
+    """``"0,75: 4; 0,9: 2"`` → ``[[0.75, 0.04], [0.9, 0.02]]`` (espessura em % → fração)."""
+    from core.config import ConfigError
+
+    out = []
+    for chunk in (text or "").replace("|", ";").split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if ":" not in chunk:
+            raise ConfigError(f"Estação '{chunk}': use x/c: espessura %, ex.: 0,75: 4.")
+        a, b = chunk.split(":", 1)
+        try:
+            x = float(a.strip().replace(",", "."))
+            t = float(b.strip().replace("%", "").replace(",", "."))
+        except ValueError:
+            raise ConfigError(f"Estação '{chunk}': números inválidos.") from None
+        out.append([x, t / 100.0])
+    return out
+
+
+def format_stations(items) -> str:
+    parts = []
+    for item in items:
+        try:
+            parts.append(f"{float(item[0]):g}: {100 * float(item[1]):g}".replace(".", ","))
+        except (TypeError, ValueError, IndexError):
+            continue
+    return "; ".join(parts)
+

@@ -664,13 +664,46 @@ class ManufacturingConstraintsConfig:
     max_curvature: float = 0.0
     no_reflex: bool = False
     min_te_thickness: float = 0.0
+    #: Espessuras mínimas em estações da corda: ``[[x/c, t/c], ...]``.
+    thickness_stations: List[List[float]] = field(default_factory=list)
+    #: Abertura fixa do bordo de fuga [corda] aplicada a todo candidato e ao
+    #: perfil final (TGAP do XFOIL); zero deixa o bordo de fuga como a forma dá.
+    te_gap: float = 0.0
+    #: Distância de mistura do TGAP [corda] (0,8 é o padrão do XFOIL).
+    te_gap_blend: float = 0.8
+
+    def stations(self) -> Dict[float, float]:
+        out: Dict[float, float] = {}
+        for item in self.thickness_stations or []:
+            try:
+                x, t = float(item[0]), float(item[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if 0.0 < x < 1.0 and t > 0:
+                out[x] = t
+        return out
+
+    def validate(self) -> None:
+        for item in self.thickness_stations or []:
+            try:
+                x, t = float(item[0]), float(item[1])
+            except (TypeError, ValueError, IndexError):
+                raise ConfigError("optimizer.manufacturing.thickness_stations: use pares [x/c, t/c].")
+            if not 0.0 < x < 1.0 or not 0.0 < t < 0.5:
+                raise ConfigError(f"optimizer.manufacturing.thickness_stations: [{x}, {t}] fora da faixa "
+                                  "(0 < x/c < 1, 0 < t/c < 0,5).")
+        if not 0.0 <= self.te_gap < 0.05:
+            raise ConfigError("optimizer.manufacturing.te_gap deve ficar em [0; 0,05) da corda.")
+        if not 0.0 < self.te_gap_blend <= 1.0:
+            raise ConfigError("optimizer.manufacturing.te_gap_blend deve ficar em (0; 1].")
 
     def limits(self):
         from xfoil.shapes import ManufacturingLimits
 
         return ManufacturingLimits(spar_x=self.spar_x, spar_min_thickness=self.spar_min_thickness,
                                    max_curvature=self.max_curvature, no_reflex=self.no_reflex,
-                                   min_te_thickness=self.min_te_thickness)
+                                   min_te_thickness=self.min_te_thickness,
+                                   min_thickness_at=self.stations())
 
 
 @dataclass
@@ -733,6 +766,7 @@ class OptimizerConfig:
     def validate(self) -> None:
         self.robust.validate()
         self.multipoint.validate()
+        self.manufacturing.validate()
         if self.evaluator not in EVALUATORS:
             raise ConfigError(f"optimizer.evaluator deve ser um de {EVALUATORS}.")
         if self.parameterization not in ("cst", "hicks_henne"):

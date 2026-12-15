@@ -38,6 +38,8 @@ economiza a parte cara do laço.
 
 from __future__ import annotations
 
+import copy
+
 import json
 import math
 import time
@@ -306,6 +308,16 @@ class ProfileOptimizer:
         """
         started = time.perf_counter()
         logger.info("=== Otimizando %s ===", airfoil.name)
+        mfg = self.opt_config.manufacturing
+        if mfg.te_gap > 0:
+            # Bordo de fuga com a abertura pedida (TGAP) já na partida: a
+            # comparação com o original mede só a mudança de forma, não a do
+            # bordo de fuga.
+            from xfoil.shapes import set_te_gap
+
+            airfoil = set_te_gap(airfoil, mfg.te_gap, mfg.te_gap_blend, name=airfoil.name)
+            logger.info("%s: bordo de fuga aberto em %.2f %% da corda (TGAP, mistura %.2f).",
+                        airfoil.name, 100 * mfg.te_gap, mfg.te_gap_blend)
 
         # --- 1. linha de base -------------------------------------------- #
         base_polar = self._analyze(airfoil, label=f"{airfoil.name}__baseline")
@@ -397,6 +409,13 @@ class ProfileOptimizer:
         # --- 2. parametrização -------------------------------------------- #
         try:
             builder, bounds, seed_vector = self._setup_parameterization(airfoil)
+            if mfg.te_gap > 0:
+                from xfoil.shapes import set_te_gap
+
+                raw_builder = builder
+
+                def builder(vector, name, _raw=raw_builder, _gap=mfg.te_gap, _blend=mfg.te_gap_blend):
+                    return set_te_gap(_raw(vector, name), _gap, _blend, name=name)
         except ParameterizationError as exc:
             logger.error("[ERROR] %s: %s", airfoil.name, exc)
             return OptimizationResult(
@@ -656,7 +675,13 @@ class ProfileOptimizer:
                          {}, [f"geometria inválida: {exc}"], time.perf_counter() - started)
             return float(self.opt_config.failure_penalty)
 
-        geo_report = check_geometry(candidate, self.opt_config.geometry, reference)
+        geo_cfg = self.opt_config.geometry
+        gap = self.opt_config.manufacturing.te_gap
+        if gap > 0 and geo_cfg.te_thickness_max < gap * 1.05:
+            # O TGAP fixa o bordo de fuga: o teto de espessura não pode barrá-lo.
+            geo_cfg = copy.copy(geo_cfg)
+            geo_cfg.te_thickness_max = gap * 1.05 + 1e-4
+        geo_report = check_geometry(candidate, geo_cfg, reference)
         mf = self.opt_config.manufacturing.limits()
         if mf.active():
             from xfoil.shapes import check_manufacturing, manufacturing_penalty

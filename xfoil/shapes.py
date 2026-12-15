@@ -195,6 +195,37 @@ class ManufacturingLimits:
                     or self.min_thickness_at)
 
 
+def set_te_gap(airfoil: Airfoil, gap: float, blend: float = 0.8, name: str = "") -> Airfoil:
+    """Abre (ou fecha) o bordo de fuga até ``gap`` [corda], como o ``GDES › TGAP`` do XFOIL.
+
+    A diferença de espessura é distribuída metade para cada superfície, com o
+    mesmo fator de mistura do XFOIL, x·exp(−(1−x)(1/d−1)), que vale
+    1 no bordo de fuga e some em direção ao bordo de ataque ao longo de
+    ``blend`` (``d``, fração da corda). A forma da frente do perfil fica
+    intacta.
+    """
+    coords = np.asarray(airfoil.coords, float).copy()
+    le = int(np.argmin(coords[:, 0]))
+    x_le = float(coords[le, 0])
+    chord = float(max(coords[0, 0], coords[-1, 0]) - x_le) or 1.0
+    current = float(coords[0, 1] - coords[-1, 1])        # extradorso − intradorso no BF
+    delta = float(gap) - current
+    if abs(delta) < 1e-12:
+        return airfoil.copy(name or airfoil.name)
+    d = float(np.clip(blend, 1e-3, 1.0))
+    xoc = np.clip((coords[:, 0] - x_le) / chord, 0.0, 1.0)
+    if d >= 1.0:
+        tfac = np.ones_like(xoc)
+    else:
+        tfac = np.exp(-np.minimum((1.0 - xoc) * (1.0 / d - 1.0), 15.0))
+    shift = 0.5 * delta * xoc * tfac
+    upper = np.arange(len(coords)) <= le
+    coords[upper, 1] += shift[upper]
+    coords[~upper, 1] -= shift[~upper]
+    coords[le, 1] = airfoil.coords[le, 1]
+    return Airfoil(name or airfoil.name, coords, airfoil.source)
+
+
 def surface_curvature(airfoil: Airfoil, x_from: float = 0.05) -> float:
     """Maior curvatura |κ| das duas superfícies para ``x > x_from`` [1/c]."""
     worst = 0.0

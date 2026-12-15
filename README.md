@@ -1057,8 +1057,17 @@ Caixa **"Robustez, pontos de projeto e fabricação"** na aba Otimização.
   original no mesmo ponto.
 - **Carga útil como objetivo**: `payload_kg` (maximizar) usa a missão.
 - **Restrições de fabricação**: espessura na longarina, curvatura máxima,
-  sem reflex, BF mínimo. Violação vira penalidade na fase de geometria, antes
-  de gastar XFOIL.
+  sem reflex, BF mínimo e **espessura mínima em estações** (`0,6: 6; 0,75: 4;
+  0,9: 2` = x/c e espessura em % da corda; segura a parte de trás do perfil,
+  que a espessura mínima global não segura). Violação vira penalidade na fase
+  de geometria, antes de gastar XFOIL.
+- **Bordo de fuga aberto (TGAP)**: abertura fixa do bordo de fuga [% da
+  corda] aplicada ao perfil de partida, a cada candidato e ao resultado, com a
+  mesma mistura do `GDES › TGAP` do XFOIL (`x·exp(−(1−x)(1/d−1))`, `d` = 0,8
+  por padrão). A comparação com o original mede só a mudança de forma, e o
+  teto de espessura do BF das restrições geométricas não barra a abertura
+  pedida. Diferente do *BF mínimo* (filtro, não muda a forma) e do caso *BF
+  grosso* da otimização robusta (teste de tolerância a defeito).
 
 O relatório traz a tabela por caso (`caso, métrica, original, otimizado`).
 
