@@ -517,6 +517,9 @@ def set_dark(root: tk.Misc, dark: bool, save: bool = True) -> None:
     from gui.sidebar import hide_tab_strips
 
     hide_tab_strips(ttk.Style(root))
+    from gui.hidpi import fix_row_heights
+
+    fix_row_heights(root)
     windows_menus(dark)
     for top in [root] + [w for w in _all_toplevels(root)]:
         recolor_tree(top, dark)

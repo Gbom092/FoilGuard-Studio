@@ -1920,15 +1920,23 @@ class AircraftTab(BaseTab):
         margin = 14
         scale = min(
             (width - 2 * margin) / max(y_max - y_min, 1e-6),
-            (height - 2 * margin) / max(x_max - x_min, 1e-6),
+            (height - 2 * margin - 16) / max(x_max - x_min, 1e-6),
         )
 
+        # Centrada no quadro (a escala vem da direção mais apertada).
+        off_x = (width - (y_max - y_min) * scale) / 2.0
+        off_y = max(margin, (height - 16 - (x_max - x_min) * scale) / 2.0)
+
         def to_screen(y: float, x: float):
-            sx = margin + (y - y_min) * scale
-            sy = margin + (x - x_min) * scale
+            sx = off_x + (y - y_min) * scale
+            sy = off_y + (x - x_min) * scale
             return sx, sy
 
-        palette = ("#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd")
+        canvas.create_text(8, height - 6, anchor="sw", fill="#555555", font=("", 7),
+                           text="● CG   ▲ ponto neutro   ■ trem   ━ hélice   ▨ comando (atrás da dobradiça)")
+
+        # Okabe–Ito: distinguíveis também para daltônicos.
+        palette = ("#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9")
         for index, surface in enumerate(drawable):
             colour = palette[index % len(palette)]
             mirrors = (1.0, -1.0) if surface.symmetric else (1.0,)
@@ -1951,14 +1959,65 @@ class AircraftTab(BaseTab):
                     flat, outline=colour, fill=colour, stipple="gray25", width=2
                 )
 
-        cg = to_screen(0.0, self.aircraft.cg_x)
-        canvas.create_oval(
-            cg[0] - 4, cg[1] - 4, cg[0] + 4, cg[1] + 4,
-            fill="#B22222", outline="#B22222",
-        )
-        canvas.create_text(
-            cg[0] + 14, cg[1], text="CG", fill="#B22222", font=("", 8), anchor="w"
-        )
+        # Comandos: o trecho atrás da dobradiça, hachurado, com o nome.
+        for surface in drawable:
+            mirrors = (1.0, -1.0) if surface.symmetric else (1.0,)
+            for item in surface.controls:
+                y0 = max(item.y_start, surface.sections[0].y)
+                y1 = min(item.y_end, surface.sections[-1].y)
+                if y1 <= y0:
+                    continue
+                ys_ctrl = [y0 + (y1 - y0) * k / 8 for k in range(9)]
+                for mirror in mirrors:
+                    hinge, trail = [], []
+                    for y in ys_ctrl:
+                        chord, offset = surface.interpolate(y)[:2]
+                        x_le = surface.position[0] + offset
+                        hinge.append(to_screen(mirror * y, x_le + item.hinge_chord * chord))
+                        trail.append(to_screen(mirror * y, x_le + chord))
+                    flat = [c for pt in hinge + trail[::-1] for c in pt]
+                    canvas.create_polygon(flat, outline="#D55E00", fill="#D55E00", stipple="gray50", width=1)
+                mid = to_screen(0.5 * (y0 + y1), surface.position[0] + surface.interpolate(0.5 * (y0 + y1))[1]
+                                + surface.interpolate(0.5 * (y0 + y1))[0])
+                canvas.create_text(mid[0], mid[1] + 9, text=item.name, fill="#D55E00", font=("", 7))
+
+        def marker(x: float, label: str, colour: str, shape: str = "oval", dashed: bool = False) -> None:
+            px, py = to_screen(0.0, x)
+            if shape == "oval":
+                canvas.create_oval(px - 4, py - 4, px + 4, py + 4, fill=colour, outline=colour)
+            elif shape == "triangle":
+                canvas.create_polygon(px, py - 5, px - 5, py + 4, px + 5, py + 4, fill=colour, outline=colour)
+            else:
+                canvas.create_rectangle(px - 4, py - 4, px + 4, py + 4, outline=colour, width=2,
+                                        dash=(2, 2) if dashed else None)
+            canvas.create_text(px + 10, py, text=label, fill=colour, font=("", 8), anchor="w")
+
+        marker(self.aircraft.cg_x, "CG", "#B22222")
+        # Ponto neutro da última análise desta geometria.
+        result = getattr(self, "last_result", None)
+        polar = getattr(result, "polar", None)
+        np_x = getattr(polar, "neutral_point", None)
+        try:
+            if np_x is not None and math.isfinite(float(np_x)):
+                marker(float(np_x), "PN (última análise)", "#0072B2", "triangle")
+        except (TypeError, ValueError):
+            pass
+        perf = self.app.app_config.performance
+        gear_x = float(getattr(perf.flight, "main_gear_x_m", 0.0) or 0.0)
+        if gear_x > 0:
+            marker(gear_x, "trem principal", "#555555", "square")
+        # Disco da hélice (esteira ligada).
+        slip = getattr(perf, "slipstream", None)
+        if slip is not None and getattr(slip, "enabled", False):
+            diameter = float(slip.diameter_m or 0.0) or float(
+                getattr(getattr(perf.propulsion, "propeller", None), "diameter_m", 0.0) or 0.0)
+            if diameter > 0:
+                for sgn in ((1.0, -1.0) if getattr(slip, "count", 1) > 1 else (1.0,)):
+                    yc = sgn * float(slip.y_m)
+                    a = to_screen(yc - diameter / 2, float(slip.x_m))
+                    b = to_screen(yc + diameter / 2, float(slip.x_m))
+                    canvas.create_line(a[0], a[1], b[0], b[1], fill="#CC79A7", width=4)
+                canvas.create_text(b[0] + 6, b[1], text="hélice", fill="#CC79A7", font=("", 8), anchor="w")
 
 
 def _format_list(values: Any) -> str:

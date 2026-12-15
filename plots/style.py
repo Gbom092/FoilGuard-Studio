@@ -230,7 +230,45 @@ def _report_look(fig: Figure, cfg):
             t.set_math_fontfamily(mf)
 
 
+#: Sufixo da cópia "viva" da figura, aberta interativa na aba (zoom, valores).
+LIVE_SUFFIX = ".fig.pickle"
+
+
+def live_path(png: Path | str) -> Path:
+    """Cópia viva numa subpasta ``_interativo`` (não polui a pasta das figuras)."""
+    p = Path(png)
+    return p.parent / "_interativo" / (p.stem + LIVE_SUFFIX)
+
+
+def _save_live(fig: Figure, fname) -> None:
+    """Grava a figura serializada junto do PNG, para a aba mostrá-la interativa."""
+    if getattr(_LOCAL, "busy", False) or not isinstance(fname, (str, Path)):
+        return
+    path = Path(fname)
+    if path.suffix.lower() != ".png":
+        return
+    try:
+        import pickle
+
+        target = live_path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with open(target, "wb") as fh:
+            pickle.dump(fig, fh, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception as exc:  # noqa: BLE001 - figura com algo não serializável: fica só o PNG
+        logger.debug("Figura %s sem cópia interativa: %s", path.name, exc)
+        try:
+            live_path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _savefig(self: Figure, fname, *args, **kwargs):
+    result = _savefig_formats(self, fname, *args, **kwargs)
+    _save_live(self, fname)
+    return result
+
+
+def _savefig_formats(self: Figure, fname, *args, **kwargs):
     cfg = _FIG_STATE["cfg"]
     if (cfg is None or not getattr(cfg, "report_style", False) or getattr(_LOCAL, "busy", False)
             or not isinstance(fname, (str, Path))):

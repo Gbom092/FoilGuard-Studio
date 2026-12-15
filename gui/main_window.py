@@ -41,10 +41,15 @@ class MainWindow(tk.Tk):
     """
 
     def __init__(self, config_path: Optional[Path | str] = None) -> None:
+        from gui.hidpi import apply_scaling
+
         super().__init__()
+        self.ui_scale = apply_scaling(self)
         self.title("FoilGuard Studio")
-        self.geometry(prefs.get("geometry") or "1360x880")
-        self.minsize(1100, 700)
+        s = self.ui_scale
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(prefs.get("geometry") or f"{min(int(1360 * s), sw - 40)}x{min(int(880 * s), sh - 80)}")
+        self.minsize(min(int(1100 * s), sw - 40), min(int(700 * s), sh - 80))
         if prefs.get("zoomed"):
             try:
                 self.state("zoomed")
@@ -59,6 +64,7 @@ class MainWindow(tk.Tk):
         self.active = ActiveProfile(self)
         self.cost_factors = dict(prefs.get("cost_factors", {}) or {})
         self.advanced_mode = tk.BooleanVar(value=bool(prefs.get("advanced_mode", False)))
+        self.full_text = tk.BooleanVar(value=bool(prefs.get("full_text", False)))
 
         prepare_workspace(self.app_config)
         setup_logging(
@@ -127,6 +133,7 @@ class MainWindow(tk.Tk):
             ]),
             ("Exibir", [
                 ("check", "Modo avançado (todas as opções)", self._advanced_toggled, "Ctrl+M", self.advanced_mode),
+                ("check", "Explicações completas nas abas", self._full_text_toggled, None, self.full_text),
                 ("check", "Modo noturno", self._toggle_dark, "Ctrl+D", self.dark_mode),
             ]),
             ("Ajuda", [
@@ -761,6 +768,9 @@ class MainWindow(tk.Tk):
         from gui.field_help import attach_all
 
         attach_all(self)
+        from gui import compact_text
+
+        compact_text.apply(self, not self.full_text.get())
         self._advanced = AdvancedMode(self)
         self._advanced.apply(self.advanced_mode.get())
         last = prefs.get("last_tab")
@@ -773,6 +783,15 @@ class MainWindow(tk.Tk):
         if not prefs.get("env_checked"):
             prefs.set("env_checked", True)
             self.show_environment(first_run=True)
+
+    def _full_text_toggled(self) -> None:
+        from gui import compact_text
+
+        on = bool(self.full_text.get())
+        prefs.set("full_text", on)
+        n = compact_text.apply(self, not on)
+        self.status.set("Explicações completas nas abas." if on else
+                        f"{n} explicação(ões) encurtada(s): passe o mouse no ⓘ para ler tudo.")
 
     def set_advanced(self, advanced: bool) -> None:
         self.advanced_mode.set(bool(advanced))
@@ -935,8 +954,11 @@ class MainWindow(tk.Tk):
         attr = getattr(tab, "_attr_name", type(tab).__name__)
         reports = (getattr(result, "outputs", {}) or {}).get("report") or []
         started = time.time() - seconds
+        outputs = getattr(result, "outputs", {}) or {}
+        tables = [str(p) for files in outputs.values() if isinstance(files, (list, tuple))
+                  for p in files if str(p).lower().endswith(".csv")]
         record(self.app_config, attr, getattr(tab, "title_text", attr), started, seconds, summary, numbers,
-               reports[0] if reports else None)
+               reports[0] if reports else None, tables=tables)
         estimate = getattr(tab, "_last_estimate", None)
         if estimate is not None and seconds > 5:
             raw = estimate.seconds / (self.cost_factors.get(attr) or 1.0)
@@ -1009,5 +1031,8 @@ def launch(config_path: Optional[Path | str] = None) -> None:
     Args:
         config_path: Configuração inicial opcional.
     """
+    from gui.hidpi import enable_dpi_awareness
+
+    enable_dpi_awareness()
     window = MainWindow(config_path)
     window.mainloop()

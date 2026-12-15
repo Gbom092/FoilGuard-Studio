@@ -33,7 +33,8 @@ def test_padrao_de_relatorio_grava_pdf_e_restaura_a_figura(tmp_path):
         fig.savefig(tmp_path / "f.png")
         after = (fig.get_size_inches().tolist(), ax.xaxis.label.get_text(), ax.xaxis.label.get_fontsize())
         assert before == after
-        assert {p.suffix for p in tmp_path.iterdir()} == {".png", ".pdf", ".svg"}
+        assert {p.suffix for p in tmp_path.iterdir() if p.is_file()} == {".png", ".pdf", ".svg"}
+        assert (tmp_path / "_interativo" / "f.fig.pickle").is_file()   # cópia viva para a aba
         from PIL import Image
 
         width_cm = Image.open(tmp_path / "f.png").size[0] / 300 * 2.54
@@ -49,7 +50,7 @@ def test_desligado_nao_muda_nada(tmp_path):
     ax.plot([0, 1])
     fig.savefig(tmp_path / "g.png")
     plt.close(fig)
-    assert [p.name for p in tmp_path.iterdir()] == ["g.png"]
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == ["g.png"]
 
 
 def test_relatorio_consolidado(tmp_path):

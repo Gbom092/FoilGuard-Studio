@@ -261,8 +261,8 @@ class LogPanel(ttk.Frame):
         "DEBUG": "#888888",
         "INFO": "#1a1a1a",
         "WARNING": "#B8860B",
-        "ERROR": "#C0392B",
-        "CRITICAL": "#C0392B",
+        "ERROR": "#9E1F63",
+        "CRITICAL": "#9E1F63",
     }
 
     def __init__(self, master: tk.Misc, height: int = 12) -> None:

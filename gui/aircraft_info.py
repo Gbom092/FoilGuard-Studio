@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import tkinter as tk
 from tkinter import ttk
+
+from gui.palette import OFF, ON
 from typing import Any, List, Optional
 
 from gui.widgets import PADDING
@@ -162,7 +164,7 @@ class LinkedAnalysesBox(ttk.LabelFrame):
                                 command=lambda it=item, p=proxy: self._toggle(it, p)).grid(
                     row=i, column=0, sticky="w", padx=6, pady=1)
             state = tk.StringVar(value="")
-            state_label = ttk.Label(self, textvariable=state, font=("", 8, "bold"), width=9)
+            state_label = ttk.Label(self, textvariable=state, font=("", 8, "bold"), width=12)
             state_label.grid(row=i, column=1, sticky="w", padx=(6, 0))
             detail = tk.StringVar(value="")
             ttk.Label(self, textvariable=detail, foreground="#666666", font=("", 8)).grid(
@@ -198,8 +200,9 @@ class LinkedAnalysesBox(ttk.LabelFrame):
                 except Exception:  # noqa: BLE001
                     pass
                 on = bool(proxy.get())
-            state.set(("sempre" if item.get("var") is None else "ligado") if on else "desligado")
-            state_label.configure(foreground="#2E6B30" if on else "#888888")
+            # Símbolo junto da cor: ● ligado, ○ desligado (não depende de enxergar o verde).
+            state.set(("● sempre" if item.get("var") is None else "● ligado") if on else "○ desligado")
+            state_label.configure(foreground=ON if on else OFF)
             try:
                 detail.set(item["detail"]() if item.get("detail") else "")
             except Exception:  # noqa: BLE001

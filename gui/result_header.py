@@ -11,6 +11,8 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
+from gui.palette import ERROR, OK, WARN
+
 Action = Tuple[str, Callable[[], None]]
 RowAction = Tuple[str, Callable[[Any], None]]
 
@@ -74,7 +76,7 @@ class ResultHeader(ttk.Frame):
     def show_error(self, message: str) -> None:
         self._clear()
         self.icon.set("✗")
-        self.icon_label.configure(foreground="#B3261E")
+        self.icon_label.configure(foreground=ERROR)
         self.status_text.set("Não terminou")
         self.summary.set(message)
         self.failures_link.grid()
@@ -86,7 +88,7 @@ class ResultHeader(ttk.Frame):
         self._clear()
         ok = failures == 0
         self.icon.set("✓" if ok else "⚠")
-        self.icon_label.configure(foreground="#1F7A3F" if ok else "#B35400")
+        self.icon_label.configure(foreground=OK if ok else WARN)
         minutes, secs = divmod(int(round(seconds)), 60)
         took = f"{minutes} min {secs:02d} s" if minutes else f"{secs} s"
         self.status_text.set(f"Concluído em {took}")

@@ -147,7 +147,7 @@ def plot_takeoff_forces(
         top.axvline(runway_m, color="#444444", linestyle=":", lw=1.2,
                     label=f"fim da pista ({runway_m:.0f} m)")
     if np.isfinite(run.ground_roll_m):
-        top.axvline(run.ground_roll_m, color="#2CA02C", linestyle="-.", lw=1.0,
+        top.axvline(run.ground_roll_m, color="#555555", linestyle="-.", lw=1.0,
                     label=f"rotação ({run.ground_roll_m:.1f} m)")
     top.set_ylabel("Altura [m]")
     top.set_title(

@@ -112,11 +112,20 @@ class FigureGallery(ttk.Frame):
         self.combo.bind("<<ComboboxSelected>>", lambda _e: self._select(self.combo.current()))
         self.caption = tk.StringVar(value="")
         ttk.Label(bar, textvariable=self.caption, foreground="#666666").grid(row=0, column=3, padx=6)
-        ttk.Button(bar, text="Abrir", command=self._open).grid(row=0, column=4)
+        self.live = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="Interativo", variable=self.live,
+                        command=lambda: self._render(force=True)).grid(row=0, column=4, padx=(0, 6))
+        ttk.Button(bar, text="Abrir", command=self._open).grid(row=0, column=5)
 
         self.canvas = tk.Canvas(self, highlightthickness=0, background="white")
         self.canvas.grid(row=1, column=0, sticky="nsew")
         self.canvas.bind("<Configure>", lambda _e: self._schedule_render())
+        # Figura viva (matplotlib com barra de zoom/arrasto e leitura de valores).
+        self.live_frame = ttk.Frame(self)
+        self.live_frame.rowconfigure(0, weight=1)
+        self.live_frame.columnconfigure(0, weight=1)
+        self._live_path = None
+        self._live_widgets = None
         self._empty_text = empty_text
         self._show_empty()
 
@@ -176,11 +185,73 @@ class FigureGallery(ttk.Frame):
                 pass
         self._resize_job = self.after(120, self._render)
 
-    def _render(self) -> None:
+    def _live_file(self, path: Path):
+        from plots.style import live_path
+
+        lp = live_path(path)
+        return lp if lp.is_file() and lp.stat().st_mtime >= path.stat().st_mtime - 5 else None
+
+    def _show_live(self, path: Path) -> bool:
+        """Mostra a figura viva; ``False`` se não houver (ou não abrir)."""
+        lp = self._live_file(path) if self.live.get() else None
+        if lp is None:
+            return False
+        if self._live_path == lp and self._live_widgets is not None:
+            return True
+        try:
+            import pickle
+
+            from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+
+            with open(lp, "rb") as fh:
+                fig = pickle.load(fh)
+        except Exception:  # noqa: BLE001 - versão diferente do matplotlib etc.: fica o PNG
+            return False
+        self._drop_live()
+        canvas = FigureCanvasTkAgg(fig, master=self.live_frame)
+        canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
+        toolbar = NavigationToolbar2Tk(canvas, self.live_frame, pack_toolbar=False)
+        toolbar.update()
+        toolbar.grid(row=1, column=0, sticky="ew")
+        canvas.draw_idle()
+        self._live_path = lp
+        self._live_widgets = (canvas, toolbar, fig)
+        return True
+
+    def _drop_live(self) -> None:
+        if self._live_widgets is not None:
+            canvas, toolbar, fig = self._live_widgets
+            for w in (canvas.get_tk_widget(), toolbar):
+                try:
+                    w.destroy()
+                except tk.TclError:
+                    pass
+            try:
+                import matplotlib.pyplot as plt
+
+                plt.close(fig)
+            except Exception:  # noqa: BLE001
+                pass
+        self._live_widgets = None
+        self._live_path = None
+
+    def _render(self, force: bool = False) -> None:
         self._resize_job = None
         if self._current is None:
+            self._drop_live()
+            self.live_frame.grid_remove()
+            self.canvas.grid()
             self._show_empty()
             return
+        if force:
+            self._drop_live()
+        if self._show_live(self._current):
+            self.canvas.grid_remove()
+            self.live_frame.grid(row=1, column=0, sticky="nsew")
+            return
+        self._drop_live()
+        self.live_frame.grid_remove()
+        self.canvas.grid()
         w = self.canvas.winfo_width()
         h = self.canvas.winfo_height()
         if w < 20 or h < 20:

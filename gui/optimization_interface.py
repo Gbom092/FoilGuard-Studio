@@ -102,7 +102,7 @@ class OptimizationTab(BaseTab):
         ).grid(row=4, column=0, columnspan=2, sticky="w", padx=6)
         ttk.Label(
             algo_box, text=("✔ " if available else "✘ ") + status, wraplength=520,
-            foreground="#1F7A1F" if available else "#B35900", font=("", 8), justify="left",
+            foreground="#1F5FA6" if available else "#B35400", font=("", 8), justify="left",
         ).grid(row=5, column=0, columnspan=2, sticky="w", padx=6, pady=(0, 4))
         self._prefilter_available = available
         algo_box.columnconfigure(1, weight=1)

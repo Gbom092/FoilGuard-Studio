@@ -61,9 +61,13 @@ class Sidebar(ttk.Frame):
         self._labels = {}
         self._lock = False
         style = ttk.Style(self)
-        style.configure("Nav.Treeview", rowheight=24, borderwidth=0)
+        style.configure("Nav.Treeview", borderwidth=0)
+        from gui.hidpi import fix_row_heights
+
+        fix_row_heights(self)
+        width = int(230 * max(1.0, float(self.winfo_fpixels("1i")) / 96.0))
         self.tree = ttk.Treeview(self, show="tree", selectmode="browse", style="Nav.Treeview")
-        self.tree.column("#0", width=230, stretch=True)
+        self.tree.column("#0", width=width, stretch=True)
         scroll = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)

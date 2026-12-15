@@ -34,6 +34,8 @@ class RunRecord:
     report: str = ""
     config_file: str = ""
     path: str = ""
+    #: Cópias das tabelas (CSV) desta execução, para comparar curvas depois.
+    tables: List[str] = field(default_factory=list)
 
     @property
     def when(self) -> str:
@@ -45,7 +47,8 @@ def folder(outputs_dir: str | Path) -> Path:
 
 
 def record(config: AppConfig, tab: str, title: str, started: float, seconds: float, summary: str,
-           numbers: Dict[str, float], report: Optional[str | Path] = None) -> Optional[RunRecord]:
+           numbers: Dict[str, float], report: Optional[str | Path] = None,
+           tables: Optional[List[str | Path]] = None) -> Optional[RunRecord]:
     """Grava uma execução. Falhas de disco não interrompem nada (devolve ``None``)."""
     root = folder(config.runtime.outputs_dir)
     try:
@@ -57,11 +60,28 @@ def record(config: AppConfig, tab: str, title: str, started: float, seconds: flo
             base = root / f"{stamp}_{tab}_{k}"
             k += 1
         cfg_path = config.save(base.with_suffix(".yaml"))
+        # As tabelas são regravadas a cada execução com o mesmo nome: guarda
+        # uma cópia, senão duas execuções comparariam o mesmo arquivo.
+        kept: List[str] = []
+        csvs = [Path(t) for t in (tables or []) if str(t).lower().endswith(".csv")]
+        if csvs:
+            import shutil
+
+            tdir = Path(str(base) + "_tabelas")
+            tdir.mkdir(parents=True, exist_ok=True)
+            for src in csvs[:12]:
+                try:
+                    if src.is_file() and src.stat().st_size < 5_000_000:
+                        dst = tdir / src.name
+                        shutil.copy2(src, dst)
+                        kept.append(str(dst))
+                except OSError:
+                    continue
         rec = RunRecord(tab=tab, title=title, started=started, seconds=seconds, summary=summary,
                         numbers={k: float(v) for k, v in numbers.items()},
                         active_airfoil=config.project.active_airfoil, project=config.project.name,
                         report=str(report or ""), config_file=str(cfg_path),
-                        path=str(base.with_suffix(".json")))
+                        path=str(base.with_suffix(".json")), tables=kept)
         Path(rec.path).write_text(json.dumps(asdict(rec), indent=2, ensure_ascii=False, allow_nan=True),
                                   encoding="utf-8")
         return rec

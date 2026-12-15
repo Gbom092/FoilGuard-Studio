@@ -8,7 +8,7 @@ import tkinter as tk
 import webbrowser
 from pathlib import Path
 from tkinter import messagebox, ttk
-from typing import Any, List, Optional
+from typing import Dict, Any, List, Optional
 
 from gui.widgets import PADDING, LabeledEntry
 
@@ -287,6 +287,104 @@ class CompareWindow(tk.Toplevel):
             rows = [("nenhuma diferença", "", "")]
         for path, va, vb in rows:
             tree2.insert("", "end", values=(path, str(va)[:60], str(vb)[:60]))
+
+        curves = ttk.Frame(nb)
+        nb.add(curves, text="  Curvas  ")
+        CurveCompare(curves, a, b).pack(fill="both", expand=True)
+        nb.select(curves if (getattr(a, "tables", None) and getattr(b, "tables", None)) else res)
+
+
+def read_csv_columns(path: str) -> Dict[str, List[float]]:
+    """Colunas numéricas de um CSV (vírgula ou ponto e vírgula; decimal com ponto ou vírgula)."""
+    import csv
+
+    text = Path(path).read_text(encoding="utf-8-sig", errors="replace")
+    dialect = ";" if text.count(";") > text.count(",") else ","
+    rows = list(csv.reader(text.splitlines(), delimiter=dialect))
+    if len(rows) < 2:
+        return {}
+    head = [h.strip() for h in rows[0]]
+    cols: Dict[str, List[float]] = {h: [] for h in head}
+    for row in rows[1:]:
+        for h, cell in zip(head, row):
+            try:
+                cols[h].append(float(cell.replace(",", ".") if dialect == ";" else cell))
+            except ValueError:
+                cols[h].append(float("nan"))
+    return {h: v for h, v in cols.items() if v and sum(math.isfinite(x) for x in v) >= 2}
+
+
+class CurveCompare(ttk.Frame):
+    """Duas execuções na mesma figura: escolhe a tabela, o eixo x e o eixo y."""
+
+    def __init__(self, master: tk.Misc, a: Any, b: Any) -> None:
+        super().__init__(master)
+        self.a, self.b = a, b
+        ta = {Path(p).name: p for p in getattr(a, "tables", []) or [] if Path(p).is_file()}
+        tb = {Path(p).name: p for p in getattr(b, "tables", []) or [] if Path(p).is_file()}
+        self.common = sorted(set(ta) & set(tb))
+        self.ta, self.tb = ta, tb
+        if not self.common:
+            ttk.Label(self, padding=12, wraplength=760, justify="left", text=(
+                "Estas execuções não têm tabelas em comum guardadas. As cópias das tabelas entram no histórico "
+                "a partir desta versão: rode de novo as duas situações para comparar as curvas.")).pack(anchor="w")
+            return
+        bar = ttk.Frame(self, padding=(6, 6))
+        bar.pack(fill="x")
+        self.table = tk.StringVar(value=self.common[0])
+        self.xcol, self.ycol = tk.StringVar(), tk.StringVar()
+        ttk.Label(bar, text="Tabela").pack(side="left")
+        tcombo = ttk.Combobox(bar, textvariable=self.table, values=self.common, state="readonly", width=30)
+        tcombo.pack(side="left", padx=(4, 12))
+        ttk.Label(bar, text="x").pack(side="left")
+        self.xcombo = ttk.Combobox(bar, textvariable=self.xcol, state="readonly", width=14)
+        self.xcombo.pack(side="left", padx=(4, 12))
+        ttk.Label(bar, text="y").pack(side="left")
+        self.ycombo = ttk.Combobox(bar, textvariable=self.ycol, state="readonly", width=14)
+        self.ycombo.pack(side="left", padx=4)
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+        from matplotlib.figure import Figure
+
+        self.fig = Figure(figsize=(7, 4.2), dpi=100, layout="constrained")
+        self.ax = self.fig.add_subplot()
+        self.canvas = FigureCanvasTkAgg(self.fig, master=self)
+        self.canvas.get_tk_widget().pack(fill="both", expand=True)
+        tb_ = NavigationToolbar2Tk(self.canvas, self, pack_toolbar=False)
+        tb_.update()
+        tb_.pack(fill="x")
+        tcombo.bind("<<ComboboxSelected>>", lambda _e: self._load())
+        self.xcombo.bind("<<ComboboxSelected>>", lambda _e: self._draw())
+        self.ycombo.bind("<<ComboboxSelected>>", lambda _e: self._draw())
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            self.da = read_csv_columns(self.ta[self.table.get()])
+            self.db = read_csv_columns(self.tb[self.table.get()])
+        except OSError:
+            self.da, self.db = {}, {}
+        cols = [c for c in self.da if c in self.db]
+        self.xcombo["values"] = self.ycombo["values"] = cols
+        if cols:
+            prefer_x = next((c for c in cols if c.lower() in ("alpha", "alfa", "α", "y_m", "y", "v_ms")), cols[0])
+            prefer_y = next((c for c in cols if c.upper() in ("CL", "CD", "CL_CD")), cols[min(1, len(cols) - 1)])
+            self.xcol.set(prefer_x)
+            self.ycol.set(prefer_y)
+        self._draw()
+
+    def _draw(self) -> None:
+        self.ax.clear()
+        x, y = self.xcol.get(), self.ycol.get()
+        for data, label, colour, style in ((self.da, f"A ({self.a.when})", "#0072B2", "-"),
+                                           (self.db, f"B ({self.b.when})", "#D55E00", "--")):
+            if x in data and y in data:
+                self.ax.plot(data[x], data[y], style, color=colour, marker="o", ms=3, label=label)
+        self.ax.set_xlabel(x)
+        self.ax.set_ylabel(y)
+        self.ax.grid(alpha=0.3)
+        if self.ax.lines:
+            self.ax.legend()
+        self.canvas.draw_idle()
 
 
 # --------------------------------------------------------------------------- #

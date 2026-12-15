@@ -346,6 +346,28 @@ perfil só ficam agrupadas em *Ferramentas de um perfil* (recolhido).
   dinâmica (Desempenho). Embaixo ficam as páginas *Detalhes* (as tabelas de
   sempre), *Gráficos* e *Log*; durante a execução aparecem o progresso e o
   log.
+- **Gráficos interativos:** toda figura gravada pelo programa ganha uma cópia
+  "viva" (`_interativo/<nome>.fig.pickle`, ao lado do PNG). Com *Interativo*
+  marcado, a página Gráficos abre a figura de verdade, com a barra do
+  matplotlib: zoom, arrasto, voltar e os valores x, y sob o cursor. Sem a
+  cópia (figuras antigas), mostra o PNG.
+- **Tela nítida no Windows:** o programa avisa o Windows de que lida com a
+  escala de tela (125–200 %) e acerta a escala do Tk e a altura das linhas das
+  tabelas; sem isso, o Windows esticava a janela e tudo ficava borrado.
+- **Cores seguras para daltonismo:** estado sempre com símbolo (✓ ⚠ ✗ ● ○) e
+  cores da paleta de Okabe e Ito: azul = feito, laranja = atenção, magenta
+  escuro = erro (`gui/palette.py`); "ligado" continua verde, agora com ●.
+- **Explicações compactas:** os parágrafos de ajuda das abas mostram só a
+  primeira frase e um ⓘ; o texto inteiro aparece ao passar o mouse (e está no
+  manual, F1). *Exibir › Explicações completas nas abas* volta ao texto todo.
+- **Planta da Geometria:** centrada, com os comandos hachurados atrás da
+  dobradiça (com o nome), CG, ponto neutro da última análise, trem principal
+  (quando informado) e o disco da hélice com a esteira ligada.
+- **Comparar execuções:** no Histórico, selecione duas (Ctrl + clique) e
+  *Comparar*: números, o que mudou na configuração e a página **Curvas**, que
+  sobrepõe as duas execuções (escolha a tabela e as colunas x e y, por exemplo
+  α × CL da polar 3D). Cada execução guarda uma cópia das tabelas dela no
+  histórico.
 - **Gráficos na própria aba:** à direita, as páginas *Resultados*, *Gráficos*
   e *Log*. Ao terminar, a aba abre em *Gráficos (N)* com as figuras que a
   execução gravou (lista no topo, ◀ ▶ para passar, *Abrir* em tamanho real).
