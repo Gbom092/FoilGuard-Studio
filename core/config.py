@@ -848,6 +848,10 @@ class WavinessConfig:
     #: Fator aplicado ao intradorso em relação ao extradorso (1.0 = simétrico,
     #: 0.0 = apenas extradorso, negativo = abaulamento oposto).
     lower_surface_factor: float = 1.0
+    #: Fator do extradorso (1.0 = para fora, como o filme estufado; negativo =
+    #: para dentro, como o filme puxado para a cavidade entre as nervuras;
+    #: 0.0 = só o intradorso).
+    upper_surface_factor: float = 1.0
     #: Número de meias-ondas, usado apenas quando a geometria real (corda e
     #: espaçamento de nervuras) não é informada.
     n_half_waves: int = 1
@@ -1218,8 +1222,28 @@ class PropellerConfig:
     static_thrust_n: float = 0.0
     static_rpm: float = 0.0
     installed_efficiency: float = 0.88
+    #: Forma das curvas CT(J), CP(J): ``linear`` (padrão), ``bemt`` (elemento
+    #: de pá) ou ``apc`` (tabela PER3 da APC em ``apc_file``).
+    coefficients: str = "linear"
+    blades: int = 2
+    chord_scale: float = 1.0
+    apc_file: str = ""
+    #: Tabela da pá para a BEMT (``r/R, c/R, β [°]``); vazio = pá genérica.
+    blade_file: str = ""
+    #: Perfil da pá (nome NACA, .dat da pasta ou caminho) para as polares.
+    blade_airfoil: str = ""
+    #: Polares das seções na BEMT: ``generic``, ``neuralfoil`` ou ``xfoil``.
+    section_polars: str = "generic"
 
     def validate(self) -> None:
+        if self.section_polars not in ("generic", "neuralfoil", "xfoil"):
+            raise ConfigError("propeller.section_polars deve ser generic, neuralfoil ou xfoil.")
+        if self.coefficients not in ("linear", "bemt", "apc"):
+            raise ConfigError("propeller.coefficients deve ser linear, bemt ou apc.")
+        if self.coefficients == "apc" and not self.apc_file:
+            raise ConfigError("propeller: escolha o arquivo PER3 da APC (ou outra forma das curvas).")
+        if not 1 <= int(self.blades) <= 6:
+            raise ConfigError("propeller.blades fora de 1 a 6.")
         if self.diameter_m <= 0:
             raise ConfigError("propeller.diameter_m deve ser positivo.")
         if self.pitch_m <= 0:
@@ -1552,6 +1576,12 @@ class Analysis3DConfig:
     crosswind_check: bool = True
     beta_max_deg: float = 15.0
     beta_step_deg: float = 2.5
+    #: Fuselagem no VLM: linha de dipolos de corpo esbelto que dá o upwash na
+    #: raiz da asa e o sidewash na deriva (além do momento de Munk).
+    fuselage_vlm: bool = False
+    #: Iterações de alinhamento da esteira com o escoamento local (0 = esteira
+    #: rígida na direção do escoamento livre, como no VLM2 do XFLR5).
+    wake_relax: int = 0
 
     def alphas(self) -> List[float]:
         """Ângulos da varredura."""
@@ -1586,6 +1616,8 @@ class Analysis3DConfig:
             )
         if self.beta_step_deg <= 0:
             raise ConfigError("analysis3d.beta_step_deg deve ser positivo.")
+        if not 0 <= int(self.wake_relax) <= 5:
+            raise ConfigError("analysis3d.wake_relax deve estar entre 0 e 5.")
 
 
 @dataclass
@@ -1636,15 +1668,43 @@ class ConfigurationOptimizerConfig:
     min_static_margin: float = 0.05
     max_static_margin: float = 0.25
     max_stall_position: float = 0.55
+    #: Exige que a aeronave rode na decolagem com a carga que leva. O mínimo é
+    #: ``flight.rotation_accel_deg_s2``.
+    check_rotation: bool = True
 
     objective: str = "payload"
     max_iterations: int = 25
     population: int = 8
     alpha_step: float = 2.0
     seed: int = 20260818
+    #: Pontuação da competição (objetivo ``score``). Variáveis: ``carga``
+    #: [kg], ``vazia`` [kg], ``total`` [kg], ``envergadura`` [m], ``area``
+    #: [m²], ``margem``, ``clmax``, ``ld`` (CL/CD máx.), ``estol`` (posição
+    #: relativa) e ``v_estol`` [m/s]. Funções: min, max, abs, sqrt, log, exp.
+    score_expression: str = "carga"
+    #: Guarda todas as avaliações e monta a frente de Pareto carga útil ×
+    #: margem estática × envergadura.
+    pareto: bool = True
+    #: ``de``: evolução diferencial no mérito escalar; ``nsga2``: NSGA-II
+    #: multiobjetivo (carga útil ↑, margem ↑, envergadura ↓) com dominância
+    #: restrita; o melhor mérito viável da frente final sai como resultado.
+    algorithm: str = "de"
+    #: Pré-triagem por modelo substituto (RBF sobre as avaliações já feitas):
+    #: candidatos claramente piores que a mediana não rodam o VLM.
+    surrogate: bool = True
+    #: Processos em paralelo na busca (0 = os da execução, ``runtime.n_workers``).
+    workers: int = 0
 
     def validate(self) -> None:
-        if self.objective not in ("payload", "efficiency"):
+        if self.workers < 0:
+            raise ConfigError("configuration_optimizer.workers não pode ser negativo.")
+        if self.algorithm not in ("de", "nsga2"):
+            raise ConfigError("configuration_optimizer.algorithm deve ser de ou nsga2.")
+        if self.objective == "score":
+            from core.score_expr import check_expression
+
+            check_expression(self.score_expression)
+        if self.objective not in ("payload", "efficiency", "score"):
             raise ConfigError("configuration_optimizer.objective inválido.")
         if len(self.twist_range) != 2 or self.twist_range[0] >= self.twist_range[1]:
             raise ConfigError("configuration_optimizer.twist_range inválido.")
@@ -1790,6 +1850,8 @@ class SlipstreamConfig:
         swirl: Considera a rotação da esteira.
         count: 1 (hélice única) ou 2 (bimotor espelhado em y).
         counter_rotating: No bimotor, hélices girando em sentidos opostos.
+        model: ``disco`` (disco atuador uniforme) ou ``bemt`` (velocidade
+            induzida e swirl com a distribuição radial da BEMT da hélice).
     """
 
     enabled: bool = False
@@ -1804,8 +1866,15 @@ class SlipstreamConfig:
     swirl: bool = True
     count: int = 1
     counter_rotating: bool = False
+    model: str = "disco"
+    #: Eixo da esteira curvando com α/β e descendo com o downwash da asa.
+    curved: bool = True
+    #: Força normal da hélice em α e β (soma em CL e desestabiliza Cm/Cn).
+    normal_force: bool = True
 
     def validate(self) -> None:
+        if self.model not in ("disco", "bemt"):
+            raise ConfigError("slipstream.model deve ser 'disco' ou 'bemt'.")
         if self.rotation not in ("horário", "anti-horário"):
             raise ConfigError("slipstream.rotation deve ser 'horário' ou 'anti-horário'.")
         if self.count not in (1, 2):
@@ -2073,6 +2142,262 @@ class FlightConfig:
 
 
 @dataclass
+class Studies3DConfig:
+    """Estudos sobre a aeronave 3D (convergência do VLM, aeroelasticidade,
+    robustez, vista 3D/exportação e CFD 3D)."""
+
+    vlm_alpha: float = 4.0
+    vlm_ratio: float = 2.0
+    #: Polares do XFLR5 (ou tabelas alpha/CL/CD/Cm) sobrepostas à polar 3D.
+    xflr_files: List[str] = field(default_factory=list)
+    ae_speed_ms: float = 0.0              # 0 = velocidade de cruzeiro (Voo) ou a da análise 3D
+    ae_load_factor: float = 1.0
+    ae_mass_kg: float = 0.0               # 0 = vazia + carga útil da última análise
+    ae_ei_root: float = 0.0               # 0 = da longarina dimensionada (Estrutura)
+    ae_gj_root: float = 0.0
+    ae_elastic_axis: float = 0.30
+    ae_section_cm: float = -0.05
+    ae_exponent: float = 3.0
+    ae_wing_mass_kg: float = 0.0
+    #: Flutter flexão-torção (p-k) junto da aeroelasticidade estática.
+    fl_enabled: bool = True
+    fl_cg_chord: float = 0.40            # CG da seção da asa [fração da corda]
+    fl_gyration: float = 0.5             # raio de giração em torno do eixo elástico [semicordas]
+    fl_v_max: float = 0.0                # 0 = 2,5×VD
+    fl_n_bending: int = 3                # modos de flexão da viga (EF)
+    fl_n_torsion: int = 2                # modos de torção da viga (EF)
+    mc_samples: int = 200
+    mc_sigma_cg: float = 0.005
+    mc_sigma_mass: float = 0.10
+    mc_sigma_cd0: float = 0.003
+    mc_sigma_cl: float = 0.04
+    mc_payload: bool = True
+    mc_target_kg: float = 0.0
+    mc_seed: int = 7
+    mc_vlm: bool = True                  # trim pelo VLM em cada amostra (profundor, carga na EH, CD trimado)
+    mc_sigma_tail_inc: float = 0.0       # σ da incidência de montagem do profundor [°]
+    view_alpha: float = 4.0
+    view_wake: bool = True
+    view_color: str = "dcp"               # dcp | cl | nenhum
+    dxf_ribs: int = 0
+    dxf_spar_x: float = 0.25
+    dxf_spar_w_mm: float = 10.0
+    dxf_spar_h_mm: float = 0.0
+    stl_fuselage: bool = True
+    cfd3d_speed_ms: float = 0.0           # 0 = velocidade da análise 3D
+    cfd3d_alphas: List[float] = field(default_factory=lambda: [0.0, 4.0, 8.0])
+    cfd3d_cells_per_chord: float = 2.0
+    cfd3d_level_min: int = 3
+    cfd3d_level_max: int = 4
+    cfd3d_layers: int = 3
+    cfd3d_iterations: int = 1500
+    cfd3d_procs: int = 1
+    cfd3d_beta: float = 0.0                # derrapagem [°] (≠ 0: modelo inteiro)
+    cfd3d_target_yplus: float = 30.0       # 0 = camadas por espessura relativa
+    cfd3d_wake_level: int = 3
+    cfd3d_ramp: int = 300
+    cfd3d_continuation: bool = True
+    cfd3d_start_alpha: float = 2.0
+    cfd3d_retry: bool = True
+    cfd3d_sample_cp: bool = True
+    cfd3d_compare_panels: bool = True
+    cfd3d_gci: bool = False
+    cfd3d_gci_alpha: float = 4.0
+    #: Método de painéis 3D com espessura.
+    pan_alphas: List[float] = field(default_factory=lambda: [0.0, 4.0, 8.0])
+    pan_chord: int = 12                    # painéis por face na corda
+    pan_span_factor: float = 1.0           # × faixas da superfície na envergadura
+    pan_fuselage: bool = False
+    pan_viscous: bool = True               # acoplamento com as polares 2D (perfil, estol)
+    #: Simulação 6-DOF de decolagem e pouso.
+    sim_mode: str = "decolagem"            # decolagem | pouso | ambos
+    sim_payload_kg: float = -1.0           # < 0 = a carga útil da última análise
+    sim_vr_factor: float = 1.10
+    sim_theta_rotation_deg: float = 10.0
+    sim_rotation_rate_deg_s: float = 12.0
+    sim_theta_climb_deg: float = 8.0
+    sim_target_height_m: float = 5.0
+    sim_crosswind_ms: float = 0.0
+    sim_gust_ms: float = 0.0
+    sim_gust_start_s: float = 2.0
+    sim_gust_length_s: float = 1.0
+    sim_gear: str = "triciclo"
+    sim_pilot: str = "adaptativo"       # adaptativo (inversão dinâmica) | fixo (PID)
+    sim_gear_height_m: float = 0.12
+    sim_gear_track_m: float = 0.0
+    sim_third_wheel_x_m: float = 0.0       # 0 = estimado
+    sim_approach_height_m: float = 10.0
+    sim_glide_deg: float = 4.0
+    sim_flare_height_m: float = 0.8
+
+    def validate(self) -> None:
+        if self.vlm_ratio <= 1.05:
+            raise ConfigError("studies3d.vlm_ratio deve ser maior que 1.")
+        if self.ae_load_factor <= 0:
+            raise ConfigError("studies3d.ae_load_factor deve ser positivo.")
+        if not 0.0 < self.ae_elastic_axis < 1.0:
+            raise ConfigError("studies3d.ae_elastic_axis fora de (0, 1).")
+        if self.mc_samples < 10 or self.mc_samples > 20000:
+            raise ConfigError("studies3d.mc_samples fora de 10 a 20000.")
+        if min(self.mc_sigma_cg, self.mc_sigma_mass, self.mc_sigma_cd0, self.mc_sigma_cl) < 0:
+            raise ConfigError("studies3d: incertezas não podem ser negativas.")
+        if self.sim_mode not in ("decolagem", "pouso", "ambos"):
+            raise ConfigError("studies3d.sim_mode deve ser decolagem, pouso ou ambos.")
+        if self.sim_pilot not in ("adaptativo", "fixo"):
+            raise ConfigError("studies3d.sim_pilot deve ser adaptativo ou fixo.")
+        if self.sim_gear not in ("triciclo", "convencional"):
+            raise ConfigError("studies3d.sim_gear deve ser triciclo ou convencional.")
+        if self.sim_gear_height_m <= 0:
+            raise ConfigError("studies3d.sim_gear_height_m deve ser positivo.")
+        if self.cfd3d_level_max < self.cfd3d_level_min:
+            raise ConfigError("studies3d: nível de refino máximo menor que o mínimo.")
+
+
+@dataclass
+class ControlSizingConfig:
+    """Dimensionamento das superfícies de comando.
+
+    Attributes:
+        aileron, elevator, rudder: Quais comandos dimensionar.
+        pitch_roll: Quem arfa e rola: vazio escolhe pela aeronave (elevon sem
+            empenagem horizontal), ``separados`` ou ``elevon``.
+        elevon_y0_min, elevon_y0_max: Onde o elevon pode começar (fração da
+            semienvergadura); ele termina na mesma faixa do aileron.
+        flap_min, flap_max: Faixa da corda móvel (fração da corda).
+        deflection_min, deflection_max: Faixa do curso [°].
+        aileron_y0_min, aileron_y0_max: Onde o aileron pode começar (fração
+            da semienvergadura).
+        aileron_y1_min, aileron_y1_max: Onde ele pode terminar.
+        tail_free_span: Deixa profundor e leme não ocuparem a envergadura
+            inteira da empenagem.
+        resize_tail: Deixa mudar a área da empenagem quando o comando sozinho
+            não cumpre os requisitos.
+        tail_area_min, tail_area_max: Faixa da área, em fração da atual.
+        cn_beta_min: Estabilidade direcional mínima [/rad]; zero não exige.
+        roll_helix: Ângulo de hélice pb/2V mínimo.
+        crosswind_ms: Vento de través na rotação [m/s]; zero usa o da missão
+            (ou 3 m/s, se ela não tiver).
+        stall_reach: ``alcanca`` exige que o profundor leve a aeronave ao
+            CLmax; ``evita``, que o curso acabe 1° antes; vazio não exige.
+        max_usage: Fração do curso que trimagem e través podem consumir.
+        servo_kgfcm: Torque do servo disponível [kgf·cm]; zero não limita.
+        weight_area, weight_torque, weight_deflection: Pesos do objetivo.
+    """
+
+    aileron: bool = True
+    elevator: bool = True
+    rudder: bool = True
+    #: "" (automático), "separados" (aileron e profundor) ou "elevon".
+    pitch_roll: str = ""
+    elevon_y0_min: float = 0.10
+    elevon_y0_max: float = 0.75
+    flap_min: float = 0.18
+    flap_max: float = 0.42
+    deflection_min: float = 12.0
+    deflection_max: float = 25.0
+    aileron_y0_min: float = 0.40
+    aileron_y0_max: float = 0.85
+    aileron_y1_min: float = 0.88
+    aileron_y1_max: float = 0.97
+    tail_free_span: bool = False
+    resize_tail: bool = True
+    tail_area_min: float = 0.7
+    tail_area_max: float = 1.6
+    cn_beta_min: float = 0.05
+    roll_helix: float = 0.07
+    #: Profundor e estol: "" (não exige), "alcanca" ou "evita".
+    stall_reach: str = ""
+    crosswind_ms: float = 0.0
+    max_usage: float = 0.75
+    servo_kgfcm: float = 0.0
+    weight_area: float = 1.0
+    weight_torque: float = 0.5
+    weight_deflection: float = 0.15
+
+    def uses_elevon(self, aircraft) -> bool:
+        """Elevon no lugar de aileron e profundor, nesta aeronave?"""
+        if not (self.aileron or self.elevator):
+            return False
+        return self.pitch_roll == "elevon" or (not self.pitch_roll and aircraft.horizontal_tail is None)
+
+    def validate(self) -> None:
+        if not 0.10 <= self.flap_min < self.flap_max <= 0.50:
+            raise ConfigError("control_sizing: corda móvel fora de 10 a 50 % ou faixa invertida.")
+        if not 3.0 <= self.deflection_min < self.deflection_max <= 35.0:
+            raise ConfigError("control_sizing: curso fora de 3 a 35° ou faixa invertida.")
+        if not 0.0 <= self.aileron_y0_min <= self.aileron_y0_max < self.aileron_y1_min <= self.aileron_y1_max <= 1.0:
+            raise ConfigError("control_sizing: faixas do aileron na envergadura inconsistentes (o começo tem de "
+                              "ficar antes do fim, entre 0 e 1).")
+        if self.pitch_roll not in ("", "separados", "elevon"):
+            raise ConfigError("control_sizing.pitch_roll deve ser vazio, separados ou elevon.")
+        if not 0.0 <= self.elevon_y0_min <= self.elevon_y0_max < self.aileron_y1_min:
+            raise ConfigError("control_sizing: faixa do começo do elevon inconsistente (tem de ficar antes do fim).")
+        if not 0.4 <= self.tail_area_min <= 1.0 <= self.tail_area_max <= 3.0:
+            raise ConfigError("control_sizing: a área da empenagem vai de 40 a 100 % (mínima) e de 100 a 300 % "
+                              "(máxima) da atual.")
+        if self.stall_reach not in ("", "alcanca", "evita"):
+            raise ConfigError("control_sizing.stall_reach deve ser vazio, alcanca ou evita.")
+        if self.cn_beta_min < 0:
+            raise ConfigError("control_sizing.cn_beta_min não pode ser negativo.")
+        if not 0.1 <= self.max_usage <= 1.0:
+            raise ConfigError("control_sizing.max_usage fora de 10 a 100 %.")
+        if min(self.roll_helix, self.crosswind_ms, self.servo_kgfcm, self.weight_area, self.weight_torque,
+               self.weight_deflection) < 0:
+            raise ConfigError("control_sizing: valores não podem ser negativos.")
+
+
+@dataclass
+class FlightShowConfig:
+    """Voo simulado em 3D: capítulos e hipóteses."""
+
+    speed_ms: float = 0.0                  # 0 = cruzeiro de Desempenho, ou máx. L/D (mín. 1,3 Vs)
+    propwash: bool = True                  # jato da hélice sobre profundor e leme
+    takeoff: bool = True
+    modes: bool = True
+    wakes: bool = True
+    stall: bool = True
+    stall_asymmetry_deg: float = 0.5       # diferença de incidência entre as semiasas no estol
+    stall_hold_s: float = 3.6              # tempo mantendo o estol para testar o aileron
+    stall_bank_deg: float = 15.0           # inclinação pedida para cada lado no estol
+    gust: bool = True
+    gust_up_ms: float = 3.0                # rajada vertical 1−cos (positiva = para cima)
+    gust_side_ms: float = 3.0              # rajada lateral 1−cos (positiva = da direita)
+    gust_length_s: float = 0.6
+    landing: bool = True
+
+    def validate(self) -> None:
+        if self.speed_ms < 0:
+            raise ConfigError("flight_show.speed_ms não pode ser negativo.")
+        if abs(self.stall_asymmetry_deg) > 5:
+            raise ConfigError("flight_show.stall_asymmetry_deg fora de −5 a 5°.")
+        if not (0.2 <= self.stall_hold_s <= 10 and 0 <= self.stall_bank_deg <= 45):
+            raise ConfigError("flight_show: estol mantido de 0,2 a 10 s e inclinação de 0 a 45°.")
+        if not 0.1 <= self.gust_length_s <= 5 or max(abs(self.gust_up_ms), abs(self.gust_side_ms)) > 20:
+            raise ConfigError("flight_show: rajada de 0,1 a 5 s e de até 20 m/s.")
+        if not (self.takeoff or self.modes or self.wakes or self.stall or self.gust or self.landing):
+            raise ConfigError("flight_show: escolha ao menos um capítulo.")
+
+
+@dataclass
+class StallFixConfig:
+    """Correção automática do estol: limites das mudanças na asa."""
+
+    twist: bool = True
+    twist_max_deg: float = 6.0             # maior torção extra na ponta
+    taper: bool = True
+    tip_ratio_max: float = 1.0             # maior corda da ponta / corda da raiz
+    tip_airfoil: str = ""                  # perfil a testar na ponta (vazio = não testa)
+
+    def validate(self) -> None:
+        if not 0.5 <= self.twist_max_deg <= 12:
+            raise ConfigError("stall_fix.twist_max_deg fora de 0,5 a 12°.")
+        if not 0.2 <= self.tip_ratio_max <= 1.0:
+            raise ConfigError("stall_fix.tip_ratio_max fora de 20 a 100 %.")
+        if not (self.twist or self.taper or self.tip_airfoil.strip()):
+            raise ConfigError("stall_fix: escolha ao menos uma mudança.")
+
+
+@dataclass
 class PerformanceConfig:
     """Configuração completa do módulo de desempenho de missão."""
 
@@ -2089,6 +2414,10 @@ class PerformanceConfig:
     slipstream: SlipstreamConfig = field(default_factory=SlipstreamConfig)
     drag: DragConfig = field(default_factory=DragConfig)
     hinge: HingeConfig = field(default_factory=HingeConfig)
+    studies3d: Studies3DConfig = field(default_factory=Studies3DConfig)
+    control_sizing: ControlSizingConfig = field(default_factory=ControlSizingConfig)
+    flight_show: FlightShowConfig = field(default_factory=FlightShowConfig)
+    stall_fix: StallFixConfig = field(default_factory=StallFixConfig)
     #: Arquivo YAML da aeronave usada pelo módulo 5.
     aircraft_file: str = "config/aeronave.yaml"
 
@@ -2104,6 +2433,9 @@ class PerformanceConfig:
         self.slipstream.validate()
         self.drag.validate()
         self.hinge.validate()
+        self.studies3d.validate()
+        self.control_sizing.validate()
+        self.flight_show.validate()
 
 
 @dataclass
@@ -2406,8 +2738,24 @@ class FlowConfig:
     openfoam_relax_u: float = 0.8
     openfoam_relax_turbulence: float = 0.6
     openfoam_relax_transition: float = 0.6
+    #: Continuação (cada ângulo parte do vizinho convergido), ângulo de
+    #: partida, arranque suave do ângulo que parte do zero (iterações em 1ª
+    #: ordem e fatores U, p, k/ω, Reθt/γ) e interrupção de ciclo oscilatório.
+    openfoam_continuation: bool = True
+    openfoam_start_alpha: float = 3.0
+    openfoam_ramp_iterations: int = 500
+    openfoam_ramp_relax: List[float] = field(default_factory=lambda: [0.55, 0.25, 0.5, 0.45])
+    openfoam_oscillation_abort: bool = True
+    #: Passo adaptativo (refina perto do estol e para depois dele) e ramo de
+    #: descida da histerese.
+    openfoam_adaptive: bool = True
+    openfoam_hysteresis: bool = False
 
     def validate(self) -> None:
+        if len(self.openfoam_ramp_relax) != 4 or not all(0.05 <= float(v) <= 1.0 for v in self.openfoam_ramp_relax):
+            raise ConfigError("flow.openfoam_ramp_relax: quatro fatores (U, p, k/ω, Reθt/γ) entre 0,05 e 1.")
+        if self.openfoam_ramp_iterations < 0:
+            raise ConfigError("flow.openfoam_ramp_iterations não pode ser negativo.")
         for name in ("openfoam_relax_p", "openfoam_relax_u", "openfoam_relax_turbulence",
                      "openfoam_relax_transition"):
             if not 0.05 <= float(getattr(self, name)) <= 1.0:
@@ -2514,6 +2862,11 @@ class ProjectConfig:
         aircraft: Geometria da aeronave (o mesmo conteúdo do YAML da
             aeronave), guardada **dentro** do projeto. Tem prioridade sobre
             ``performance.aircraft_file`` ao abrir; vazio usa o arquivo.
+        solver: Solver principal das polares 2D: ``xfoil`` ou ``neuralfoil``.
+            Vale para todas as análises que calculam polares (aeronave 3D,
+            estol, voo, missão, sensibilidade, winglet, hélice…), menos a
+            seleção e a otimização (que têm a escolha na aba) e a comparação
+            com o túnel e a validação do CFD (sempre contra o XFOIL).
     """
 
     name: str = ""
@@ -2522,6 +2875,10 @@ class ProjectConfig:
     preset: str = ""
     notes: str = ""
     aircraft: Dict[str, Any] = field(default_factory=dict)
+    solver: str = "xfoil"
+
+
+SOLVERS = ("xfoil", "neuralfoil")
 
 
 @dataclass
@@ -2555,6 +2912,8 @@ class AppConfig:
         self.flow.validate()
         self.neuralfoil.validate()
         self.figures.validate()
+        if self.project.solver not in SOLVERS:
+            raise ConfigError(f"project.solver deve ser um de {SOLVERS}.")
         # O otimizador só é validado quando efetivamente usado, pois um projeto
         # de seleção pura não precisa declarar objetivos.
 
@@ -2700,6 +3059,10 @@ for _klass in (
     DragItemConfig,
     DragConfig,
     HingeConfig,
+    Studies3DConfig,
+    ControlSizingConfig,
+    FlightShowConfig,
+    StallFixConfig,
     AircraftConfig,
     PropulsionConfig,
     MissionConfig,

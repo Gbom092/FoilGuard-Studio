@@ -170,3 +170,20 @@ def test_casos_sem_convergir_sao_refeitos(config):
     pol = sim._retry_failed(req, {"p__rug": Polar("p__rug", {}, status="failed")}, {})
     assert pol["p__rug"].status == "ok" and sim._retried == {"rug": "convergiu"}
     assert sim.runner.calls[0][0].analysis.alpha_step == 0.5
+
+
+def test_flape_sem_polar_avisa_e_nao_finge_sucesso(context, monkeypatch):
+    """XFOIL sem convergir em nenhuma deflexão: erro claro, não τ = nan."""
+    from xfoil import flap_study
+
+    real = flap_study.run_flap_study
+
+    def broken(*a, **k):
+        st = real(*a, **k)
+        for c in st.cases:
+            c.ok = False
+        return st
+
+    monkeypatch.setattr(flap_study, "run_flap_study", broken)
+    with pytest.raises(RuntimeError, match="nenhuma deflexão"):
+        run_flap(context, Airfoil.naca4("2412"), 0.75, [10.0], ch_alphas=(), generate_report=False)

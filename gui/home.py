@@ -13,11 +13,45 @@ from core.config import AppConfig
 from gui.widgets import PADDING, LabeledEntry, ScrollableFrame
 
 
+
+def when_text(when: float) -> str:
+    """``às 14:32`` se foi hoje, ``em 14/12 15:30`` se foi antes (análises salvas com o projeto)."""
+    t = time.localtime(when)
+    if time.strftime("%Y%m%d", t) == time.strftime("%Y%m%d"):
+        return "às " + time.strftime("%H:%M", t)
+    return "em " + time.strftime("%d/%m %H:%M", t)
+
 class ProjectPanel(ttk.LabelFrame):
     """Parâmetros do XFOIL, faixa de α e execução, compartilhados por todas as abas."""
 
     def __init__(self, master: tk.Misc) -> None:
         super().__init__(master, text="Parâmetros do projeto (valem para todas as abas)")
+        #: Chamado com o solver escolhido (a janela principal sincroniza a seleção e a otimização).
+        self.on_solver_change: Optional[Callable[[str], None]] = None
+        sv = ttk.LabelFrame(self, text="Solver principal das polares 2D")
+        sv.pack(fill="x", padx=6, pady=4)
+        self.solver = tk.StringVar(value="xfoil")
+        ttk.Radiobutton(sv, text="XFOIL", value="xfoil", variable=self.solver,
+                        command=self._solver_changed).grid(row=0, column=0, sticky="w", **PADDING)
+        ttk.Radiobutton(sv, text="NeuralFoil (rede treinada no XFOIL, ~100× mais rápida)", value="neuralfoil",
+                        variable=self.solver, command=self._solver_changed).grid(row=0, column=1, columnspan=2,
+                                                                                 sticky="w", **PADDING)
+        ttk.Label(sv, text="Tamanho da rede:").grid(row=1, column=0, sticky="w", **PADDING)
+        self.model_size = tk.StringVar(value="xlarge")
+        self.model_box = ttk.Combobox(sv, textvariable=self.model_size, state="readonly", width=10,
+                                      values=("xxsmall", "xsmall", "small", "medium", "large", "xlarge",
+                                              "xxlarge", "xxxlarge"))
+        self.model_box.grid(row=1, column=1, sticky="w", **PADDING)
+        self.solver_status = tk.StringVar(value="")
+        self.solver_status_label = ttk.Label(sv, textvariable=self.solver_status, font=("", 8))
+        self.solver_status_label.grid(row=1, column=2, sticky="w", **PADDING)
+        ttk.Label(sv, text="Vale para a aeronave 3D (polar, estol, voo, decolagem), missão, sensibilidade, "
+                           "winglet, hélice, esteira, charneira e flape. Mudar aqui muda também a seleção e a "
+                           "otimização, que podem ser trocadas na própria aba. A comparação com o túnel e a do "
+                           "CFD são sempre contra o XFOIL. NeuralFoil: sem Mach, erro de poucos % em CL e CD, "
+                           "menos certo perto do estol.",
+                  foreground="#666666", font=("", 8), wraplength=430, justify="left").grid(
+            row=2, column=0, columnspan=3, sticky="w", padx=8, pady=(0, 4))
         xf = ttk.LabelFrame(self, text="XFOIL")
         xf.pack(fill="x", padx=6, pady=4)
         self.reynolds = LabeledEntry(xf, "Reynolds (análise 2D)", 500000, "float")
@@ -87,7 +121,27 @@ class ProjectPanel(ttk.LabelFrame):
                   foreground="#666666", font=("", 8), wraplength=430, justify="left").grid(
             row=4, column=0, columnspan=2, sticky="w", padx=8, pady=(0, 4))
 
+    def _solver_changed(self, notify: bool = True) -> None:
+        neural = self.solver.get() == "neuralfoil"
+        self.model_box.configure(state="readonly" if neural else "disabled")
+        if neural:
+            from xfoil.neuralfoil_runner import neuralfoil_available
+
+            ok, msg = neuralfoil_available()
+            self.solver_status.set(f"✓ {msg}" if ok else f"⚠ {msg}")
+            try:
+                self.solver_status_label.configure(foreground="" if ok else "#B35400")
+            except tk.TclError:
+                pass
+        else:
+            self.solver_status.set("")
+        if notify and self.on_solver_change is not None:
+            self.on_solver_change(self.solver.get())
+
     def apply(self, config: AppConfig) -> None:
+        config.project.solver = self.solver.get()
+        if self.solver.get() == "neuralfoil":
+            config.neuralfoil.model_size = self.model_size.get()
         config.xfoil.reynolds = self.reynolds.get(config.xfoil.reynolds)
         config.xfoil.ncrit = self.ncrit.get(config.xfoil.ncrit)
         config.xfoil.panels = self.panels.get(config.xfoil.panels)
@@ -115,6 +169,9 @@ class ProjectPanel(ttk.LabelFrame):
         configure_figures(f)
 
     def load(self, config: AppConfig) -> None:
+        self.solver.set(getattr(config.project, "solver", "xfoil") or "xfoil")
+        self.model_size.set(config.neuralfoil.model_size or "xlarge")
+        self._solver_changed(notify=False)
         self.reynolds.set(config.xfoil.reynolds)
         self.ncrit.set(config.xfoil.ncrit)
         self.panels.set(config.xfoil.panels)
@@ -148,7 +205,8 @@ class ProjectPanel(ttk.LabelFrame):
                 return entry.get(default)
             except Exception:  # noqa: BLE001
                 return default
-        return (f"Re 2D {g(self.reynolds, 0):,.0f} · Ncrit {g(self.ncrit, 0):g} · "
+        solver = "NeuralFoil" if self.solver.get() == "neuralfoil" else "XFOIL"
+        return (f"{solver} · Re 2D {g(self.reynolds, 0):,.0f} · Ncrit {g(self.ncrit, 0):g} · "
                 f"α {g(self.alpha_min, 0):g} a {g(self.alpha_max, 0):g}° (passo {g(self.alpha_step, 0):g}°)"
                 ).replace(",", ".")
 
@@ -276,7 +334,7 @@ class HomePage(ttk.Frame):
         if when:
             if active is not None and attr in DEPENDS_ON_PROFILE and active.is_stale(tab):
                 return "⚠ desatualizado: o perfil ativo mudou", "#B35400"
-            return "✓ calculado às " + time.strftime("%H:%M", time.localtime(when)), "#1F5FA6"
+            return "✓ calculado " + when_text(when), "#1F5FA6"
         if tab is not None and not hasattr(tab, "last_success_at"):
             return "ferramenta interativa", "#666666"
         return "○ pendente", "#888888"
@@ -318,6 +376,8 @@ class HomePage(ttk.Frame):
 def status_line(app: Any) -> str:
     """Texto da barra de estado do topo."""
     parts = []
+    solver = getattr(getattr(app.app_config, "project", None), "solver", "xfoil")
+    parts.append("Solver: " + ("NeuralFoil" if solver == "neuralfoil" else "XFOIL"))
     tab = getattr(app, "aircraft_tab", None)
     if tab is not None:
         plane = tab.aircraft

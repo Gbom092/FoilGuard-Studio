@@ -403,7 +403,7 @@ class LiftingSurface:
         root, tip = self.sections[0].y, self.sections[-1].y
         uniform = np.linspace(0.0, 1.0, count + 1)
         if self.span_distribution == "uniform":
-            return root + (tip - root) * uniform
+            return self._snap_to_sections(root + (tip - root) * uniform)
 
         # Cosseno **misturado** com uniforme. O cosseno puro faz a largura do
         # painel de ponta cair com 1/n², de modo que refinar a malha colapsa a
@@ -413,7 +413,33 @@ class LiftingSurface:
         # mantém a largura mínima caindo apenas com 1/n.
         clustered = np.sin(uniform * math.pi / 2.0)
         blended = CLUSTERING * clustered + (1.0 - CLUSTERING) * uniform
-        return root + (tip - root) * blended
+        return self._snap_to_sections(root + (tip - root) * blended)
+
+    def _snap_to_sections(self, stations: np.ndarray) -> np.ndarray:
+        """Põe uma estação em cada seção intermediária (quebra de diedro,
+        enflechamento ou afilamento). Sem isso a faixa que atravessa a quebra
+        vira um painel plano "dobrado", e a posição dela muda com o refino: o
+        CL anda aos saltos em vez de convergir."""
+        st = np.array(stations, float)
+        if len(st) < 3:
+            return st
+        pins = {0: float(st[0]), len(st) - 1: float(st[-1])}
+        for sec in self.sections[1:-1]:
+            free = [i for i in range(1, len(st) - 1) if i not in pins]
+            if not free:
+                break
+            i = min(free, key=lambda k: abs(st[k] - sec.y))
+            pins[i] = float(sec.y)
+        idx = sorted(pins)
+        out = st.copy()
+        for a, b in zip(idx, idx[1:]):
+            ya, yb = pins[a], pins[b]
+            sa, sb = st[a], st[b]
+            for j in range(a, b + 1):
+                # Mantém o espaçamento relativo dentro de cada trecho (sem
+                # criar uma faixa estreita ao lado da quebra).
+                out[j] = ya + (st[j] - sa) / (sb - sa) * (yb - ya) if sb > sa else ya
+        return out
 
     def chord_stations(self, count: Optional[int] = None) -> np.ndarray:
         """Fronteiras dos painéis ao longo da corda, em fração de corda."""
@@ -424,6 +450,41 @@ class LiftingSurface:
 # --------------------------------------------------------------------------- #
 # Fuselagem
 # --------------------------------------------------------------------------- #
+
+
+@dataclass
+class LandingGear:
+    """Trem de pouso (usado na simulação 6-DOF de decolagem e pouso).
+
+    Posições em coordenadas da geometria; ``nan`` (ou zero na bitola e na
+    altura) deixa o simulador estimar. ``static_deflection_m`` define a
+    rigidez de cada roda pela carga estática dela.
+    """
+
+    kind: str = "triciclo"                    # triciclo | convencional
+    main_x: float = float("nan")              # x do trem principal [m]
+    third_x: float = float("nan")             # bequilha / bequilha de cauda [m]
+    track: float = 0.0                        # bitola [m] (0 = 15 % da envergadura)
+    cg_height: float = 0.0                    # altura do CG acima do contato [m] (0 = do estudo)
+    tail_bumper_x: float = float("nan")       # ponto de toque da cauda [m]
+    static_deflection_m: float = 0.02
+    damping_ratio: float = 0.6
+
+    def to_dict(self) -> Dict[str, object]:
+        out: Dict[str, object] = {"kind": self.kind, "track": self.track, "cg_height": self.cg_height,
+                                  "static_deflection_m": self.static_deflection_m,
+                                  "damping_ratio": self.damping_ratio}
+        for k in ("main_x", "third_x", "tail_bumper_x"):
+            v = getattr(self, k)
+            if math.isfinite(v):
+                out[k] = v
+        return out
+
+    def validate(self) -> None:
+        if self.kind not in ("triciclo", "convencional"):
+            raise GeometryError("Trem de pouso: tipo deve ser triciclo ou convencional.")
+        if self.static_deflection_m <= 0:
+            raise GeometryError("Trem de pouso: deflexão estática deve ser positiva.")
 
 
 @dataclass
@@ -445,6 +506,9 @@ class Fuselage:
         extra_cd0: Arrasto de trem de pouso, interferência e antenas, já
             referido à área alar.
         munk_factor: Fator empírico do momento de Munk. Zero desativa.
+        x_nose: Posição do nariz em ``x`` [m]. ``nan`` estima a 30 % do
+            comprimento à frente do bordo de ataque da raiz da asa.
+        z_axis: Altura do eixo da fuselagem [m].
     """
 
     length: float = 1.0
@@ -453,6 +517,23 @@ class Fuselage:
     skin_friction: float = 0.008
     extra_cd0: float = 0.015
     munk_factor: float = 1.0
+    x_nose: float = float("nan")
+    z_axis: float = 0.0
+
+    def nose_x(self, wing_root_x: float = 0.0) -> float:
+        """Nariz em ``x`` [m] (estimado se não informado)."""
+        if math.isfinite(self.x_nose):
+            return float(self.x_nose)
+        return float(wing_root_x - 0.30 * self.length)
+
+    def radius_distribution(self, wing_root_x: float = 0.0, n: int = 41):
+        """Estações ``x`` e raios ``R(x)`` de um corpo de revolução equivalente
+        (forma de Sears–Haack de largura máxima ``max_width``)."""
+        import numpy as np
+
+        xi = np.linspace(0.0, 1.0, n)
+        r = 0.5 * self.max_width * np.clip(4.0 * xi * (1.0 - xi), 0.0, 1.0) ** 0.75
+        return self.nose_x(wing_root_x) + xi * self.length, r
 
     def effective_wetted_area(self) -> float:
         """Área molhada, medida ou estimada [m²]."""
@@ -515,6 +596,7 @@ class Aircraft:
     cg_x: float = 0.10
     cg_z: float = 0.0
     empty_mass_kg: float = 3.0
+    landing_gear: Optional[LandingGear] = None
 
     # -- acesso -------------------------------------------------------------- #
     @property
@@ -582,6 +664,8 @@ class Aircraft:
         self.wing  # dispara erro se não houver asa
         if self.fuselage is not None:
             self.fuselage.validate()
+        if self.landing_gear is not None:
+            self.landing_gear.validate()
         if self.empty_mass_kg <= 0:
             raise GeometryError("Massa vazia deve ser positiva.")
 
@@ -620,8 +704,11 @@ class Aircraft:
                     "skin_friction": self.fuselage.skin_friction,
                     "extra_cd0": self.fuselage.extra_cd0,
                     "munk_factor": self.fuselage.munk_factor,
+                    **({"x_nose": self.fuselage.x_nose} if math.isfinite(self.fuselage.x_nose) else {}),
+                    **({"z_axis": self.fuselage.z_axis} if self.fuselage.z_axis else {}),
                 }
             ),
+            **({"landing_gear": self.landing_gear.to_dict()} if self.landing_gear is not None else {}),
             "surfaces": [
                 {
                     "name": s.name,
@@ -672,6 +759,11 @@ class Aircraft:
                    if k in Fuselage.__dataclass_fields__}
             )
 
+        gear = None
+        if isinstance(data.get("landing_gear"), dict):
+            gear = LandingGear(**{k: (float(v) if k != "kind" else str(v))
+                                  for k, v in data["landing_gear"].items()
+                                  if k in LandingGear.__dataclass_fields__})
         surfaces: List[LiftingSurface] = []
         for raw in data.get("surfaces", []) or []:
             sections = [
@@ -712,6 +804,7 @@ class Aircraft:
             cg_x=float(data.get("cg_x", 0.10)),
             cg_z=float(data.get("cg_z", 0.0)),
             empty_mass_kg=float(data.get("empty_mass_kg", 3.0)),
+            landing_gear=gear,
         )
 
     @classmethod

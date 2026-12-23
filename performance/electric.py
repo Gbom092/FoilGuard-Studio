@@ -139,6 +139,18 @@ class ElectricPropulsion:
 
         self._ct0 = float(propeller.ct_static)
         self._cp0 = float(propeller.cp_static)
+        #: Curva BEMT/APC que dá a **forma** de CT(J) e CP(J); o nível segue
+        #: ``_ct0``/``_cp0`` (e a calibração pela bancada).
+        self.curve = None
+        try:
+            from performance.bemt import curve_for
+
+            self.curve = curve_for(propeller, density)
+        except Exception as exc:  # noqa: BLE001 - arquivo da APC ilegível: volta ao linear
+            logger.warning("Curva da hélice indisponível (%s); usando a forma linear.", exc)
+        if self.curve is not None:
+            self._ct0 = max(self.curve.ct_at(0.0), 1e-4)
+            self._cp0 = max(self.curve.cp_at(0.0), 1e-5)
         self._calibrated = False
         self._calibrate()
 
@@ -240,6 +252,9 @@ class ElectricPropulsion:
 
     def thrust_coefficient(self, advance_ratio: float) -> float:
         """:math:`C_T` na razão de avanço indicada, nunca negativo."""
+        if self.curve is not None:
+            shape = self.curve.ct_at(advance_ratio) / max(self.curve.ct_at(0.0), 1e-9)
+            return float(max(0.0, self._ct0 * shape))
         zero = self._pitch_ratio() * self.propeller.thrust_advance_factor
         if zero <= 0:
             return 0.0
@@ -253,6 +268,9 @@ class ElectricPropulsion:
         20 % representa essa parcela e evita que o equilíbrio de torque perca
         a raiz em velocidades altas.
         """
+        if self.curve is not None:
+            shape = self.curve.cp_at(advance_ratio) / max(self.curve.cp_at(0.0), 1e-9)
+            return float(self._cp0 * max(0.05, shape))
         zero = self._pitch_ratio() * self.propeller.power_advance_factor
         if zero <= 0:
             return self._cp0
@@ -455,6 +473,7 @@ class ElectricPropulsion:
                 f"{self.propeller.pitch_m / 0.0254:.0f} pol"
             ),
             "Calibrada pela bancada": "sim" if self._calibrated else "não",
+            "Curvas CT/CP": self.curve.source if self.curve is not None else "linear",
             "Tração estática [N]": f"{static.thrust_n:.2f}",
             "Rotação estática [RPM]": f"{static.rpm:.0f}",
             "Corrente estática [A]": f"{static.current_a:.1f}",

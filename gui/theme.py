@@ -32,7 +32,7 @@ from core.logging_setup import get_logger
 
 logger = get_logger(__name__)
 
-PREFS_FILE = Path.home() / ".foilguard_studio.json"
+from gui.prefs import PREFS_FILE  # noqa: E402 - um só arquivo de preferências
 
 DARK = {
     "bg": "#1E1F22",        # fundo das janelas

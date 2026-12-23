@@ -87,6 +87,8 @@ def run_configuration_optimization(
         settings,
         progress=reporter.progress,
         cancelled=reporter.cancelled,
+        workers=int(settings.workers) if int(getattr(settings, "workers", 0) or 0) > 0
+        else context.config.runtime.resolved_workers(),
     )
     reporter.message(
         f"{len(optimizer.variables)} variável(is) de projeto; orçamento de "
@@ -155,6 +157,10 @@ def run_configuration_optimization(
     return result
 
 
+def performance_min(context: RunContext) -> float:
+    return float(context.config.performance.flight.rotation_accel_deg_s2)
+
+
 def _build_report(
     context: RunContext,
     before: AircraftPipelineResult,
@@ -205,6 +211,10 @@ def _build_report(
                 f"{settings.min_static_margin} a {settings.max_static_margin}"
             ),
             "Início do estol até |y|/(b/2)": settings.max_stall_position,
+            "Rotação em V_R [°/s²]": (
+                f"{outcome.rotation_accel:.0f} (mínimo {performance_min(context):.0f})"
+                if math.isfinite(outcome.rotation_accel) else "não verificada"
+            ),
             "Objetivo": settings.objective,
         }
     )

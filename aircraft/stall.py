@@ -556,6 +556,7 @@ def map_figure(res: StallResult):
             a2.axvline(hi, color="#E69F00", ls="--", lw=1)
         a2.set_xlabel("|y| / (b/2)")
         a2.set_ylabel("α [°]")
+        a2.grid(False)                      # a grade do tema riscaria o mapa
         a2.set_title("cl/clmax (não linear); linha laranja: fronteira estolada", fontsize=10)
     else:
         a2.axis("off")
@@ -645,6 +646,7 @@ def planform_figure(res: StallResult):
     ax.set_xlabel("y [m]")
     ax.set_ylabel("x [m]")
     kind = "não linear" if nonlinear else "linear"
+    ax.grid(False)
     ax.set_title(f"Ordem do estol em planta ({kind}); cinza = não estola na varredura", fontsize=10)
     return fig
 

@@ -6,7 +6,12 @@ momento aerodinâmico (VLM em efeito solo, profundor no curso máximo de
 cabrar), o da sustentação e do arrasto aplicados no ponto de referência, o
 do peso no CG e o da tração na linha de tração:
 
-.. math:: M_G = M_{ref} + (z_{ref}-z_G)D - (x_{ref}-x_G)L + (x_{CG}-x_G)W - (z_T-z_G)T
+.. math:: M_G = M_{ref} + (z_{ref}-z_G)D - (x_{ref}-x_G)L + (x_{CG}-x_G)W - (z_T-z_G)T + (z_{CG}-z_G)\,m a
+
+O último termo é o da inércia: :math:`G` anda com a aeronave, que ainda está
+acelerando na corrida com :math:`m a = T - D - \mu (W - L)`. Sem ele a tração
+inteira apareceria como momento de picar em torno do trem, mesmo passando
+pelo CG, e quase nenhum avião leve rodaria no papel.
 
 e :math:`\ddot\theta = M_G / (I_{yy} + m\,r_{CG,G}^2)`. A rotação é possível
 quando :math:`\ddot\theta` passa do mínimo pedido (Sadraey, *Aircraft
@@ -100,7 +105,7 @@ class ControlAuthority:
 
 
 def _gear_moment(solver, aircraft, alpha, deflections, speed, rho, polar_curve, mass, cg, gear, thrust, z_t,
-                 iyy) -> float:
+                 iyy, friction: float = 0.05) -> float:
     """θ̈ [°/s²] em torno do trem principal."""
     sol = solver.solve(alpha, deflections=deflections)
     s, c = aircraft.reference_area, aircraft.reference_chord
@@ -111,7 +116,9 @@ def _gear_moment(solver, aircraft, alpha, deflections, speed, rho, polar_curve, 
     xg, zg = gear
     m_ref = q * s * c * sol.cm
     w = mass * G
-    m_g = (m_ref + (z_ref - zg) * drag - (x_ref - xg) * lift + (cg[0] - xg) * w - (z_t - zg) * thrust)
+    accel_force = thrust - drag - friction * max(w - lift, 0.0)
+    m_g = (m_ref + (z_ref - zg) * drag - (x_ref - xg) * lift + (cg[0] - xg) * w - (z_t - zg) * thrust
+           + (cg[1] - zg) * accel_force)
     i_g = iyy + mass * ((cg[0] - xg) ** 2 + (cg[1] - zg) ** 2)
     return math.degrees(m_g / i_g)
 
@@ -123,7 +130,11 @@ def analyze_control(aircraft, polar_curve, roles: Dict[str, str], wb, perf, dyn,
 
     pitch, roll, yaw = roles.get("pitch", ""), roles.get("roll", ""), roles.get("yaw", "")
     mac = aircraft.wing.mean_aerodynamic_chord
-    gear_x = cfg.main_gear_x_m if cfg.main_gear_x_m != 0 else wb.loaded.cg_x + 0.15 * mac
+    lg = getattr(aircraft, "landing_gear", None)
+    if lg is not None and math.isfinite(getattr(lg, "main_x", float("nan"))):
+        gear_x = float(lg.main_x)                  # trem definido na Geometria vale primeiro
+    else:
+        gear_x = cfg.main_gear_x_m if cfg.main_gear_x_m != 0 else wb.loaded.cg_x + 0.15 * mac
     gear = (gear_x, -perf_cfg.wing_height_m)
     res = ControlAuthority(pitch, roll, yaw, v_rotation, cfg.rotation_accel_deg_s2, gear_x)
     iyy = wb.inertia[1]
@@ -134,6 +145,7 @@ def analyze_control(aircraft, polar_curve, roles: Dict[str, str], wb, perf, dyn,
         return t if electric else t * sigma
 
     # -- rotação ---------------------------------------------------------- #
+    mu = float(getattr(perf_cfg, "rolling_friction", 0.05))
     if pitch:
         ground = ControlAnalyzer(aircraft, ground_height=perf_cfg.wing_height_m)
         der = ground.derivative(pitch, perf_cfg.ground_alpha_deg)
@@ -151,7 +163,7 @@ def analyze_control(aircraft, polar_curve, roles: Dict[str, str], wb, perf, dyn,
             cg = (case.cg_x, case.cg_z)
             m = case.mass_kg
             acc = np.array([_gear_moment(ground.solver, aircraft, perf_cfg.ground_alpha_deg, {pitch: delta_vlm}, v, rho,
-                                         polar_curve, m, cg, gear, thrust_at(v), cfg.thrust_line_z_m, iyy)
+                                         polar_curve, m, cg, gear, thrust_at(v), cfg.thrust_line_z_m, iyy, mu)
                             for v in speeds])
             at_vr = float(np.interp(v_rotation, speeds, acc))
             okv = speeds[acc >= cfg.rotation_accel_deg_s2]
@@ -161,7 +173,7 @@ def analyze_control(aircraft, polar_curve, roles: Dict[str, str], wb, perf, dyn,
         xs = np.linspace(wb.loaded.cg_x - 0.6 * mac, gear_x - 0.01 * mac, 40)
         acc = np.array([_gear_moment(ground.solver, aircraft, perf_cfg.ground_alpha_deg, {pitch: delta_vlm}, v_rotation,
                                      rho, polar_curve, mass, (x, wb.loaded.cg_z), gear, thrust_at(v_rotation),
-                                     cfg.thrust_line_z_m, iyy) for x in xs])
+                                     cfg.thrust_line_z_m, iyy, mu) for x in xs])
         good = xs[acc >= cfg.rotation_accel_deg_s2]
         res.forward_cg_limit = float(good.min()) if good.size else float("nan")
         for r in res.rotation:

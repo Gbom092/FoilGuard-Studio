@@ -103,3 +103,82 @@ def apply_washout(app: Any, tip_twist_deg: float) -> None:
     tab._refresh_all()
     app.goto("geometry_page")
     app.status.set(f"Washout de {tip_twist_deg:+.1f}° na ponta aplicado; rode Polar e estabilidade de novo.")
+
+
+# --------------------------------------------------------------------------- #
+# Winglet / endplate na geometria
+# --------------------------------------------------------------------------- #
+
+def current_winglet(app: Any) -> str:
+    """Nomes das superfícies de winglet na geometria atual ('' se não houver)."""
+    from aircraft.winglet import WINGLET_NAMES
+
+    plane = getattr(getattr(app, "aircraft_tab", None), "aircraft", None)
+    if plane is None:
+        return ""
+    return ", ".join(s.name for s in plane.surfaces if s.name in WINGLET_NAMES)
+
+
+def _winglet_airfoil_ok(app: Any, name: str, source_folder: Optional[str]) -> str:
+    """Garante o perfil do winglet na pasta de perfis da aeronave; devolve um aviso ('' se ok)."""
+    import re
+
+    from pipelines.winglet import _winglet_airfoil
+
+    tab = app.aircraft_tab
+    folder = Path(tab.folder_var.get() or "")
+    key = "".join(ch for ch in name.lower() if ch.isalnum())
+    if re.fullmatch(r"naca\d{4}", key):
+        return ""
+    if folder.is_dir() and _winglet_airfoil(name, folder) is not None:
+        return ""
+    found = _winglet_airfoil(name, Path(source_folder)) if source_folder else None
+    src = getattr(found, "source", None)
+    if src is not None and Path(src).is_file() and folder.is_dir():
+        shutil.copy2(src, folder / Path(src).name)
+        return f" O perfil {name} foi copiado para {folder.name}."
+    return (f" Atenção: o perfil {name} não está em {folder.name or 'perfis 3D'}; o winglet fica sem correção "
+            "viscosa até você pôr o .dat lá.")
+
+
+def apply_winglet(app: Any, design: Any, n_span: int = 6, source_folder: Optional[str] = None,
+                  confirm: bool = True) -> bool:
+    """Põe o winglet/endplate na geometria **atual** da aeronave (substitui um anterior)."""
+    from aircraft.winglet import attach_winglets
+
+    tab = getattr(app, "aircraft_tab", None)
+    if tab is None or design is None:
+        return False
+    before = current_winglet(app)
+    if confirm and not messagebox.askyesno(
+            "Winglet na geometria",
+            f"Colocar na geometria atual:\n\n{design.label()}\n\n"
+            + (f"Substitui o que já está lá ({before}). " if before else "")
+            + "O resto da geometria fica como está. Depois rode Polar e estabilidade de novo e salve o "
+              "projeto para manter."):
+        return False
+    try:
+        tab.aircraft = attach_winglets(tab.aircraft, design, int(n_span))
+    except Exception as exc:  # noqa: BLE001
+        messagebox.showerror("Winglet na geometria", f"Não foi possível montar o winglet: {exc}")
+        return False
+    note = _winglet_airfoil_ok(app, design.airfoil, source_folder)
+    tab._refresh_all()
+    app.goto("geometry_page")
+    app.status.set(f"Winglet na geometria: {design.label()}.{note} Rode Polar e estabilidade de novo.")
+    return True
+
+
+def remove_winglet(app: Any) -> bool:
+    from aircraft.winglet import strip_winglets
+
+    tab = getattr(app, "aircraft_tab", None)
+    names = current_winglet(app)
+    if tab is None or not names:
+        return False
+    if not messagebox.askyesno("Winglet na geometria", f"Tirar da geometria: {names}?"):
+        return False
+    tab.aircraft = strip_winglets(tab.aircraft)
+    tab._refresh_all()
+    app.status.set("Winglet retirado da geometria. Rode Polar e estabilidade de novo.")
+    return True

@@ -2,16 +2,12 @@ r"""Relatório consolidado do projeto, na ordem do relatório técnico.
 
 Junta os últimos resultados de cada etapa da sessão num documento LaTeX só:
 
-1. Metodologia e parâmetros (avaliador, Reynolds, faixa de α, presets)
-2. Seleção do perfil (TOPSIS)
-3. Otimização do perfil
-4. Flape
-5. Sensibilidade construtiva
-6. Aeronave: polar, polar de arrasto, estol, hélice, winglet
-7. Estabilidade estática e dinâmica, esteira × profundor
-8. Controle e charneira
-9. Peso e balanceamento, desempenho, diagrama V-n
-10. Missão: carga útil
+metodologia, seleção, otimização, sensibilidade, CFD 2D, geometria, polar,
+hélice, winglet, estol, downwash, estabilidade estática, ventos laterais,
+controle, dinâmica, decolagem, cruzeiro e V-n (a ordem do fluxo do relatório
+de aerodinâmica; catálogo em ``iolayer.report_sections``). Cada seção traz as
+condições da análise e a data do resultado; os resultados ficam guardados em
+disco a cada execução, então o relatório não depende da sessão.
 
 Figuras e tabelas são numeradas pelo LaTeX (``\caption`` + ``\label``), com
 lista de figuras e de tabelas no início, e cada seção cita as suas pelo número
@@ -30,12 +26,7 @@ from iolayer import latex
 from iolayer.latex import Section, escape
 
 
-def escape_math(text: str) -> str:
-    """Escapa para LaTeX deixando em modo matemático CL, CD, CM, α… (``CL × α`` → ``$C_L$ × $\\alpha$``)."""
-    from plots.style import to_math
-
-    pieces = to_math(str(text)).split("$")
-    return "".join(f"${p}$" if k % 2 else escape(p) for k, p in enumerate(pieces))
+from iolayer.latex import escape_math  # noqa: E402,F401 - reexportado (usado por outros módulos)
 
 
 class MathSection(Section):
@@ -280,11 +271,27 @@ def _cross_refs(section: Section) -> str:
     return ("Os resultados desta etapa estão n" + " e n".join(parts) + ".\n") if parts else ""
 
 
+def _conditions(section: Section) -> str:
+    import time
+
+    items = list(getattr(section, "conditions", []) or [])
+    when = getattr(section, "when", 0.0) or 0.0
+    if not items and not when:
+        return ""
+    out = "\\paragraph{Condições da análise.}"
+    if when:
+        out += " Resultado de " + time.strftime("%d/%m/%Y %H:%M", time.localtime(when)) + "."
+    out += "\n"
+    if items:
+        out += "\\begin{itemize}\n" + "\n".join(f"  \\item {escape_math(i)}" for i in items) + "\n\\end{itemize}\n"
+    return out + "\n"
+
+
 def render(section: Section) -> str:
     head = f"\\section{{{escape(section.title)}}}\n\\label{{sec:{section.key}}}\n"
     intro = escape(section.intro) + "\n\n" if section.intro else ""
-    return (head + intro + _cross_refs(section) + "\n[completar: discussão dos resultados para o projeto]\n\n"
-            + "\n".join(section.blocks))
+    return (head + intro + _conditions(section) + _cross_refs(section)
+            + "\n[completar: discussão dos resultados para o projeto]\n\n" + "\n".join(section.blocks))
 
 
 def write_project(sections: List[Section], out_dir: Path, title: str, author: str = "[completar]") -> Path:
@@ -292,15 +299,14 @@ def write_project(sections: List[Section], out_dir: Path, title: str, author: st
     out = Path(out_dir)
     (out / "secoes").mkdir(parents=True, exist_ok=True)
     (out / "figuras").mkdir(parents=True, exist_ok=True)
+    from iolayer.report_sections import prefix_figures
+
     inputs = []
-    used = set()
     for k, sec in enumerate(sections, start=1):
         _prefer_vector(sec)
+        prefix_figures(sec)
         for f in sec.figures:
-            target = out / "figuras" / f.name
-            if f.name in used and f.resolve() != target.resolve():
-                continue
-            used.add(f.name)
+            target = out / "figuras" / f"{sec.key}__{f.name}"
             if f.resolve() != target.resolve():
                 shutil.copy2(f, target)
         name = f"{k:02d}_{sec.key}"
@@ -314,68 +320,61 @@ def write_project(sections: List[Section], out_dir: Path, title: str, author: st
     return main
 
 
-def collect(app: Any) -> List[Section]:
-    """Seções na ordem do relatório técnico, com o que rodou na sessão."""
-    def last(attr: str):
-        return getattr(getattr(app, attr, None), "last_result", None)
+def write_package(sections: List[Section], out_dir: Path) -> Path:
+    """Figuras e tabelas soltas para colar no template do relatório da equipe.
 
-    out: List[Section] = []
-    cfg = app.app_config
-    evaluators = {}
-    if last("selection_tab") is not None:
-        evaluators["seleção"] = "NeuralFoil" if cfg.topsis.evaluator == "neuralfoil" else "XFOIL"
-    if last("optimization_tab") is not None:
-        evaluators["otimização"] = "NeuralFoil (avaliador único)" if cfg.optimizer.evaluator == "neuralfoil" \
-            else "XFOIL"
-    out.append(method_section(cfg, evaluators))
-    for attr, fn in (("selection_tab", selection_section), ("optimization_tab", optimization_section),
-                     ("flap_tab", flap_section), ("sensitivity_tab", sensitivity_section)):
-        res = last(attr)
-        if res is not None:
-            try:
-                sec = fn(res)
-            except Exception:  # noqa: BLE001 - uma etapa ruim não derruba o relatório
-                sec = None
-            if sec is not None:
-                out.append(sec)
+    Em ``pacote/``: cada tabela num ``tabelas/<etapa>_<n>.tex`` e cada figura
+    num ``figuras_tex/<etapa>_<n>.tex`` (ambiente completo, com legenda e
+    rótulo), as figuras em ``figuras/`` e um ``indice.tex`` com os
+    ``\\input`` na ordem do fluxo. A largura das figuras é a macro
+    ``\\fglargura`` (padrão ``\\linewidth``), para ajustar num lugar só.
+    Chame depois de :func:`write_project`, que já trocou as figuras pelos PDF
+    e prefixou os nomes.
+    """
+    import re
 
-    aircraft_dir = Path(cfg.runtime.outputs_dir) / "aircraft"
-    base = last("aircraft_tab")
-    if base is not None and getattr(base, "polar", None) is not None:
-        out += latex.aircraft_sections(base)
-    for attr, fn in (("drag_tab", latex.drag_polar_section),):
-        extra = last(attr)
-        if extra is not None and getattr(extra, "result", None) is not None:
-            out.append(fn(extra))
-    stall = getattr(last("stall_tab"), "result", None)
-    if stall is not None:
-        out.append(latex.stall_section(stall, aircraft_dir / "estol" / "figuras"))
-    extra = last("slipstream_tab")
-    if extra is not None and getattr(extra, "result", None) is not None:
-        out.append(latex.slipstream_section(extra))
-    wing = getattr(last("winglet_tab"), "study", None)
-    if wing is not None:
-        out.append(latex.winglet_section(wing, aircraft_dir / "winglet" / "figuras"))
-    wake = getattr(last("tail_wake_tab"), "result", None)
-    if wake is not None:
-        out.append(latex.tail_wake_section(wake, aircraft_dir / "esteira_profundor" / "figuras"))
-    flight = last("flight_tab")
-    flight_secs = latex.flight_sections(flight) if flight is not None else []
-    order = {"dinamica": 0, "controle": 1, "peso": 2, "desempenho": 3, "vn": 4}
-    flight_secs.sort(key=lambda s: order.get(s.key, 9))
-    stab = [s for s in flight_secs if s.key in ("dinamica", "controle")]
-    perf = [s for s in flight_secs if s.key not in ("dinamica", "controle")]
-    out += stab
-    extra = last("hinge_tab")
-    if extra is not None and getattr(extra, "result", None) is not None:
-        out.append(latex.hinge_section(extra))
-    out += perf
-    mission = last("mission_tab")
-    if mission is not None:
-        sec = mission_section(mission)
-        if sec is not None:
-            out.append(sec)
+    root = Path(out_dir) / "pacote"
+    for sub in ("tabelas", "figuras_tex", "figuras"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    index = ["% Gerado pelo FoilGuard Studio: figuras e tabelas soltas.",
+             "% Use \\input{pacote/indice} ou cada arquivo separado.",
+             "\\providecommand{\\fglargura}{\\linewidth}", ""]
+    for sec in sections:
+        for f in sec.figures:
+            target = root / "figuras" / f"{sec.key}__{f.name}" if not f.name.startswith(f"{sec.key}__") else \
+                root / "figuras" / f.name
+            if f.is_file() and f.resolve() != target.resolve():
+                shutil.copy2(f, target)
+        text = "\n".join(sec.blocks)
+        tables = re.findall(r"\\begin\{table\}.*?\\end\{table\}", text, flags=re.S)
+        figs = re.findall(r"\\begin\{figure\}.*?\\end\{figure\}", text, flags=re.S)
+        if not tables and not figs:
+            continue
+        index.append(f"% --- {sec.title}")
+        for k, t in enumerate(tables, start=1):
+            name = f"{sec.key}_{k}"
+            (root / "tabelas" / f"{name}.tex").write_text(t + "\n", encoding="utf-8")
+            index.append(f"\\input{{pacote/tabelas/{name}}}")
+        for k, fblock in enumerate(figs, start=1):
+            name = f"{sec.key}_{k}"
+            fblock = re.sub(r"width=\\(line|text)width", r"width=\\fglargura", fblock)
+            fblock = fblock.replace("{figuras/", "{pacote/figuras/")
+            if f"{{pacote/figuras/{sec.key}__" not in fblock:
+                fblock = re.sub(r"\{pacote/figuras/(?!" + re.escape(sec.key) + r"__)", "{pacote/figuras/"
+                                + sec.key + "__", fblock)
+            (root / "figuras_tex" / f"{name}.tex").write_text(fblock + "\n", encoding="utf-8")
+            index.append(f"\\input{{pacote/figuras_tex/{name}}}")
+        index.append("")
+    out = root / "indice.tex"
+    out.write_text("\n".join(index) + "\n", encoding="utf-8")
     return out
+
+
+def collect(app: Any, keys: Optional[List[str]] = None) -> List[Section]:
+    """Seções na ordem do fluxo do relatório de aerodinâmica (ver ``iolayer.report_sections``)."""
+    from iolayer.report_sections import collect as collect_sections
+
+    return collect_sections(app, keys)
 
 
 def compile_pdf(main: Path, timeout: float = 240.0) -> Optional[Path]:

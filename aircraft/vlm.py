@@ -95,6 +95,10 @@ NUMBA_MIN_PAIRS = 4096
 #: núcleo o resultado é o do vórtice ideal, e o valor abaixo é pequeno o
 #: bastante para não alterar as aferições contra asa elíptica e limite 2D.
 VORTEX_CORE_FRACTION = 0.01
+VORTEX_CORE_PANEL_FRACTION = 0.05
+#: Fração da perturbação de parede da fuselagem aplicada aos painéis da asa
+#: dentro do corpo (ver ``VLMSolver._body_velocity``).
+BODY_CARRYOVER_FACTOR = 0.0
 
 
 @dataclass
@@ -186,11 +190,17 @@ class VLMSolver:
         if self.reference_area <= 0:
             raise ValueError("Área de referência deve ser positiva.")
 
-        self.core_radius = float(
-            core_radius
-            if core_radius is not None
-            else VORTEX_CORE_FRACTION * max(self.reference_chord, 1e-6)
-        )
+        if core_radius is not None:
+            self.core_radius = core_radius if np.ndim(core_radius) else float(core_radius)
+        else:
+            # Núcleo de cada ferradura proporcional à largura dela (5 %), sem
+            # passar do antigo 1 % da corda. Um núcleo fixo, ao refinar a
+            # malha, fica do tamanho da distância entre o ponto de controle e
+            # os ramos da própria faixa: reduz o downwash e o CL sobe sem
+            # convergir (asa retangular AR 6: +4 % de 20 para 80 faixas).
+            width = np.linalg.norm(mesh.vortex_b - mesh.vortex_a, axis=1)
+            self.core_radius = np.minimum(VORTEX_CORE_PANEL_FRACTION * width,
+                                          VORTEX_CORE_FRACTION * max(self.reference_chord, 1e-6))
 
         self.ground_height = (
             float(ground_height)
@@ -202,6 +212,13 @@ class VLMSolver:
         self.slip_control: Optional[np.ndarray] = None
         self.slip_bound: Optional[np.ndarray] = None
         self.propellers: list = []
+        #: Fuselagem como linha de dipolos de escoamento cruzado
+        #: (:meth:`set_body`); ``None`` deixa o corpo fora do VLM.
+        self.body: Optional[Tuple[np.ndarray, np.ndarray, float]] = None
+        #: Iterações de alinhamento da esteira (0 = esteira fixa, rígida).
+        self.relax_wake: int = 0
+        #: Extremidades do trecho alinhado da esteira ``(e_a, e_b)``.
+        self._wake_ext: Optional[Tuple[np.ndarray, np.ndarray]] = None
 
     # ------------------------------------------------------------------ #
     def solve(
@@ -247,6 +264,7 @@ class VLMSolver:
             math.sin(beta),
             math.sin(alpha) * math.cos(beta),
         ])
+        self._update_slipstream(alpha_deg, beta_deg)
 
         # A esteira segue o escoamento **projetado no plano x-z**, sem a
         # componente de derrapagem. Não é simplificação: alinhar a esteira com
@@ -260,12 +278,18 @@ class VLMSolver:
 
         normals = self._deflected_normals(deflections)
         if strip_twist is not None and np.any(np.asarray(strip_twist) != 0.0):
+            fast = self._twist_system(alpha_deg, beta_deg, rates, deflections, wake, normals, freestream)
+            if fast is not None:
+                gamma = fast.gamma(np.asarray(strip_twist, float)[mesh.strip])
+                if gamma is not None:
+                    return self._finish(gamma, wake, freestream, rates, alpha_deg, beta_deg)
             twist = np.asarray(strip_twist, float)[mesh.strip]
             axis = mesh.vortex_b - mesh.vortex_a
             axis = axis / np.maximum(np.linalg.norm(axis, axis=1), 1e-12)[:, None]
             moved = twist != 0.0
             normals = np.array(normals, dtype=float, copy=True)
             normals[moved] = _rotate_about_axis(normals[moved], axis[moved], twist[moved])
+        self._wake_ext = None
         influence = self._influence_matrix(wake, normals)
         onset = self._onset_velocity(mesh.control, freestream, rates)
         if self.slip_control is not None:
@@ -274,6 +298,22 @@ class VLMSolver:
 
         try:
             gamma = np.linalg.solve(influence, rhs)
+            if self._refine_slip_downwash(gamma, wake, alpha_deg, beta_deg):
+                # Esteira da hélice refeita com o downwash do próprio VLM.
+                onset = self._onset_velocity(mesh.control, freestream, rates)
+                if self.slip_control is not None:
+                    onset = onset + self.slip_control
+                rhs = -np.sum(normals * onset, axis=1)
+                gamma = np.linalg.solve(influence, rhs)
+            for _ in range(max(0, int(self.relax_wake))):
+                # Esteira alinhada: o primeiro trecho de cada filamento livre
+                # segue o escoamento local no bordo de fuga (livre + induzido
+                # pela solução anterior) até passar da última superfície; daí
+                # em diante, o escoamento livre. Desce com o downwash e passa
+                # onde de fato passa em relação à empenagem.
+                self._wake_ext = self._aligned_wake(gamma, wake, freestream)
+                influence = self._influence_matrix(wake, normals)
+                gamma = np.linalg.solve(influence, rhs)
         except np.linalg.LinAlgError as error:
             raise VLMError(
                 "A matriz de influência do VLM é singular. Isso quase sempre "
@@ -283,7 +323,49 @@ class VLMSolver:
                 "sobrepostas; ou seções repetidas na mesma estação. Confira a "
                 "planta e as posições das superfícies."
             ) from error
+        return self._finish(gamma, wake, freestream, rates, alpha_deg, beta_deg)
 
+    def _twist_system(self, alpha_deg, beta_deg, rates, deflections, wake, normals, freestream):
+        """Sistema já fatorado para variar só a torção das faixas, ou ``None``.
+
+        A correção não linear resolve o mesmo α e as mesmas deflexões dezenas
+        de vezes. A partir da segunda torção vale a pena inverter a matriz sem
+        torção e corrigir (:class:`_TwistSystem`). Esteira alinhada ou jato
+        curvo mudam a matriz junto e ficam no caminho direto.
+        """
+        if self.relax_wake or any(getattr(p, "curved", False) for p in self.propellers or ()):
+            return None
+        key = (float(alpha_deg), float(beta_deg), tuple(rates),
+               tuple(sorted((k, float(v)) for k, v in (deflections or {}).items())),
+               id(self.mesh), id(self.slip_control), id(self.body), self.ground_height,
+               np.asarray(self.cg, float).tobytes())
+        seen = getattr(self, "_twist_cache", None)
+        if seen is None or seen[0] != key:
+            self._twist_cache = (key, None)
+            return None
+        if seen[1] is None:
+            mesh = self.mesh
+            self._wake_ext = None
+            axis = mesh.vortex_b - mesh.vortex_a
+            axis = axis / np.maximum(np.linalg.norm(axis, axis=1), 1e-12)[:, None]
+            along = axis * np.sum(axis * normals, axis=1)[:, None]
+            onset = self._onset_velocity(mesh.control, freestream, rates)
+            if self.slip_control is not None:
+                onset = onset + self.slip_control
+            parts = [(self._influence_matrix(wake, n), -np.sum(n * onset, axis=1))
+                     for n in (normals, np.cross(axis, normals))]
+            if np.max(np.abs(along)) > 1e-9:
+                parts.append((self._influence_matrix(wake, along), -np.sum(along * onset, axis=1)))
+            try:
+                system = _TwistSystem(parts)
+            except np.linalg.LinAlgError:
+                return None
+            self._twist_cache = seen = (key, system)
+        return seen[1]
+
+    def _finish(self, gamma, wake, freestream, rates, alpha_deg: float, beta_deg: float) -> VLMSolution:
+        """Forças e distribuição a partir da circulação."""
+        mesh = self.mesh
         bound_onset = self._onset_velocity(
             0.5 * (mesh.vortex_a + mesh.vortex_b), freestream, rates
         )
@@ -301,7 +383,118 @@ class VLMSolver:
         ar = self.reference_span ** 2 / self.reference_area if self.reference_area > 0 else 0.0
         solution.oswald = (solution.cl ** 2 / (math.pi * ar * cdi)
                            if cdi > 1e-12 and ar > 0 else float("nan"))
+        self._add_propeller_normal_force(solution)
         return solution
+
+    def _update_slipstream(self, alpha_deg: float, beta_deg: float) -> None:
+        """Recalcula a esteira nos pontos quando o eixo dela curva com α/β."""
+        props = self.propellers
+        if not props or not any(getattr(p, "curved", False) for p in props):
+            return
+        key = (round(float(alpha_deg), 6), round(float(beta_deg), 6))
+        cache = getattr(self, "_slip_cache", None)
+        if cache is None or cache.get("_props") is not props:
+            cache = {"_props": props}
+            self._slip_cache = cache
+        ek = ("eps",) + key
+        if ek in cache:
+            # Já refinado com o downwash do VLM neste α.
+            for p in props:
+                p.alpha_deg, p.beta_deg = key
+            for p, prof in zip([p for p in props if getattr(p, "curved", False)], cache[ek][2]):
+                p.eps_profile = prof
+            self.slip_control, self.slip_bound = cache[ek][0], cache[ek][1]
+            return
+        if key not in cache:
+            from aircraft.slipstream import slipstream_velocity
+
+            for p in props:
+                p.alpha_deg, p.beta_deg = key
+                p.eps_profile = None
+            mesh = self.mesh
+            cache[key] = (slipstream_velocity(props, mesh.control),
+                          slipstream_velocity(props, 0.5 * (mesh.vortex_a + mesh.vortex_b)))
+            if len(cache) > 64:
+                for k in [k for k in cache if k != "_props"][:16]:
+                    cache.pop(k)
+        for p in props:
+            p.alpha_deg, p.beta_deg = key
+            p.eps_profile = None
+        self.slip_control, self.slip_bound = cache[key]
+
+    def _refine_slip_downwash(self, gamma, wake, alpha_deg: float, beta_deg: float) -> bool:
+        """Põe no eixo curvo da esteira o ângulo induzido pelo VLM (upwash à
+        frente da asa, downwash atrás) e recalcula a esteira nos pontos."""
+        props = [p for p in self.propellers if getattr(p, "curved", False)]
+        if not props:
+            return False
+        key = ("eps", round(float(alpha_deg), 6), round(float(beta_deg), 6))
+        cache = getattr(self, "_slip_cache", None)
+        if cache is not None and key in cache:
+            for p, prof in zip(props, cache[key][2]):
+                p.eps_profile = prof
+            self.slip_control, self.slip_bound = cache[key][0], cache[key][1]
+            return True
+        mesh = self.mesh
+        # Só a asa induz (as ferraduras da empenagem fariam picos perto dela),
+        # e o ângulo vale a partir do bordo de fuga da asa; à frente dele o
+        # jato segue a estimativa de jato livre (o upwash junto ao vórtice
+        # ligado é singular e o jato carrega a própria quantidade de movimento).
+        w_idx = int(getattr(self, "wing_surface", 0))
+        sel = np.asarray(mesh.surface_index) == w_idx
+        if not np.any(sel):
+            return False
+        wa, wb = mesh.vortex_a[sel], mesh.vortex_b[sel]
+        ta, tb = mesh.trail_a[sel], mesh.trail_b[sel]
+        core = self.core_radius[sel] if np.ndim(self.core_radius) else self.core_radius
+        x_te = float(np.max(np.maximum(ta[:, 0], tb[:, 0])))
+        x_end = float(np.max(mesh.trail_a[:, 0])) + 2.0 * self.reference_chord
+        profiles = []
+        saved = self._wake_ext
+        for p in props:
+            xs = np.linspace(x_te, max(x_end, x_te + 0.1), 50)
+            eps = np.zeros_like(xs)
+            # Média de dois pontos afastados ±R/4 do eixo (a linha de centro
+            # da asa tem os ramos internos das duas semiasas).
+            for dy in (-0.25 * p.radius, 0.25 * p.radius):
+                pts = np.column_stack([xs, np.full_like(xs, p.y + dy), np.full_like(xs, p.z)])
+                vel = np.einsum("ijk,j->ik", _horseshoes(pts, wa, wb, wake, core, ta, tb, None), gamma[sel])
+                eps += -0.5 * vel[:, 2]
+            xs = np.concatenate([[p.x - 1.0, x_te - 1e-6], xs])
+            eps = np.concatenate([[0.0, 0.0], eps])
+            profiles.append((xs, eps))
+        self._wake_ext = saved
+        from aircraft.slipstream import slipstream_velocity
+
+        for p, prof in zip(props, profiles):
+            p.eps_profile = prof
+            p.alpha_deg, p.beta_deg = float(alpha_deg), float(beta_deg)
+        sc = slipstream_velocity(self.propellers, mesh.control)
+        sb = slipstream_velocity(self.propellers, 0.5 * (mesh.vortex_a + mesh.vortex_b))
+        self.slip_control, self.slip_bound = sc, sb
+        if cache is not None:
+            cache[key] = (sc, sb, profiles)
+        return True
+
+    def _add_propeller_normal_force(self, solution) -> None:
+        if not self.propellers:
+            return
+        total = {"cl": 0.0, "cd": 0.0, "cm": 0.0, "cy": 0.0, "cn": 0.0}
+        for p in self.propellers:
+            if not getattr(p, "normal_force", False):
+                continue
+            p.alpha_deg, p.beta_deg = float(solution.alpha_deg), float(solution.beta_deg or 0.0)
+            d = p.normal_force_coefficients(self.reference_area, self.reference_chord, self.reference_span,
+                                            self.cg)
+            for k in total:
+                total[k] += d[k]
+        if not any(total.values()):
+            return
+        solution.cl += total["cl"]
+        solution.cm += total["cm"]
+        solution.cy += total["cy"]
+        solution.cn += total["cn"]
+        solution.propeller_normal = total
 
     def _near_field_cdi(self, gamma: np.ndarray, wake: np.ndarray, freestream: np.ndarray,
                         extra: Optional[np.ndarray] = None) -> float:
@@ -310,14 +503,12 @@ class VLMSolver:
         key = tuple(np.round(np.asarray(wake, float), 12))
         cache = getattr(self, "_mid_cache", None)
         mid = 0.5 * (mesh.vortex_a + mesh.vortex_b)
-        if cache is not None and cache[0] == key:
+        if self._wake_ext is not None:
+            velocity = self._field_velocity(mid, wake)
+        elif cache is not None and cache[0] == key:
             velocity = cache[1]
         else:
-            velocity = horseshoe_velocity(mid, mesh.vortex_a, mesh.vortex_b, wake,
-                                          core_radius=self.core_radius,
-                                          trail_a=mesh.trail_a, trail_b=mesh.trail_b)
-            if self.ground_z is not None:
-                velocity = velocity - self._image_velocity(mid, wake)
+            velocity = self._field_velocity(mid, wake)
             self._mid_cache = (key, velocity)
         w = np.einsum("ijk,j->ik", velocity, gamma)
         if extra is not None:
@@ -384,22 +575,34 @@ class VLMSolver:
             moved = twist != 0.0
             normals = np.array(normals, dtype=float, copy=True)
             normals[moved] = _rotate_about_axis(normals[moved], axis[moved], twist[moved])
-        influence = self._influence_matrix(wake, normals)
+        self._update_slipstream(alpha_deg, 0.0)
+        fast = getattr(self, "_twist_cache", None)
+        zero = (0.0, 0.0, 0.0)
+        system = self._twist_system(alpha_deg, 0.0, zero, deflections, wake, self._deflected_normals(deflections),
+                                    freestream) if fast is not None and fast[1] is not None else None
+        influence = self._influence_matrix(wake, normals) if system is None else None
         onset = self._onset_velocity(mesh.control, freestream, (0.0, 0.0, 0.0))
         if self.slip_control is not None:
             onset = onset + self.slip_control
         d_normal = np.cross(axis, normals)
         d_rhs = -np.sum(d_normal * onset, axis=1)
-        n_panels, n_strips = len(mesh.strip), mesh.n_strips
-        rhs = np.zeros((n_panels, n_strips))
-        rhs[np.arange(n_panels), mesh.strip] = d_rhs
-        d_gamma = np.linalg.solve(influence, rhs)
         span_vector = mesh.vortex_b - mesh.vortex_a
         lift_direction = np.array([-math.sin(alpha), 0.0, math.cos(alpha)])
         bound = np.broadcast_to(freestream, span_vector.shape)
         if self.slip_bound is not None:
             bound = bound + self.slip_bound
         factor = np.cross(bound, span_vector) @ lift_direction
+        if system is not None and np.bincount(mesh.strip, minlength=mesh.n_strips).min() > 0:
+            angles = np.zeros(len(mesh.strip)) if strip_twist is None else np.asarray(strip_twist, float)[mesh.strip]
+            jac = system.response(angles, np.asarray(mesh.strip), d_rhs, factor, mesh.n_strips)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return np.where(mesh.strip_area[:, None] > 0, jac / (0.5 * mesh.strip_area[:, None]), 0.0)
+        if influence is None:
+            influence = self._influence_matrix(wake, normals)
+        n_panels, n_strips = len(mesh.strip), mesh.n_strips
+        rhs = np.zeros((n_panels, n_strips))
+        rhs[np.arange(n_panels), mesh.strip] = d_rhs
+        d_gamma = np.linalg.solve(influence, rhs)
         jac = np.zeros((n_strips, n_strips))
         np.add.at(jac, mesh.strip, factor[:, None] * d_gamma)
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -469,6 +672,12 @@ class VLMSolver:
         As taxas entram adimensionalizadas pela meia-envergadura e pela meia
         corda, na convenção usual :math:`\hat p = pb/2V`.
         """
+        base = self._rotating_onset(points, freestream, rates)
+        if self.body is not None:
+            base = base + self._body_velocity(points, freestream)
+        return base
+
+    def _rotating_onset(self, points, freestream, rates) -> np.ndarray:
         p_hat, q_hat, r_hat = (float(v) for v in rates)
         if p_hat == 0.0 and q_hat == 0.0 and r_hat == 0.0:
             return np.broadcast_to(freestream, points.shape)
@@ -502,17 +711,12 @@ class VLMSolver:
         mesh = self.mesh
         key = tuple(np.round(np.asarray(wake_direction, float), 12))
         cache = getattr(self, "_velocity_cache", None)
-        if cache is not None and cache[0] == key:
+        if self._wake_ext is not None:
+            velocity = self._field_velocity(mesh.control, wake_direction)
+        elif cache is not None and cache[0] == key:
             velocity = cache[1]
         else:
-            velocity = horseshoe_velocity(
-                mesh.control, mesh.vortex_a, mesh.vortex_b, wake_direction,
-                core_radius=self.core_radius, trail_a=mesh.trail_a, trail_b=mesh.trail_b,
-            )
-            if self.ground_z is not None:
-                velocity = velocity - self._image_velocity(
-                    mesh.control, wake_direction
-                )
+            velocity = self._field_velocity(mesh.control, wake_direction)
             self._velocity_cache = (key, velocity)
         # (i, j, 3) · (i, 3) -> (i, j)
         normals = mesh.normal if normals is None else normals
@@ -530,15 +734,107 @@ class VLMSolver:
         tangenciais invertidas e normal preservada, que é a condição de parede.
         """
         mesh = self.mesh
-        return horseshoe_velocity(
+        z = self.ground_z
+        ext = None
+        if self._wake_ext is not None:
+            ext = (_mirror(self._wake_ext[0], z), _mirror(self._wake_ext[1], z))
+        return _horseshoes(
             points,
-            _mirror(mesh.vortex_a, self.ground_z),
-            _mirror(mesh.vortex_b, self.ground_z),
+            _mirror(mesh.vortex_a, z),
+            _mirror(mesh.vortex_b, z),
             np.array([wake_direction[0], wake_direction[1], -wake_direction[2]]),
-            core_radius=self.core_radius,
-            trail_a=_mirror(mesh.trail_a, self.ground_z),
-            trail_b=_mirror(mesh.trail_b, self.ground_z),
+            self.core_radius,
+            _mirror(mesh.trail_a, z),
+            _mirror(mesh.trail_b, z),
+            ext,
         )
+
+    def _field_velocity(self, points: np.ndarray, wake_direction: np.ndarray) -> np.ndarray:
+        """Tensor ``(m, n, 3)`` das ferraduras (com a imagem do solo e a
+        esteira alinhada, quando houver)."""
+        mesh = self.mesh
+        velocity = _horseshoes(points, mesh.vortex_a, mesh.vortex_b, wake_direction,
+                               self.core_radius, mesh.trail_a, mesh.trail_b, self._wake_ext)
+        if self.ground_z is not None:
+            velocity = velocity - self._image_velocity(points, wake_direction)
+        return velocity
+
+    def _aligned_wake(self, gamma: np.ndarray, wake: np.ndarray,
+                      freestream: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Extremidades do trecho alinhado da esteira, a partir de ``gamma``."""
+        mesh = self.mesh
+        saved = self._wake_ext
+        self._wake_ext = None
+        pts = np.vstack([mesh.trail_a, mesh.trail_b])
+        vel = np.einsum("ijk,j->ik", self._field_velocity(pts, wake), gamma)
+        self._wake_ext = saved
+        local = np.asarray(freestream, float)[None, :] + vel
+        if self.propellers:
+            from aircraft.slipstream import slipstream_velocity
+
+            local = local + slipstream_velocity(self.propellers, pts)
+        local = local / np.maximum(np.linalg.norm(local, axis=1), 1e-12)[:, None]
+        # O trecho vai até ~uma corda depois da última superfície.
+        x_end = float(np.max(pts[:, 0])) + max(self.reference_chord, 1e-3)
+        length = np.maximum(x_end - pts[:, 0], 0.25 * self.reference_chord)
+        ends = pts + local * (length / np.maximum(local[:, 0], 0.2))[:, None]
+        n = len(mesh.trail_a)
+        return ends[:n], ends[n:]
+
+    # ------------------------------------------------------------------ #
+    def set_body(self, stations: np.ndarray, radii: np.ndarray, z_axis: float = 0.0) -> None:
+        r"""Liga a fuselagem como linha de dipolos de escoamento cruzado.
+
+        Corpo esbelto: cada fatia de raio :math:`R(x)` num escoamento cruzado
+        :math:`V_\perp` é um dipolo 2D de intensidade :math:`2\pi R^2 V_\perp`.
+        A linha de dipolos 3D com essa densidade reproduz o cilindro perto do
+        corpo e decai longe dele: dá o *upwash* que a fuselagem joga na raiz
+        da asa (com α) e o *sidewash* na deriva (com β). O próprio corpo não
+        sustenta (corpo fechado); o momento dele continua pela fórmula de Munk.
+        """
+        x = np.asarray(stations, float)
+        r = np.asarray(radii, float)
+        self.body = (x, r, float(z_axis)) if x.size >= 2 else None
+        self._velocity_cache = None
+        self._mid_cache = None
+
+    def _body_velocity(self, points: np.ndarray, freestream: np.ndarray) -> np.ndarray:
+        """Perturbação da fuselagem nos pontos (linear em V_z e V_y)."""
+        x, r, z0 = self.body
+        dx = np.gradient(x)
+        pts = np.asarray(points, float)
+        out = np.zeros(pts.shape)
+        r_at = np.interp(pts[:, 0], x, r, left=0.0, right=0.0)
+        origin = np.stack([x, np.zeros_like(x), np.full_like(x, z0)], 1)[None]
+        for axis in (2, 1):
+            comp = float(freestream[axis])
+            if abs(comp) < 1e-14:
+                continue
+            d = np.zeros(3)
+            d[axis] = 1.0
+            mu = 2.0 * math.pi * r ** 2 * comp * dx
+            rel = pts[:, None, :] - origin
+            rho2 = rel[..., 1] ** 2 + rel[..., 2] ** 2
+            # Dentro do corpo vale o valor da parede: a malha da asa ali
+            # representa o carry-over, não um ponto do escoamento.
+            floor = np.maximum(r_at, 1e-6)[:, None] ** 2
+            scale = np.where(rho2 < floor, np.sqrt(floor / np.maximum(rho2, 1e-30)), 1.0)
+            rel[..., 1] *= scale
+            rel[..., 2] *= scale
+            dist = np.maximum(np.linalg.norm(rel, axis=2), 1e-6)
+            dot = rel[..., axis] / dist
+            vel = (d - 3.0 * dot[..., None] * rel / dist[..., None]) / dist[..., None] ** 3
+            add = np.einsum("mkj,k->mj", vel, mu) / (4.0 * math.pi)
+            # Dentro do corpo (carry-over) a perturbação é a da parede vezes
+            # BODY_CARRYOVER_FACTOR. Com 1 (valor da parede, 2 V⊥) o VLM dava
+            # +8 % de CLα no avião de exemplo; com 0 (carry-over só com o
+            # escoamento livre, upwash da parede só fora do corpo) dá +2 %,
+            # entre a junção costurada dos painéis (−4 %) e a teoria de corpo
+            # esbelto (+5 %, K_W(B)+K_B(W) ≈ (1+d/b)², Pitts–Nielsen–Kaattari).
+            inner = (rho2.min(axis=1) < floor[:, 0]) if rho2.ndim == 2 else np.zeros(len(pts), bool)
+            add[inner] *= BODY_CARRYOVER_FACTOR
+            out += add
+        return out
 
     # ------------------------------------------------------------------ #
     def _forces(
@@ -685,7 +981,7 @@ class VLMSolver:
         # própria borda fica a meia largura, e um núcleo comparável a isso
         # subestimaria a velocidade justamente na ponta (asa retangular AR 6
         # com 16 faixas: Oswald 1,009 com núcleo de 1% da corda, 0,986 sem).
-        base_core2 = min(self.core_radius, 0.02 * float(np.min(arcs[arcs > 0])) if np.any(arcs > 0) else 0.0) ** 2
+        base_core2 = min(float(np.min(self.core_radius)), 0.02 * float(np.min(arcs[arcs > 0])) if np.any(arcs > 0) else 0.0) ** 2
         sources = [(a, -strip_gamma), (b, strip_gamma)]
         if self.ground_z is not None:
             # Imagem: extremidades espelhadas e circulação invertida.
@@ -840,6 +1136,91 @@ class VLMSolver:
         return np.asarray(nodes, float), np.asarray(strengths, float)
 
 
+class _TwistSystem:
+    r"""VLM com a torção das faixas como única variável.
+
+    Girar a normal do painel *i* de :math:`\theta_i` (Rodrigues) dá a linha
+    :math:`\cos\theta\,A_0 + \sin\theta\,B + (1-\cos\theta)\,C`, com ``B``
+    pela normal girada de 90° e ``C`` pela componente no eixo (quase sempre
+    zero). Com :math:`A_0^{-1}` pronta, o sistema torcido é resolvido por GMRES
+    pré-condicionado: cada passo custa dois produtos matriz-vetor, em vez de
+    uma fatoração inteira. A tolerância é 1e-8; sem convergir, devolve
+    ``None`` e o chamador resolve direto.
+    """
+
+    TOLERANCE = 1e-8
+    MAX_STEPS = 40
+
+    def __init__(self, parts) -> None:
+        self.parts = parts
+        self.inverse = np.linalg.inv(parts[0][0])
+        self.last: Optional[np.ndarray] = None
+
+    def _weights(self, twist: np.ndarray):
+        c, s = np.cos(twist), np.sin(twist)
+        return (c, s, 1.0 - c)[: len(self.parts)]
+
+    def gamma(self, twist: np.ndarray) -> Optional[np.ndarray]:
+        w = self._weights(twist)
+        # Dividido por cos θ, a parte principal é a própria A0.
+        w = [k / w[0] for k in w]
+        rhs = self.parts[0][1] + sum(k * b for k, (_a, b) in zip(w[1:], self.parts[1:]))
+
+        def apply(x):
+            extra = sum(k * (a @ x) for k, (a, _b) in zip(w[1:], self.parts[1:]))
+            return x + self.inverse @ extra
+
+        target = self.inverse @ rhs
+        size = float(np.linalg.norm(target)) or 1.0
+        x = target if self.last is None else self.last
+        r = target - apply(x)
+        beta = float(np.linalg.norm(r))
+        if beta > self.TOLERANCE * size:
+            basis, hess = [r / beta], np.zeros((self.MAX_STEPS + 1, self.MAX_STEPS))
+            for k in range(self.MAX_STEPS):
+                v = apply(basis[k])
+                for _ in range(2):                  # Gram-Schmidt repetido, estável
+                    for j, q in enumerate(basis):
+                        h = float(q @ v)
+                        hess[j, k] += h
+                        v = v - h * q
+                hess[k + 1, k] = np.linalg.norm(v)
+                e = np.zeros(k + 2)
+                e[0] = beta
+                y, *_ = np.linalg.lstsq(hess[:k + 2, :k + 1], e, rcond=None)
+                if np.linalg.norm(hess[:k + 2, :k + 1] @ y - e) <= self.TOLERANCE * size:
+                    break
+                if hess[k + 1, k] < 1e-14:
+                    return None
+                basis.append(v / hess[k + 1, k])
+            else:
+                return None
+            x = x + sum(c * q for c, q in zip(y, basis))
+        if not np.all(np.isfinite(x)):
+            return None
+        self.last = x
+        return x
+
+    def response(self, twist: np.ndarray, strip: np.ndarray, d_rhs: np.ndarray, factor: np.ndarray,
+                 n_strips: int) -> np.ndarray:
+        """``Σ_faixa factor·dΓ/dθ_j``, corrigido na torção até 1ª ordem.
+
+        Sem formar ``dΓ`` por faixa: ``F·A(θ)⁻¹`` sai de produtos com a
+        inversa pronta.
+        """
+        w = self._weights(twist)
+        c = w[0]
+        order = np.argsort(strip, kind="stable")
+        starts = np.searchsorted(strip[order], np.arange(n_strips))
+        left = np.add.reduceat(factor[order][:, None] * self.inverse[order], starts, axis=0)
+        step = np.zeros_like(left)
+        for k, (a, _b) in zip(w[1:], self.parts[1:]):
+            step -= (left * (k / c)) @ a
+        total = left + step @ self.inverse
+        weighted = total * (d_rhs / c)
+        return np.add.reduceat(weighted[:, order], starts, axis=1)
+
+
 def _rotate_about_axis(
     vectors: np.ndarray, axes: np.ndarray, angles: np.ndarray
 ) -> np.ndarray:
@@ -989,6 +1370,37 @@ def horseshoe_velocity(
             return fast
     return _horseshoe_velocity_numpy(points, vortex_a, vortex_b, wake_direction,
                                      core_radius, trail_a, trail_b)
+
+
+def _horseshoes(points, vortex_a, vortex_b, wake_direction, core_radius, trail_a, trail_b,
+                ext=None) -> np.ndarray:
+    """Ferraduras com, opcionalmente, um trecho alinhado da esteira.
+
+    ``ext = (e_a, e_b)``: os filamentos livres vão do bordo de fuga até
+    ``e_a``/``e_b`` (trecho reto na direção local) e só então seguem
+    ``wake_direction`` ao infinito: ∞ → e_a → t_a → a → b → t_b → e_b → ∞.
+    """
+    base = horseshoe_velocity(points, vortex_a, vortex_b, wake_direction,
+                              core_radius=core_radius, trail_a=trail_a, trail_b=trail_b)
+    if ext is None:
+        return base
+    p = np.asarray(points, float)[:, None, :]
+    u = np.asarray(wake_direction, float)
+    u = u / np.linalg.norm(u)
+    core = np.maximum(np.asarray(core_radius, float), 0.0)
+    ta = np.asarray(trail_a, float)[None]
+    tb = np.asarray(trail_b, float)[None]
+    ea = np.asarray(ext[0], float)[None]
+    eb = np.asarray(ext[1], float)[None]
+    corr = (
+        - _semi_infinite(p, ta, u, incoming=True, core=core)
+        - _semi_infinite(p, tb, u, incoming=False, core=core)
+        + _semi_infinite(p, ea, u, incoming=True, core=core)
+        + _finite_segment(p, ea, ta, core=core)
+        + _finite_segment(p, tb, eb, core=core)
+        + _semi_infinite(p, eb, u, incoming=False, core=core)
+    ) / (4.0 * math.pi)
+    return base + corr
 
 
 def _horseshoe_velocity_numpy(points, vortex_a, vortex_b, wake_direction, core_radius=0.0,

@@ -23,6 +23,7 @@ from gui.aircraft_info import AircraftInfoBox
 from gui.base_tab import BaseTab
 from gui.widgets import PADDING, LabeledEntry, ScrollableFrame
 from pipelines.context import RunContext
+from core.result_rows import aircraft_plots, static_rows, structure_rows, takeoff_rows, vn_rows  # noqa: F401
 
 logger = get_logger(__name__)
 
@@ -47,16 +48,6 @@ class GeometryPage(ttk.Frame):
     def home_status(self) -> str:
         tab = getattr(self.app, "aircraft_tab", None)
         return f"aeronave: {tab.aircraft.name}" if tab is not None else ""
-
-
-def aircraft_plots(*stems: str) -> Callable[[Any], List[Path]]:
-    """Figuras da análise completa (``outputs['plots']``) com estes nomes de arquivo."""
-
-    def pick(result: Any) -> List[Path]:
-        plots = [Path(p) for p in ((getattr(result, "outputs", {}) or {}).get("plots") or [])]
-        return [p for s in stems for p in plots if p.stem == s]
-
-    return pick
 
 
 class SettingsPage(ttk.Frame):
@@ -126,10 +117,10 @@ class SettingsPage(ttk.Frame):
         self.after(1500, self._refresh)
 
     def home_status(self) -> str:
-        import time
+        from gui.home import when_text
 
         when = getattr(getattr(self.app, self._source, None), "last_success_at", None)
-        return ("✓ na análise das " + time.strftime("%H:%M", time.localtime(when))) if when else ""
+        return ("✓ na análise " + when_text(when)) if when else "○ pendente"
 
     def _run(self) -> None:
         tab = getattr(self.app, self._source)
@@ -158,29 +149,6 @@ class SettingsPage(ttk.Frame):
                 self.tree.insert("", "end", values=(k, v))
         if self.winfo_exists():
             self.after(1500, self._refresh)
-
-
-def structure_rows(result) -> List[tuple]:
-    st = getattr(result, "structure", None)
-    if st is None:
-        return []
-    spar = st.spar
-    rows = [("Longarina", spar.section.label), ("Flecha na ponta [mm]", f"{spar.tip_deflection * 1000:.1f}"),
-            ("Massa vazia estimada [kg]", f"{st.empty_mass_kg:.3f}")]
-    rows += [("atenção", w) for w in st.warnings]
-    return rows
-
-
-def takeoff_rows(result) -> List[tuple]:
-    pl = getattr(result, "payload", None)
-    rows = []
-    if pl is not None:
-        rows += [("Carga útil [kg]", f"{pl.payload_kg:.3f}"), ("Critério limitante", str(pl.limiting))]
-    cw = getattr(result, "crosswind", None)
-    if cw is not None:
-        rows.append(("Derrapagem por vento de través [°]", f"{cw.beta_deg:.1f}"))
-        rows += [("atenção", w) for w in cw.warnings()]
-    return rows
 
 
 def _aircraft(app):
@@ -497,9 +465,48 @@ class WingletTab(BaseTab):
         self.tree.column("k", width=240)
         self.tree.column("v", width=200, anchor="e")
         self.tree.grid(row=0, column=0, sticky="ew")
-        self.view_button = ttk.Button(parent, text="Ver resultados…", state="disabled",
+        bar = ttk.Frame(parent)
+        bar.grid(row=1, column=0, sticky="w", pady=4)
+        self.view_button = ttk.Button(bar, text="Ver resultados…", state="disabled",
                                       command=lambda: show_winglet_results(self, self.last_result))
-        self.view_button.grid(row=1, column=0, sticky="w", pady=4)
+        self.view_button.pack(side="left")
+        self.apply_button = ttk.Button(bar, text="Aplicar o melhor à geometria", state="disabled",
+                                       command=lambda: self._apply_design("best"))
+        self.apply_button.pack(side="left", padx=6)
+        row2 = ttk.Frame(parent)
+        row2.grid(row=2, column=0, sticky="w")
+        self.remove_button = ttk.Button(row2, text="Tirar o winglet da geometria",
+                                        command=self._remove_winglet)
+        self.remove_button.pack(side="left")
+        self.geometry_state = tk.StringVar(value="")
+        ttk.Label(row2, textvariable=self.geometry_state, foreground="#666666", font=("", 8)).pack(
+            side="left", padx=6)
+        self.after(1500, self._refresh_geometry_state)
+
+    def _apply_design(self, key: str) -> None:
+        from gui.tab_actions import _winglet_apply
+
+        _winglet_apply(self, key)
+        self._refresh_geometry_state(once=True)
+
+    def _remove_winglet(self) -> None:
+        from gui.next_steps import remove_winglet
+
+        remove_winglet(self.app)
+        self._refresh_geometry_state(once=True)
+
+    def _refresh_geometry_state(self, once: bool = False) -> None:
+        from gui.next_steps import current_winglet
+
+        try:
+            names = current_winglet(self.app)
+            self.geometry_state.set(f"Na geometria agora: {names}." if names else
+                                    "A geometria atual não tem winglet.")
+            self.remove_button.state(["!disabled"] if names else ["disabled"])
+        except Exception:  # noqa: BLE001
+            pass
+        if not once:
+            self.after(2000, self._refresh_geometry_state)
 
     def on_success(self, result) -> None:
         study = result.study
@@ -512,7 +519,9 @@ class WingletTab(BaseTab):
             self.tree.insert("", "end", values=("atenção", warning))
         if study.best is not None:
             self.view_button.state(["!disabled"])
-            show_winglet_results(self, result)
+            self.apply_button.state(["!disabled"])
+            if not getattr(self, "_restoring", False):
+                show_winglet_results(self, result)
 
 
 def show_winglet_results(owner, result) -> None:
@@ -559,12 +568,17 @@ def show_winglet_results(owner, result) -> None:
     tree.pack(fill="both", expand=True, padx=6, pady=6)
     rows = [("sem winglet", b)] + [("★ " + study.best.design.label(), study.best)] + [
         (m.design.label(), m) for m in study.best_by_layout().values() if m is not study.best]
+    designs = {}
     for label, m in rows:
         row = m.to_row(b)
-        tree.insert("", "end", values=(
+        iid = tree.insert("", "end", values=(
             label, *(f"{row[k]:+.1f}" for k in ("dCDi_%", "dCD_%", "dCL/CD_%", "dCL_%")),
             f"{m.cn_beta:+.4f}", f"{m.cl_beta:+.4f}", f"{m.cy_beta:+.4f}", f"{row['dMfletor_%']:+.1f}",
             f"{m.span:.3f}"))
+        designs[iid] = None if m is b else m.design
+    first = tree.get_children()
+    if len(first) > 1:
+        tree.selection_set(first[1])
     for warning in study.warnings:
         ttk.Label(tab, text="⚠ " + warning, wraplength=1100, justify="left",
                   foreground="#8a5a00").pack(anchor="w", padx=6)
@@ -573,51 +587,32 @@ def show_winglet_results(owner, result) -> None:
     bar.pack(fill="x", pady=4)
 
     def apply() -> None:
-        tab = owner.app.aircraft_tab
-        tab.aircraft = copy.deepcopy(result.best_aircraft)
-        tab._refresh_all()
-        apply_button.state(["disabled"])
-        apply_button.configure(text="Aplicado ao editor (salve a aeronave para manter)")
+        from gui.next_steps import apply_winglet, remove_winglet
 
-    apply_button = ttk.Button(bar, text="Aplicar à aeronave do editor", command=apply)
+        sel = tree.selection()
+        if not sel:
+            return
+        design = designs.get(sel[0])
+        app = owner.app
+        if design is None:
+            ok = remove_winglet(app)
+        else:
+            cfg = app.app_config.performance.winglet
+            folder = getattr(owner, "folder_var", None)
+            ok = apply_winglet(app, design, cfg.n_span, (folder.get() if folder is not None else None)
+                               or app.aircraft_tab.folder_var.get() or None)
+        if ok:
+            apply_button.configure(text="Aplicado ✓ (salve o projeto para manter)")
+            if hasattr(owner, "_refresh_geometry_state"):
+                owner._refresh_geometry_state(once=True)
+
+    apply_button = ttk.Button(bar, text="Aplicar o selecionado à geometria", command=apply)
     apply_button.pack(side="right", padx=6)
+    tree.bind("<<TreeviewSelect>>", lambda _e: apply_button.configure(text="Aplicar o selecionado à geometria"))
     ttk.Button(bar, text="Fechar", command=win.destroy).pack(side="right")
-    ttk.Label(bar, text="Aplicar substitui um winglet aplicado antes.", foreground="#666666").pack(
-        side="left", padx=6)
+    ttk.Label(bar, text="Escolha uma linha da Comparação. Vai para a geometria atual (o resto fica como está) e "
+                        "substitui um winglet aplicado antes; \"sem winglet\" tira o winglet.",
+              foreground="#666666").pack(side="left", padx=6)
 
 
 
-def static_rows(result) -> List[tuple]:
-    """Estabilidade estática da última análise completa."""
-    polar = getattr(result, "polar", None)
-    if polar is None:
-        return []
-    rows = [("Margem estática [% CMA]", f"{100 * polar.static_margin:.1f}"),
-            ("Ponto neutro x [m]", f"{polar.neutral_point:.4f}"),
-            ("α de equilíbrio [°]", f"{polar.trim_alpha:.2f}"),
-            ("CL de equilíbrio", f"{polar.trim_cl:.3f}")]
-    pts = [p for p in polar.points if not p.stalled]
-    if len(pts) >= 2:
-        import numpy as np
-
-        cma = float(np.polyfit([p.alpha for p in pts], [p.cm_neutral if p.cm_neutral == p.cm_neutral else p.cm
-                                                         for p in pts], 1)[0])
-        rows.append(("Cmα [/°] (comando fixo)", f"{cma:+.4f}"))
-    lat = getattr(result, "lateral", None)
-    if lat is not None:
-        rows += [("Cnβ [/rad] (positivo = estável)", f"{lat.cn_beta:+.4f}"),
-                 ("Clβ [/rad] (negativo = estável)", f"{lat.cl_beta:+.4f}"),
-                 ("Cyβ [/rad]", f"{lat.cy_beta:+.4f}")]
-        rows += [("atenção", w) for w in lat.warnings()]
-    return rows
-
-
-def vn_rows(result) -> List[tuple]:
-    """Diagrama V-n da última análise de voo."""
-    perf = getattr(result, "performance", None)
-    vn = getattr(perf, "vn", None)
-    if vn is None:
-        return []
-    rows = [(r["ponto"], f"V {r['V_ms']:.1f} m/s · n {r['n']:+.2f}") for r in vn.corner_rows()]
-    rows += [("n de projeto positivo", f"{vn.n_design_pos:.2f}"), ("n de projeto negativo", f"{vn.n_design_neg:.2f}")]
-    return rows

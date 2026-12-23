@@ -38,7 +38,7 @@ de ``alpha = 0``; arrasto mínimo e faixa linear ampla são o que importa.
 
 from __future__ import annotations
 
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from .config import (
     CONFIG_CUSTOM,

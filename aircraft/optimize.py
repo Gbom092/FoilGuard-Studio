@@ -36,7 +36,10 @@ descartá-la não faria.
 * envergadura e área máximas, que costumam vir do regulamento;
 * margem estática dentro de uma faixa utilizável;
 * **início do estol na metade interna da semienvergadura**, para preservar o
-  aileron.
+  aileron;
+* **rotação na decolagem**: com a carga que o candidato leva, o profundor todo
+  a cabrar tem de levantar o nariz em V_R (:mod:`aircraft.rotation`). Sem
+  isso a busca pode escolher uma aeronave que não sai do chão.
 """
 
 from __future__ import annotations
@@ -126,6 +129,21 @@ class OptimizationOutcome:
     elapsed: float = 0.0
     messages: List[str] = field(default_factory=list)
     violations: List[str] = field(default_factory=list)
+    #: Todas as avaliações: variáveis, carga útil, margem, envergadura, ...
+    archive: List[Dict[str, float]] = field(default_factory=list)
+    #: Índices de ``archive`` na frente de Pareto (não dominados).
+    pareto: List[int] = field(default_factory=list)
+    objective: str = "payload"
+    merit: float = float("nan")
+    baseline_merit: float = float("nan")
+    #: θ̈ em V_R com o profundor no curso [°/s²] da configuração final.
+    rotation_accel: float = float("nan")
+
+    def pareto_rows(self) -> List[Dict[str, object]]:
+        """Pontos da frente de Pareto, em carga útil decrescente."""
+        rows = [self.archive[i] for i in self.pareto]
+        rows = sorted(rows, key=lambda r: -float(r.get("carga", 0.0)))
+        return [{k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()} for r in rows]
 
     def comparison_rows(self) -> List[Dict[str, object]]:
         """Tabela antes × depois das variáveis de projeto."""
@@ -257,6 +275,7 @@ class ConfigurationOptimizer:
         config: ConfigurationOptimizerConfig,
         progress: Optional[Callable[[int, int, str, str], None]] = None,
         cancelled: Optional[Callable[[], bool]] = None,
+        workers: int = 1,
     ) -> None:
         self.aircraft = aircraft
         self.bank = bank
@@ -269,14 +288,35 @@ class ConfigurationOptimizer:
         self.variables = build_variables(aircraft, config)
         self._evaluations = 0
         self._history: List[float] = []
+        self.archive: List[Dict[str, float]] = []
         self._best = FAILURE_SCORE
         self._best_merit = float("nan")
         self._best_penalty = float("nan")
         self._search_settings = self._coarse_settings()
+        # Avaliação em lote: processos em paralelo e pré-triagem por substituto.
+        self.workers = max(1, int(workers or 1))
+        self.use_surrogate = bool(getattr(config, "surrogate", True))
+        self._pool = None
+        self._sx: List[np.ndarray] = []
+        self._sy: List[float] = []
+        self.screened = 0
+        self._screen_rng = np.random.default_rng(int(getattr(config, "seed", 0)) + 1)
 
         _, _, self.density = isa_conditions(
             performance.mission.altitude_m, performance.mission.temperature_offset_c
         )
+
+        from aircraft.rotation import case_from_config, elevator
+
+        #: Condição de rotação, ou ``None`` (desligada ou sem profundor).
+        self.rotation = None
+        self._rotation_note = ""
+        if getattr(config, "check_rotation", True):
+            if elevator(aircraft) is None:
+                self._rotation_note = ("A rotação na decolagem não foi verificada: a aeronave não tem profundor "
+                                       "declarado na Geometria.")
+            else:
+                self.rotation = case_from_config(aircraft, performance, thrust, self.density)
 
     # ------------------------------------------------------------------ #
     def _coarse_settings(self) -> Analysis3DConfig:
@@ -328,7 +368,24 @@ class ConfigurationOptimizer:
             except (AerodynamicsError, ValueError) as error:
                 logger.debug("configuração descartada: %s", error)
 
+        if self.rotation is not None:
+            accel = self.rotation_of(aircraft, polar, payload)
+            if math.isfinite(accel) and accel < self.rotation.required:
+                penalty += ((self.rotation.required - accel) / 40.0) ** 2
         return polar, payload, penalty
+
+    def rotation_of(self, aircraft: Aircraft, polar: AircraftPolar, payload: float) -> float:
+        """θ̈ [°/s²] em V_R com a carga útil do próprio candidato."""
+        from aircraft.rotation import rotation_acceleration
+
+        if self.rotation is None:
+            return math.nan
+        extra = float(payload) if math.isfinite(payload) else 0.0
+        try:
+            return rotation_acceleration(aircraft, polar, aircraft.empty_mass_kg + max(extra, 0.0), self.rotation)
+        except Exception as error:  # noqa: BLE001 - malha que não resolve com o solo
+            logger.debug("rotação não calculada: %s", error)
+            return math.nan
 
     # ------------------------------------------------------------------ #
     def _payload(
@@ -396,7 +453,7 @@ class ConfigurationOptimizer:
         return float(penalty)
 
     def violated_constraints(
-        self, aircraft: Aircraft, polar: AircraftPolar
+        self, aircraft: Aircraft, polar: AircraftPolar, payload: float = math.nan
     ) -> List[str]:
         """Restrições violadas por uma configuração, em texto.
 
@@ -443,50 +500,218 @@ class ConfigurationOptimizer:
                 f"limite de {config.max_stall_position:.0%}"
             )
 
+        accel = self.rotation_of(aircraft, polar, payload)
+        if math.isfinite(accel) and accel < self.rotation.required:
+            problems.append(
+                f"não roda na decolagem: {accel:.0f}°/s² em V_R com o profundor no curso, contra o mínimo de "
+                f"{self.rotation.required:.0f}°/s². Aumente o profundor, recue o CG ou aproxime o trem dele"
+            )
+
         return problems
 
     # ------------------------------------------------------------------ #
-    def _objective(self, vector: np.ndarray) -> float:
-        """Função objetivo minimizada pela evolução diferencial."""
-        if self.cancelled():
-            return FAILURE_SCORE
+    def evaluate_vector(self, vector: np.ndarray) -> Dict[str, object]:
+        """Avalia um vetor de projeto (roda também dentro dos processos filhos).
 
+        Devolve ``score`` (minimizado), ``merit``, ``penalty`` e ``row`` (as
+        grandezas do arquivo de Pareto); ``counted`` é falso quando a geometria
+        nem chegou a ser resolvida.
+        """
+        vector = np.asarray(vector, float)
         candidate = apply_variables(self.aircraft, self.variables, vector)
         try:
             candidate.validate()
         except Exception:  # noqa: BLE001 - geometria inválida é só um candidato ruim
-            return FAILURE_SCORE
-
+            return {"score": FAILURE_SCORE, "counted": False}
         try:
             polar, payload, penalty = self.evaluate(candidate)
         except Exception as error:  # noqa: BLE001
             logger.debug("avaliação falhou: %s", error)
-            return FAILURE_SCORE
+            return {"score": FAILURE_SCORE, "counted": False}
+        merit = self.merit(candidate, polar, payload)
+        row = None
+        if self.config.pareto or getattr(self.config, "algorithm", "de") == "nsga2":
+            row = {v.name: float(x) for v, x in zip(self.variables, vector)}
+            row.update(score_variables(candidate, polar, payload, self.density))
+            row.update(merito=float(merit), penalidade=float(penalty))
+        score = FAILURE_SCORE if not math.isfinite(merit) else -merit + 10.0 * penalty
+        return {"score": float(score), "merit": float(merit), "penalty": float(penalty), "row": row,
+                "counted": True}
 
-        if self.config.objective == "efficiency":
-            best = polar.best_efficiency()
-            merit = best.efficiency if best else float("nan")
-        else:
-            merit = payload
-
-        if not math.isfinite(merit):
-            score = FAILURE_SCORE
-        else:
-            score = -merit + 10.0 * penalty
-
+    def _account(self, vector: np.ndarray, out: Dict[str, object]) -> float:
+        """Registra uma avaliação feita (aqui ou num processo filho)."""
+        score = float(out.get("score", FAILURE_SCORE))
+        if not out.get("counted"):
+            return score
+        if out.get("row") is not None:
+            self.archive.append(dict(out["row"]))
+        if score < FAILURE_SCORE:
+            self._sx.append(self._normalized(vector))
+            self._sy.append(score)
+        merit = float(out.get("merit", float("nan")))
         self._evaluations += 1
         if score < self._best:
             self._best = score
-            self._best_merit = float(merit)
-            self._best_penalty = float(penalty)
+            self._best_merit = merit
+            self._best_penalty = float(out.get("penalty", float("nan")))
         self._history.append(-self._best)
 
-        if self.progress is not None and self._evaluations % 5 == 0:
-            self.progress(
-                self._evaluations, self._budget(), "otimizando configuração",
-                self._progress_text(),
-            )
-        return float(score)
+        if self.progress is not None:
+            # Toda avaliação avisa (cada uma pode levar segundos) e com a
+            # estimativa do tempo que falta, pela média até aqui.
+            now = time.time()
+            t0 = getattr(self, "_t_start", None)
+            if t0 is None:
+                self._t_start = t0 = now
+            done = self._evaluations
+            total = max(self._budget() - self.screened, done)
+            eta = ""
+            if done >= 3:
+                left = (now - t0) / done * (total - done)
+                eta = (f" · faltam ≈ {left / 3600:.1f} h" if left > 5400 else
+                       f" · faltam ≈ {max(1, round(left / 60))} min")
+            extra = f" · {self.screened} descartados pelo substituto" if self.screened else ""
+            self.progress(done, total, "otimizando configuração", self._progress_text() + extra + eta)
+        return score
+
+    def _objective(self, vector: np.ndarray) -> float:
+        """Função objetivo minimizada pela evolução diferencial (um vetor)."""
+        if self.cancelled():
+            return FAILURE_SCORE
+        return self._account(np.asarray(vector, float), self.evaluate_vector(vector))
+
+    # -- lote: paralelo + substituto -------------------------------------- #
+    def _normalized(self, vector) -> np.ndarray:
+        lo = np.array([v.low for v in self.variables], float)
+        hi = np.array([v.high for v in self.variables], float)
+        return (np.asarray(vector, float) - lo) / np.where(hi > lo, hi - lo, 1.0)
+
+    def _screen(self, vectors: List[np.ndarray]) -> Dict[int, float]:
+        """Candidatos que o substituto descarta, com o escore estimado.
+
+        Um RBF (thin-plate spline) ajustado às avaliações feitas prevê o escore
+        de cada candidato; o erro dele sai de uma validação com 20 % dos
+        pontos. Só se descarta quem fica pior que a mediana do que já se viu
+        mesmo com duas vezes esse erro a favor; ao menos 30 % do lote e uma
+        fração aleatória são sempre avaliados de verdade.
+        """
+        n = len(vectors)
+        need = max(12, 2 * len(self.variables) + 4)
+        if not self.use_surrogate or n < 3 or len(self._sy) < need:
+            return {}
+        try:
+            from scipy.interpolate import RBFInterpolator
+
+            X = np.array(self._sx[-400:])
+            y = np.array(self._sy[-400:])
+            # Escala robusta: penalidades grandes não dominam o ajuste.
+            y = np.minimum(y, np.quantile(y, 0.9))
+            idx = self._screen_rng.permutation(len(y))
+            k = max(3, len(y) // 5)
+            test, train = idx[:k], idx[k:]
+            smooth = 1e-6 * len(y)
+            m = RBFInterpolator(X[train], y[train], kernel="thin_plate_spline", smoothing=smooth)
+            sigma = float(np.sqrt(np.mean((m(X[test]) - y[test]) ** 2)))
+            model = RBFInterpolator(X, y, kernel="thin_plate_spline", smoothing=smooth)
+            pred = model(np.array([self._normalized(v) for v in vectors]))
+        except Exception as error:  # noqa: BLE001 - sem substituto, avalia tudo
+            logger.debug("substituto indisponível: %s", error)
+            return {}
+        threshold = float(np.quantile(y, 0.5))
+        skip = pred - 2.0 * sigma > threshold
+        keep_min = int(math.ceil(0.3 * n))
+        if (~skip).sum() < keep_min:
+            for i in np.argsort(pred)[:keep_min]:
+                skip[i] = False
+        skip &= self._screen_rng.random(n) > 0.10
+        out = {int(i): float(max(pred[i], threshold) + 2.0 * sigma) for i in np.flatnonzero(skip)}
+        self.screened += len(out)
+        return out
+
+    def evaluate_batch(self, vectors) -> List[float]:
+        """Avalia um lote (paralelo quando há processos; com pré-triagem)."""
+        vectors = [np.asarray(v, float) for v in vectors]
+        n = len(vectors)
+        if self.cancelled():
+            return [FAILURE_SCORE] * n
+        scores: List[Optional[float]] = [None] * n
+        for i, s in self._screen(vectors).items():
+            scores[i] = s
+        todo = [i for i in range(n) if scores[i] is None]
+        if self._pool is not None and len(todo) > 1:
+            from concurrent.futures import FIRST_COMPLETED, wait
+
+            futures = {self._pool.submit(_worker_eval, vectors[i]): i for i in todo}
+            pending = set(futures)
+            while pending:
+                done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                for f in done:
+                    i = futures[f]
+                    try:
+                        out = f.result()
+                    except Exception as error:  # noqa: BLE001
+                        logger.debug("avaliação paralela falhou: %s", error)
+                        out = {"score": FAILURE_SCORE, "counted": False}
+                    scores[i] = self._account(vectors[i], out)
+                if self.cancelled():
+                    for f in pending:
+                        f.cancel()
+                    break
+        else:
+            for i in todo:
+                if self.cancelled():
+                    break
+                scores[i] = self._account(vectors[i], self.evaluate_vector(vectors[i]))
+        return [FAILURE_SCORE if s is None else float(s) for s in scores]
+
+    def _map(self, func, iterable):  # noqa: ARG002 - assinatura do ``workers`` do SciPy
+        return self.evaluate_batch(list(iterable))
+
+    def _start_pool(self) -> None:
+        if self.workers <= 1 or self._budget() < 3 * self.workers:
+            return
+        try:
+            from concurrent.futures import ProcessPoolExecutor
+
+            state = dict(aircraft=self.aircraft, bank=self.bank, performance=self.performance, thrust=self.thrust,
+                         config=self.config)
+            import multiprocessing
+
+            # "spawn": o VLM usa OpenMP (numba), e um fork depois disso aborta o filho.
+            self._pool = ProcessPoolExecutor(max_workers=self.workers, initializer=_worker_init, initargs=(state,),
+                                             mp_context=multiprocessing.get_context("spawn"))
+            logger.info("Otimização com %d processos em paralelo.", self.workers)
+        except Exception as error:  # noqa: BLE001
+            logger.warning("Sem processos em paralelo (%s); avaliando um por vez.", error)
+            self._pool = None
+
+    def _stop_pool(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
+
+    def merit(self, aircraft: Aircraft, polar: AircraftPolar, payload: float) -> float:
+        """Mérito maximizado pela busca (carga útil, CL/CD ou pontuação)."""
+        if self.config.objective == "efficiency":
+            best = polar.best_efficiency()
+            return best.efficiency if best else float("nan")
+        if self.config.objective == "score":
+            from core.score_expr import evaluate_expression
+
+            try:
+                return float(evaluate_expression(self.config.score_expression,
+                                                 score_variables(aircraft, polar, payload, self.density)))
+            except (ArithmeticError, ValueError):
+                return float("nan")
+        return payload
+
+    def _remember(self, vector, aircraft, polar, payload, penalty, merit) -> None:
+        if not self.config.pareto and getattr(self.config, "algorithm", "de") != "nsga2":
+            return
+        row = {v.name: float(x) for v, x in zip(self.variables, vector)}
+        row.update(score_variables(aircraft, polar, payload, self.density))
+        row.update(merito=float(merit), penalidade=float(penalty))
+        self.archive.append(row)
 
     def _progress_text(self) -> str:
         """Descrição legível do melhor candidato até o momento.
@@ -496,7 +721,7 @@ class ConfigurationOptimizer:
         configuração encontrada até ali ainda viola alguma restrição — o que é
         uma informação útil, mas ilegível se vier como um número solto.
         """
-        unit = "kg" if self.config.objective == "payload" else "CL/CD"
+        unit = {"payload": "kg", "efficiency": "CL/CD"}.get(self.config.objective, "pts")
         if not math.isfinite(self._best_merit):
             return "ainda sem candidato viável"
 
@@ -504,6 +729,53 @@ class ConfigurationOptimizer:
         if self._best_penalty > 1e-6:
             text += f" (viola restrições, penalidade {self._best_penalty:.2f})"
         return text
+
+    def _run_nsga2(self, bounds, initial: np.ndarray):
+        """NSGA-II nos três objetivos da frente de Pareto, com a penalidade
+        como violação de restrição (dominância restrita de Deb). Devolve o
+        vetor de melhor mérito (o escalar da configuração) e o escore dele."""
+        cache: Dict[tuple, tuple] = {}
+
+        def convert(x, score):
+            row = self.archive[-1] if self.archive and self._last_vector_is(x) else None
+            if row is None:
+                row = next((r for r in reversed(self.archive) if self._row_is(r, x)), None)
+            if row is None or not math.isfinite(score) or score >= FAILURE_SCORE:
+                return ((1e9, 1e9, 1e9), 1e9, score)
+            return ((-float(row.get("carga", float("nan")) if math.isfinite(row.get("carga", float("nan")))
+                     else 0.0),
+                     -float(row.get("margem", 0.0)), float(row.get("envergadura", 0.0))),
+                    float(row.get("penalidade", 0.0)), score)
+
+        def evaluate_many(xs):
+            keys = [tuple(np.round(x, 9)) for x in xs]
+            new = [i for i, k in enumerate(keys) if k not in cache]
+            if new:
+                scores = self.evaluate_batch([xs[i] for i in new])
+                for i, sc in zip(new, scores):
+                    cache[keys[i]] = convert(xs[i], sc)
+            return [cache[k] for k in keys]
+
+        def evaluate(x):
+            return evaluate_many([np.asarray(x, float)])[0]
+
+        pop_n = max(8, int(self.config.population) * max(1, len(self.variables)))
+        pop_n += pop_n % 2
+        result = nsga2(evaluate, bounds, pop_n, int(self.config.max_iterations), int(self.config.seed),
+                       initial=initial, cancelled=self.cancelled, evaluate_many=evaluate_many)
+        # Melhor mérito escalar entre todas as avaliações (a frente final é a
+        # que vai para o arquivo de Pareto).
+        scored = [(v[2], np.array(k)) for k, v in cache.items()] or [(v[2], x) for x, v in result]
+        best_score, best_vector = min(scored, key=lambda t: t[0]) if scored else (FAILURE_SCORE, initial)
+        return np.asarray(best_vector, float), float(best_score)
+
+    def _last_vector_is(self, x) -> bool:
+        if not self.archive:
+            return False
+        return self._row_is(self.archive[-1], x)
+
+    def _row_is(self, row, x) -> bool:
+        return all(abs(float(row.get(v.name, math.nan)) - float(xi)) < 1e-9 for v, xi in zip(self.variables, x))
 
     def _budget(self) -> int:
         """Estimativa do número total de avaliações."""
@@ -533,6 +805,9 @@ class ConfigurationOptimizer:
 
         base_polar, base_payload, base_penalty = self.evaluate(self.aircraft)
         outcome.baseline_payload_kg = base_payload
+        base_merit = self.merit(self.aircraft, base_polar, base_payload)
+        outcome.baseline_merit = base_merit
+        outcome.objective = self.config.objective
 
         bounds = [(v.low, v.high) for v in self.variables]
         initial = np.array(
@@ -540,18 +815,34 @@ class ConfigurationOptimizer:
         )
 
         started = time.time()
-        result = differential_evolution(
-            self._objective,
-            bounds=bounds,
-            maxiter=self.config.max_iterations,
-            popsize=self.config.population,
-            seed=self.config.seed,
-            polish=False,
-            init="sobol",
-            tol=0.01,
-            mutation=(0.4, 1.0),
-            recombination=0.85,
-        )
+        batched = self.use_surrogate or self.workers > 1
+        self._start_pool()
+        try:
+            if getattr(self.config, "algorithm", "de") == "nsga2":
+                best_vector, best_score = self._run_nsga2(bounds, initial)
+            else:
+                extra = dict(workers=self._map, updating="deferred") if batched else {}
+                result = differential_evolution(
+                    self._objective,
+                    bounds=bounds,
+                    maxiter=self.config.max_iterations,
+                    popsize=self.config.population,
+                    seed=self.config.seed,
+                    polish=False,
+                    init="sobol",
+                    tol=0.01,
+                    mutation=(0.4, 1.0),
+                    recombination=0.85,
+                    **extra,
+                )
+                best_vector = np.asarray(result.x, dtype=float)
+                best_score = float(result.fun)
+        finally:
+            self._stop_pool()
+        if self.screened:
+            outcome.messages.append(
+                f"O modelo substituto descartou {self.screened} candidato(s) claramente piores sem rodar o VLM "
+                f"({self._evaluations} avaliações completas).")
         outcome.elapsed = time.time() - started
         outcome.evaluations = self._evaluations
         outcome.history = list(self._history)
@@ -559,11 +850,9 @@ class ConfigurationOptimizer:
         # O ponto de partida disputa em pé de igualdade: se a busca não o
         # superou, é ele que sai como resultado — nunca se entrega uma
         # configuração pior do que a que o usuário já tinha.
-        best_vector = np.asarray(result.x, dtype=float)
-        best_score = float(result.fun)
         baseline_score = (
-            -base_payload + 10.0 * base_penalty
-            if math.isfinite(base_payload) else FAILURE_SCORE
+            -base_merit + 10.0 * base_penalty
+            if math.isfinite(base_merit) else FAILURE_SCORE
         )
         if baseline_score <= best_score:
             best_vector = initial
@@ -581,15 +870,26 @@ class ConfigurationOptimizer:
         outcome.aircraft = best_aircraft
         outcome.polar = polar
         outcome.payload_kg = payload
+        outcome.merit = self.merit(best_aircraft, polar, payload)
+        outcome.archive = list(self.archive)
+        outcome.pareto = pareto_front(self.archive)
         outcome.best_vector = [float(v) for v in best_vector]
 
         if penalty > 1e-6:
-            problems = self.violated_constraints(best_aircraft, polar)
+            problems = self.violated_constraints(best_aircraft, polar, payload)
             detail = "; ".join(problems) if problems else "verifique os limites"
             outcome.messages.append(
                 f"A configuração final ainda viola restrições: {detail}."
             )
             outcome.violations = problems
+        if self.rotation is not None:
+            before = self.rotation_of(self.aircraft, base_polar, base_payload)
+            outcome.rotation_accel = self.rotation_of(best_aircraft, polar, payload)
+            outcome.messages.append(
+                f"Rotação em V_R com o profundor no curso: {before:.0f} → {outcome.rotation_accel:.0f}°/s² "
+                f"(mínimo {self.rotation.required:.0f}).")
+        elif self._rotation_note:
+            outcome.messages.append(self._rotation_note)
         if math.isfinite(base_payload) and math.isfinite(payload):
             gain = payload - base_payload
             outcome.messages.append(
@@ -602,3 +902,214 @@ class ConfigurationOptimizer:
             outcome.evaluations, outcome.elapsed,
         )
         return outcome
+
+
+def score_variables(aircraft: Aircraft, polar: AircraftPolar, payload: float,
+                    density: float = 1.225) -> Dict[str, float]:
+    """Grandezas de uma configuração disponíveis na expressão de pontuação."""
+    best = polar.best_efficiency()
+    empty = float(aircraft.empty_mass_kg)
+    pay = float(payload) if math.isfinite(payload) else float("nan")
+    total = empty + (pay if math.isfinite(pay) else 0.0)
+    clmax = float(polar.cl_max)
+    area = float(aircraft.reference_area)
+    v_stall = (math.sqrt(2.0 * total * 9.80665 / (density * area * clmax))
+               if clmax > 0 and area > 0 and math.isfinite(clmax) else float("nan"))
+    return {
+        "carga": pay, "vazia": empty, "total": total,
+        "envergadura": float(aircraft.reference_span), "area": area,
+        "margem": float(polar.static_margin), "clmax": clmax,
+        "ld": float(best.efficiency) if best else float("nan"),
+        "estol": float(polar.stall_relative), "v_estol": v_stall,
+    }
+
+
+def pareto_front(rows: List[Dict[str, float]], penalty_limit: float = 1e-6) -> List[int]:
+    """Não dominados em (carga útil ↑, margem estática ↑, envergadura ↓).
+
+    Só entram candidatos viáveis (sem penalidade). Margem acima da máxima
+    admitida já vem penalizada, então "mais margem" aqui é sempre dentro
+    da faixa aceitável.
+    """
+    keys = []
+    for i, r in enumerate(rows):
+        vals = (r.get("carga"), r.get("margem"), r.get("envergadura"))
+        if r.get("penalidade", 0.0) > penalty_limit or not all(
+                isinstance(v, float) and math.isfinite(v) for v in vals):
+            continue
+        keys.append((i, (vals[0], vals[1], -vals[2])))
+    front = []
+    for i, a in keys:
+        dominated = False
+        for j, b in keys:
+            if j != i and all(bb >= aa for aa, bb in zip(a, b)) and any(bb > aa for aa, bb in zip(a, b)):
+                dominated = True
+                break
+        if not dominated:
+            front.append(i)
+    return front
+
+
+# --------------------------------------------------------------------------- #
+# NSGA-II (Deb et al., 2002)
+# --------------------------------------------------------------------------- #
+def _dominates(a, b) -> bool:
+    """Dominância restrita: ``a = (objetivos, violação)``."""
+    (fa, va), (fb, vb) = a, b
+    if va <= 1e-9 and vb > 1e-9:
+        return True
+    if va > 1e-9 and vb > 1e-9:
+        return va < vb
+    if va > 1e-9:
+        return False
+    return all(x <= y for x, y in zip(fa, fb)) and any(x < y for x, y in zip(fa, fb))
+
+
+def fast_nondominated_sort(items) -> List[List[int]]:
+    n = len(items)
+    dominated_by = [[] for _ in range(n)]
+    count = [0] * n
+    fronts: List[List[int]] = [[]]
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            if _dominates(items[i], items[j]):
+                dominated_by[i].append(j)
+            elif _dominates(items[j], items[i]):
+                count[i] += 1
+        if count[i] == 0:
+            fronts[0].append(i)
+    k = 0
+    while fronts[k]:
+        nxt = []
+        for i in fronts[k]:
+            for j in dominated_by[i]:
+                count[j] -= 1
+                if count[j] == 0:
+                    nxt.append(j)
+        k += 1
+        fronts.append(nxt)
+    return fronts[:-1]
+
+
+def crowding_distance(objs: np.ndarray) -> np.ndarray:
+    n, m = objs.shape
+    d = np.zeros(n)
+    if n <= 2:
+        return np.full(n, np.inf)
+    for k in range(m):
+        order = np.argsort(objs[:, k])
+        span = objs[order[-1], k] - objs[order[0], k]
+        d[order[0]] = d[order[-1]] = np.inf
+        if span <= 0:
+            continue
+        d[order[1:-1]] += (objs[order[2:], k] - objs[order[:-2], k]) / span
+    return d
+
+
+def nsga2(evaluate: Callable, bounds, pop_size: int = 24, generations: int = 20, seed: int = 0,
+          initial: Optional[np.ndarray] = None, eta_c: float = 15.0, eta_m: float = 20.0,
+          cancelled: Callable[[], bool] = lambda: False, evaluate_many: Optional[Callable] = None):
+    """NSGA-II com SBX e mutação polinomial. ``evaluate(x)`` devolve
+    ``(objetivos a minimizar, violação ≥ 0, extra)``. Retorna a primeira
+    frente final como lista de ``(x, (objetivos, violação, extra))``."""
+    rng = np.random.default_rng(seed)
+    lo = np.array([b[0] for b in bounds], float)
+    hi = np.array([b[1] for b in bounds], float)
+    dim = len(bounds)
+    pop = lo + rng.random((pop_size, dim)) * (hi - lo)
+    if initial is not None:
+        pop[0] = np.clip(initial, lo, hi)
+    many = evaluate_many or (lambda xs: [evaluate(x) for x in xs])
+    vals = list(many(list(pop)))
+
+    def rank_and_crowd(P, V):
+        items = [(v[0], v[1]) for v in V]
+        fronts = fast_nondominated_sort(items)
+        rank = np.zeros(len(P), int)
+        crowd = np.zeros(len(P))
+        for r, f in enumerate(fronts):
+            rank[f] = r
+            crowd[f] = crowding_distance(np.array([V[i][0] for i in f], float))
+        return rank, crowd, fronts
+
+    rank, crowd, _ = rank_and_crowd(pop, vals)
+    for _gen in range(int(generations)):
+        if cancelled():
+            break
+        # Seleção por torneio binário (rank, depois crowding).
+        def pick():
+            i, j = rng.integers(0, len(pop), 2)
+            if rank[i] != rank[j]:
+                return i if rank[i] < rank[j] else j
+            return i if crowd[i] >= crowd[j] else j
+
+        children = []
+        while len(children) < pop_size:
+            p1, p2 = pop[pick()], pop[pick()]
+            c1, c2 = p1.copy(), p2.copy()
+            if rng.random() < 0.9:
+                for k in range(dim):
+                    if rng.random() > 0.5 or abs(p1[k] - p2[k]) < 1e-14:
+                        continue
+                    u = rng.random()
+                    beta = (2 * u) ** (1 / (eta_c + 1)) if u <= 0.5 else (1 / (2 * (1 - u))) ** (1 / (eta_c + 1))
+                    c1[k] = 0.5 * ((1 + beta) * p1[k] + (1 - beta) * p2[k])
+                    c2[k] = 0.5 * ((1 - beta) * p1[k] + (1 + beta) * p2[k])
+            for c in (c1, c2):
+                for k in range(dim):
+                    if rng.random() < 1.0 / max(dim, 1):
+                        u = rng.random()
+                        delta = (2 * u) ** (1 / (eta_m + 1)) - 1 if u < 0.5 else 1 - (2 * (1 - u)) ** (1 / (eta_m + 1))
+                        c[k] += delta * (hi[k] - lo[k])
+                children.append(np.clip(c, lo, hi))
+        children = np.array(children[:pop_size])
+        child_vals = list(many(list(children)))
+        allp = np.vstack([pop, children])
+        allv = vals + child_vals
+        r_all, c_all, fronts = rank_and_crowd(allp, allv)
+        keep: List[int] = []
+        for f in fronts:
+            if len(keep) + len(f) <= pop_size:
+                keep.extend(f)
+            else:
+                f_sorted = sorted(f, key=lambda i: -c_all[i])
+                keep.extend(f_sorted[: pop_size - len(keep)])
+                break
+        pop = allp[keep]
+        vals = [allv[i] for i in keep]
+        rank, crowd = r_all[keep], c_all[keep]
+    first = [i for i in range(len(pop)) if rank[i] == 0]
+    return [(pop[i], vals[i]) for i in first]
+
+
+# --------------------------------------------------------------------------- #
+# Processos filhos da busca em paralelo
+# --------------------------------------------------------------------------- #
+_WORKER: Optional[ConfigurationOptimizer] = None
+
+
+def _worker_init(state: Dict[str, object]) -> None:
+    global _WORKER
+    # Uma thread por processo: o paralelismo já vem dos processos.
+    try:
+        import numba
+
+        import aircraft.vlm_kernels  # noqa: F401 - carrega os núcleos antes de fixar as threads
+
+        numba.set_num_threads(1)
+    except Exception:  # noqa: BLE001 - sem numba o VLM roda em NumPy
+        pass
+    try:
+        from threadpoolctl import threadpool_limits
+
+        threadpool_limits(1)
+    except Exception:  # noqa: BLE001 - opcional
+        pass
+    _WORKER = ConfigurationOptimizer(**state)
+
+
+def _worker_eval(vector) -> Dict[str, object]:
+    assert _WORKER is not None
+    return _WORKER.evaluate_vector(np.asarray(vector, float))

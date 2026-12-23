@@ -197,4 +197,95 @@ def figures(res: SlipstreamStudy, aircraft, out: Path) -> List[Path]:
     p = out / "helice_carga.png"
     fig.savefig(p)
     paths.append(p)
+    if res.propellers:
+        paths.append(radial_figure(res.propellers[0], aircraft, out))
+        paths.append(axis_figure(res.propellers[0], aircraft, out))
     return paths
+
+
+def axis_figure(prop, aircraft, out: Path, alphas=(0.0, 6.0, 12.0)) -> Path:
+    """Vista lateral: eixo e borda da esteira em alguns α, com a asa e a
+    empenagem (linha de corda da raiz)."""
+    import copy as _copy
+
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=(12, 3.8), dpi=130, layout="constrained")
+    ax = fig.subplots()
+    for surf in aircraft.surfaces:
+        sec = surf.sections[0]
+        x0 = surf.position[0] + sec.offset
+        if surf.kind == "vtail":
+            ax.plot([x0, x0 + sec.chord, x0 + surf.sections[-1].offset + surf.sections[-1].chord,
+                     x0 + surf.sections[-1].offset, x0],
+                    [surf.position[2], surf.position[2], surf.position[2] + surf.sections[-1].y,
+                     surf.position[2] + surf.sections[-1].y, surf.position[2]], color="#777777", lw=1)
+        else:
+            ax.plot([x0, x0 + sec.chord], [surf.position[2]] * 2, color="#333333", lw=3)
+    x_end = max(s.position[0] + s.sections[0].offset + s.sections[0].chord for s in aircraft.surfaces) + 0.2
+    dx = np.linspace(0.0, x_end - prop.x, 120)
+    colors = ("#0072B2", "#D55E00", "#009E73", "#CC79A7")
+    vi = prop.induced_velocity()
+    for a, col in zip(alphas, colors):
+        p = _copy.copy(prop)
+        p.alpha_deg, p.beta_deg = a, 0.0
+        _yc, zc, _ty, _tz = p.axis_path(dx)
+        du = vi * (1 + dx / np.sqrt(dx ** 2 + p.radius ** 2))
+        rs = p.radius * np.sqrt((p.speed + vi) / (p.speed + du))
+        # Desenho no referencial do corpo girado de α (escoamento horizontal).
+        ax.plot(prop.x + dx, zc, color=col, lw=1.6, label=f"eixo, α = {a:g}°" + ("" if p.curved else " (reto)"))
+        ax.fill_between(prop.x + dx, zc - rs, zc + rs, color=col, alpha=0.08, lw=0)
+    ax.plot([prop.x, prop.x], [prop.z - prop.radius, prop.z + prop.radius], color="#000000", lw=3)
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.set_xlabel("x [m] (eixos do corpo)")
+    ax.set_ylabel("z [m]")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=7, loc="upper left")
+    ax.set_title("Vista lateral: eixo da esteira em cada α (o tubo sobe com o escoamento e desce com o "
+                 "downwash atrás da asa)", fontsize=9)
+    path = Path(out) / "helice_eixo.png"
+    fig.savefig(path)
+    return path
+
+
+def radial_figure(prop, aircraft, out: Path) -> Path:
+    """Perfil radial da esteira no bordo de ataque da asa: disco uniforme ×
+    distribuição da BEMT (a que estiver em uso aparece em traço cheio)."""
+    import copy as _copy
+
+    from matplotlib.figure import Figure
+
+    from aircraft.slipstream import bemt_radial
+
+    try:
+        x_le = float(aircraft.wing.position[0] + aircraft.wing.sections[0].offset)
+    except Exception:  # noqa: BLE001
+        x_le = prop.x + prop.radius
+    uni = _copy.copy(prop)
+    uni.radial = None
+    bem = _copy.copy(prop)
+    if bem.radial is None:
+        bem.radial = bemt_radial(None, None, prop.diameter, prop.speed, prop.density, prop.rpm)
+    y = np.linspace(-1.3 * prop.radius, 1.3 * prop.radius, 241)
+    pts = np.column_stack([np.full_like(y, x_le), prop.y + y, np.full_like(y, prop.z)])
+    fig = Figure(figsize=(12, 3.8), dpi=130, layout="constrained")
+    a1, a2 = fig.subplots(1, 2)
+    for model, col, name in ((uni, "#0072B2", "disco atuador uniforme"), (bem, "#D55E00", "BEMT (radial)")):
+        if model.radial is None and model is bem:
+            continue
+        v = model.velocity(pts) * prop.speed
+        ls = "-" if (model.radial is not None) == (prop.radial is not None) else "--"
+        a1.plot(y / prop.radius, v[:, 0], color=col, ls=ls, label=name)
+        a2.plot(y / prop.radius, v[:, 2], color=col, ls=ls, label=name)
+    a1.set_ylabel("Δu axial [m/s]")
+    a2.set_ylabel("w (swirl, vertical) [m/s]")
+    for ax in (a1, a2):
+        ax.set_xlabel("(y − y_hélice)/R")
+        ax.axvline(-1, color="#999999", lw=0.8)
+        ax.axvline(1, color="#999999", lw=0.8)
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=7)
+    fig.suptitle(f"Esteira no bordo de ataque da asa (x = {x_le:.3f} m); traço cheio = modelo em uso", fontsize=10)
+    p = Path(out) / "helice_perfil.png"
+    fig.savefig(p)
+    return p

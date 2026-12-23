@@ -277,6 +277,10 @@ class ProfileOptimizer:
         runner: Executor do XFOIL (compartilhado, para reaproveitar o cache).
         progress: Callback ``(avaliação, máximo, melhor_objetivo)``.
         should_stop: Callable consultada a cada avaliação; ``True`` cancela.
+        observer: Opcional, só para acompanhar a busca (a interface desenha o
+            perfil e os gráficos ao vivo). Recebe ``(evento, dados)``:
+            ``"start"`` com o perfil de partida e ``"eval"`` a cada candidato.
+            Não altera nada do cálculo; erros nele são ignorados.
     """
 
     def __init__(
@@ -285,8 +289,10 @@ class ProfileOptimizer:
         runner: XfoilRunner,
         progress: Optional[Callable[[int, int, float], None]] = None,
         should_stop: Optional[Callable[[], bool]] = None,
+        observer: Optional[Callable[[str, Dict[str, object]], None]] = None,
     ) -> None:
         self.config = config
+        self.observer = observer
         self.opt_config: OptimizerConfig = config.optimizer
         self.runner = runner
         self.progress = progress
@@ -445,6 +451,11 @@ class ProfileOptimizer:
             return self._evaluate_scalar(
                 vector, builder, airfoil, objective_fn, state
             )
+
+        self._observe("start", profile=airfoil.name, original=airfoil, polar=base_polar, metrics=base_metrics,
+                      param_info={k: v for k, v in (getattr(self, "_param_info", None) or {}).items()
+                                  if k != "model"} or None,
+                      max_evaluations=state.max_evaluations)
 
         initial_eval = evaluate(seed_vector)
         state.initial_objective = initial_eval
@@ -707,6 +718,7 @@ class ProfileOptimizer:
             )
             state.record(index, value, 0.0, False, {}, geo_report.violations,
                          time.perf_counter() - started)
+            self._observe_eval(index, candidate, value, False, {}, None, vector, state)
             return value
 
         # 1c) pré-filtro por modelo substituto (milissegundos, antes do XFOIL)
@@ -759,6 +771,7 @@ class ProfileOptimizer:
             metrics, combined.violations + evaluation.notes,
             time.perf_counter() - started, vector=np.asarray(vector, float),
         )
+        self._observe_eval(index, candidate, evaluation.value, combined.feasible, metrics, polar, vector, state)
         if self.progress:
             self.progress(index, state.max_evaluations, state.best_value)
         return evaluation.value
@@ -800,9 +813,30 @@ class ProfileOptimizer:
         value = self._combine_cases(values)
         state.record(index, value, -value, feasible, first_metrics, notes,
                      time.perf_counter() - started, vector=np.asarray(vector, float))
+        self._observe_eval(index, candidate, value, feasible, first_metrics, None, vector, state)
         if self.progress:
             self.progress(index, state.max_evaluations, state.best_value)
         return value
+
+    # ------------------------------------------------------------------ #
+    def _observe(self, event: str, **data: object) -> None:
+        """Avisa o observador (só acompanhamento; nunca interfere na busca)."""
+        if self.observer is None:
+            return
+        try:
+            self.observer(event, data)
+        except Exception:  # noqa: BLE001 - quem observa não pode derrubar a otimização
+            logger.debug("Observador da otimização falhou.", exc_info=True)
+
+    def _observe_eval(self, index: int, candidate: Airfoil, value: float, feasible: bool,
+                      metrics: Dict[str, float], polar: Optional[Polar], vector, state: "_SearchState") -> None:
+        if self.observer is None:
+            return
+        self._observe("eval", index=index, candidate=candidate, vector=np.asarray(vector, float).copy(),
+                      value=float(value), feasible=bool(feasible),
+                      metrics=dict(metrics or {}), polar=polar, improved=state.last_improvement == index,
+                      best_value=float(state.best_value), max_evaluations=state.max_evaluations,
+                      elapsed=time.perf_counter() - state.started)
 
     # ------------------------------------------------------------------ #
     def _generation_size(self, n_vars: int) -> Tuple[int, int]:

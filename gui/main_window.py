@@ -65,6 +65,7 @@ class MainWindow(tk.Tk):
         self.cost_factors = dict(prefs.get("cost_factors", {}) or {})
         self.advanced_mode = tk.BooleanVar(value=bool(prefs.get("advanced_mode", False)))
         self.full_text = tk.BooleanVar(value=bool(prefs.get("full_text", False)))
+        self.report_mode = tk.BooleanVar(value=prefs.get("nav_mode", "projeto") == "relatorio")
 
         prepare_workspace(self.app_config)
         setup_logging(
@@ -125,6 +126,10 @@ class MainWindow(tk.Tk):
             ("Ferramentas", [
                 ("command", "Verificar ambiente…", self.show_environment, None, None),
                 ("command", "Histórico de execuções…", self.show_history, "Ctrl+Shift+H", None),
+                ("separator",),
+                ("check", "Fluxo do relatório de aerodinâmica", self._report_mode_toggled, None, self.report_mode),
+                ("command", "Painel do relatório de aerodinâmica", lambda: self.set_nav_mode("relatorio", "report_page"),
+                 None, None),
                 ("separator",),
                 ("command", "Verificar instalação do XFOIL", self._check_xfoil_dialog, None, None),
                 ("command", "Definir caminho do XFOIL…", self._set_xfoil_path, None, None),
@@ -345,6 +350,12 @@ class MainWindow(tk.Tk):
             " Envelope de manobra e de rajada (FAR 23, rajadas de Pratt). Os parâmetros abaixo entram na "
             "análise de voo."), vn_rows, source="flight_tab",
             figures=lambda r: flight_figures(r, "vn"), run_label=run_flight)
+        from gui.report_flow import ReportPanel, build_crosswind_controls, crosswind_rows
+
+        crosswind_page = SettingsPage(stab, self, "Ventos laterais", (
+            "Calculado pela análise completa (Aerodinâmica › Polar e estabilidade): derivadas em β (Cnβ, Clβ, "
+            "Cyβ) e a derrapagem na corrida com o vento de través. Os campos abaixo são os mesmos de Decolagem "
+            "e de Polar e estabilidade."), crosswind_rows, figures=aircraft_plots("derrapagem"))
         static_page = SettingsPage(stab, self, "Estabilidade estática", (
             "Calculado pela análise completa (Aerodinâmica › Polar e estabilidade): margem estática, ponto "
             "neutro, equilíbrio e derivadas látero-direcionais."), static_rows,
@@ -368,6 +379,8 @@ class MainWindow(tk.Tk):
         add(aero, aero_f, "slipstream_tab", SlipstreamTab(aero, self), "Hélice (esteira)")
         add(aero, aero_f, "winglet_tab", WingletTab(aero, self), "Winglet / endplate")
         add(stab, stab_f, "static_page", static_page, "Estabilidade estática")
+        add(stab, stab_f, "crosswind_page", crosswind_page, "Ventos laterais")
+        build_crosswind_controls(crosswind_page, self)
         add(stab, stab_f, "tail_wake_tab", TailWakeTab(stab, self), "Esteira × profundor")
         add(stab, stab_f, "dynamics_page", dyn_page, "Estabilidade dinâmica")
         add(ctrl, ctrl_f, "control_page", ctrl_page, "Autoridade de controle")
@@ -383,9 +396,15 @@ class MainWindow(tk.Tk):
         frame, sub = group("5 · Validação")
         add(sub, frame, "openfoam_tab", OpenFoamTab(sub, self), "CFD (OpenFOAM)")
 
+        frame, sub = group("Relatório")
+        add(sub, frame, "report_page", ReportPanel(sub, self), "Painel do relatório")
+
         self.sidebar = Sidebar(body, self)
         self.sidebar.grid(row=0, column=0, sticky="ns")
-        self.sidebar.highlight("home")
+        if self.report_mode.get():
+            self.sidebar.set_mode("relatorio")
+        else:
+            self.sidebar.highlight("home")
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         from gui.widgets import install_tree_tooltips
@@ -409,10 +428,13 @@ class MainWindow(tk.Tk):
             return
         prefs.remember_folder("relatorio", folder)
         try:
-            sections = project_report.collect(self)
+            from gui.report_flow import chosen_sections
+
+            sections = project_report.collect(self, chosen_sections())
             if len(sections) <= 1:
-                messagebox.showinfo("Relatório", "Nenhuma análise rodada nesta sessão ainda. Rode as etapas "
-                                                 "(Seleção, Otimização, Aeronave, Missão…) e exporte de novo.")
+                messagebox.showinfo("Relatório", "Nenhuma análise guardada ainda para as seções escolhidas. Rode "
+                                                 "as etapas do fluxo do relatório (cada execução fica guardada) e "
+                                                 "exporte de novo.")
                 return
             main = project_report.write_project(
                 sections, Path(folder), title=f"Relatório de aerodinâmica: {project_title(self.app_config)}")
@@ -440,6 +462,23 @@ class MainWindow(tk.Tk):
         import threading
 
         threading.Thread(target=work, daemon=True).start()
+
+    def set_nav_mode(self, mode: str, target: str = "") -> None:
+        """Troca a barra lateral entre o projeto completo e o fluxo do relatório de aerodinâmica."""
+        from gui.report_flow import MODE_REPORT, REPORT_NAVIGATION
+
+        self.report_mode.set(mode == MODE_REPORT)
+        prefs.set("nav_mode", mode)
+        sidebar = getattr(self, "sidebar", None)
+        if sidebar is not None and sidebar.mode != mode:
+            sidebar.set_mode(mode)
+        if not target:
+            target = REPORT_NAVIGATION[0][1][0][1] if mode == MODE_REPORT else "home"
+        if target in self._locations:
+            self.goto(target)
+
+    def _report_mode_toggled(self) -> None:
+        self.set_nav_mode("relatorio" if self.report_mode.get() else "projeto")
 
     def goto(self, attr: str, from_sidebar: bool = False) -> None:
         """Abre a página ``attr`` (ex.: ``"aircraft_tab"``) e marca-a na barra lateral."""
@@ -472,10 +511,27 @@ class MainWindow(tk.Tk):
         win.withdraw()
         win.protocol("WM_DELETE_WINDOW", self._close_project_window)
         panel = ProjectPanel(win)
+        panel.on_solver_change = self._solver_changed
         panel.pack(fill="both", expand=True, padx=8, pady=4)
         ttk.Button(win, text="Fechar", command=self._close_project_window).pack(anchor="e", padx=10, pady=(0, 8))
         self._project_win = win
         return panel
+
+    def _solver_changed(self, solver: str) -> None:
+        """Solver principal trocado: vale já, e a seleção e a otimização acompanham."""
+        self.app_config.project.solver = solver
+        size = self.project_panel.model_size.get() or self.app_config.neuralfoil.model_size
+        if solver == "neuralfoil":
+            self.app_config.neuralfoil.model_size = size
+        for attr in ("selection_tab", "optimization_tab"):
+            box = getattr(getattr(self, attr, None), "evaluator", None)
+            if box is not None:
+                try:
+                    box.load(solver, size)
+                except Exception:  # noqa: BLE001
+                    pass
+        self.status.set("Solver principal: " + ("NeuralFoil" if solver == "neuralfoil" else "XFOIL")
+                        + " (seleção e otimização acompanharam; dá para trocar na própria aba).")
 
     def _close_project_window(self) -> None:
         try:
@@ -653,10 +709,66 @@ class MainWindow(tk.Tk):
         self.active._cache = ("", None)
         self.active.changed_at = 0.0
         self._load_tabs_from_config()
+        restored = self._restore_results(Path(path)) if remember else 0
         self._on_active_changed()
         self._update_title()
-        self.status.set(f"Projeto aberto: {Path(path).name}.")
+        extra = f" {restored} análise(s) salva(s) com o projeto foram restauradas." if restored else ""
+        self.status.set(f"Projeto aberto: {Path(path).name}.{extra}")
         return True
+
+    # ------------------------------------------------------------------ #
+    # Análises salvas com o projeto
+    # ------------------------------------------------------------------ #
+    def _result_tabs(self) -> List[Any]:
+        from gui.base_tab import BaseTab
+
+        return [t for t in self._all_tabs() if isinstance(t, BaseTab)]
+
+    def _save_results(self, project_path: Path) -> str:
+        """Grava as análises feitas ao lado do projeto; devolve um texto para a barra de estado."""
+        from core.results_store import results_path, save
+
+        entries = {}
+        for tab in self._result_tabs():
+            try:
+                entry = tab.snapshot()
+            except Exception:  # noqa: BLE001
+                entry = None
+            if entry is not None:
+                entries[tab.attr_name] = entry
+        target = results_path(project_path)
+        if not entries:
+            return ""
+        try:
+            n, skipped = save(target, entries)
+        except OSError as exc:
+            logger.warning("Análises não salvas: %s", exc)
+            return f" As análises não puderam ser salvas ({exc})."
+        text = f" {n} análise(s) salva(s) junto."
+        if skipped:
+            names = ", ".join(getattr(getattr(self, a, None), "title_text", a) for a in skipped)
+            text += f" Não deu para salvar: {names}."
+        return text
+
+    def _restore_results(self, project_path: Path) -> int:
+        """Põe nas abas as análises salvas com o projeto; devolve quantas."""
+        from core.results_store import load, results_path
+
+        for tab in self._result_tabs():
+            tab.clear_result()
+        entries = load(results_path(project_path))
+        n = 0
+        for tab in self._result_tabs():
+            entry = entries.get(tab.attr_name)
+            if entry is None:
+                continue
+            try:
+                tab.restore(entry)
+                n += 1
+            except Exception:  # noqa: BLE001 - versão diferente do código: a aba fica pendente
+                logger.warning("Análise salva de %s não pôde ser restaurada.", tab.attr_name, exc_info=True)
+                tab.clear_result()
+        return n
 
     def save_project(self) -> None:
         """Salva no arquivo do projeto aberto; sem projeto, pergunta onde."""
@@ -675,6 +787,8 @@ class MainWindow(tk.Tk):
         self.project_path = None
         self.active._cache = ("", None)
         self._load_tabs_from_config()
+        for tab in self._result_tabs():
+            tab.clear_result()
         self._on_active_changed()
         self._update_title()
         self.goto("home")
@@ -750,6 +864,7 @@ class MainWindow(tk.Tk):
         # que está no arquivo. Sem isto, uma aba continuaria exibindo um número
         # que o arquivo não tem.
         self._load_tabs_from_config()
+        saved = self._save_results(Path(path))
         if ignored:
             messagebox.showwarning(
                 "Configuração",
@@ -757,7 +872,7 @@ class MainWindow(tk.Tk):
                 "lidas e ficaram com os valores anteriores:\n\n"
                 + "\n".join(f"• {item}" for item in ignored),
             )
-        self.status.set(f"Projeto salvo em {Path(path).name}.")
+        self.status.set(f"Projeto salvo em {Path(path).name}.{saved}")
 
     # ------------------------------------------------------------------ #
     # Usabilidade: perfil ativo, modo avançado, ajuda, histórico, atalhos
@@ -861,8 +976,9 @@ class MainWindow(tk.Tk):
     def _goto_group(self, k: int) -> None:
         from gui.sidebar import NAVIGATION, first_item
 
-        if 1 <= k <= len(NAVIGATION):
-            attr = first_item(NAVIGATION[k - 1][1])
+        nav = getattr(getattr(self, "sidebar", None), "navigation", NAVIGATION)
+        if 1 <= k <= len(nav):
+            attr = first_item(nav[k - 1][1])
             if attr in self._locations:
                 self.goto(attr)
 
@@ -959,6 +1075,12 @@ class MainWindow(tk.Tk):
                   for p in files if str(p).lower().endswith(".csv")]
         record(self.app_config, attr, getattr(tab, "title_text", attr), started, seconds, summary, numbers,
                reports[0] if reports else None, tables=tables)
+        try:
+            from iolayer.report_sections import store_run
+
+            store_run(self, attr, result)
+        except Exception:  # noqa: BLE001 - o relatório nunca derruba a execução
+            logger.debug("seções do relatório", exc_info=True)
         estimate = getattr(tab, "_last_estimate", None)
         if estimate is not None and seconds > 5:
             raw = estimate.seconds / (self.cost_factors.get(attr) or 1.0)

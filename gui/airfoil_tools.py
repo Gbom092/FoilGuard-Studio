@@ -173,6 +173,7 @@ class TunnelTab(_ToolTab):
     """Polar de túnel de vento × XFOIL liso e rugoso."""
 
     figure_title = "Túnel × XFOIL"
+    xfoil_only = True
 
     def __init__(self, master: tk.Misc, app: Any) -> None:
         super().__init__(master, app, "Túnel de vento × XFOIL", "profiles_selection")

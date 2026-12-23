@@ -11,7 +11,8 @@ import json
 from pathlib import Path
 from typing import Any, List
 
-from gui.theme import PREFS_FILE
+#: Arquivo das preferências (o mesmo do tema da interface clássica).
+PREFS_FILE = Path.home() / ".foilguard_studio.json"
 
 
 def _read() -> dict:

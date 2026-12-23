@@ -160,12 +160,17 @@ def near_wall_max(case: Path, field: np.ndarray, height: float = 0.004) -> np.nd
     ni = int(geo["ni"])
     n_lw, i_te_up = int(geo["n_lw"]), int(geo["i_te_up"])
     cols = np.arange(n_lw, i_te_up)
-    wall = nodes[cols, 0]
+    # Distância na normal à face da parede (a distância até o nó do canto
+    # passava de ``height`` já na 1ª célula em malhas com células longas).
+    mid = 0.5 * (nodes[cols, 0] + nodes[cols + 1, 0])
+    edge = nodes[cols + 1, 0] - nodes[cols, 0]
+    n_hat = np.column_stack([edge[:, 1], -edge[:, 0]])
+    n_hat /= np.maximum(np.linalg.norm(n_hat, axis=1), 1e-30)[:, None]
     out = np.zeros(len(cols))
     nj = nodes.shape[1] - 1
     for j in range(nj):
         cen = 0.25 * (nodes[cols, j] + nodes[cols + 1, j] + nodes[cols, j + 1] + nodes[cols + 1, j + 1])
-        d = np.linalg.norm(cen - wall, axis=1)
+        d = np.abs(np.sum((cen - mid) * n_hat, axis=1))
         inside = d <= height
         if not np.any(inside):
             break

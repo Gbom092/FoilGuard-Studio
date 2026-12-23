@@ -293,6 +293,13 @@ class AnalysisRequest:
 # --------------------------------------------------------------------------- #
 
 
+#: Algumas compilações do XFOIL para Linux (pacote do Debian/Ubuntu, usado
+#: também no WSL) morrem com SIGFPE quando a saída gráfica é desligada por
+#: ``PLOP / G F``. Na primeira vez que isso acontece o comando deixa de ser
+#: enviado (com um X/Xvfb disponível o XFOIL roda normalmente sem ele).
+_PLOP_BROKEN = {"on": False}
+
+
 def build_geometry_setup(cfg: XfoilConfig, dat_name: str) -> List[str]:
     """``XFOIL_GEOMETRY_SETUP`` — carregamento e repanelamento.
 
@@ -312,10 +319,12 @@ def build_geometry_setup(cfg: XfoilConfig, dat_name: str) -> List[str]:
     Returns:
         Lista de linhas a enviar ao ``stdin``.
     """
-    return [
+    plop = [] if _PLOP_BROKEN["on"] else [
         "PLOP",
         "G F",          # desativa a saída gráfica: nada é aberto na tela
         "",
+    ]
+    return plop + [
         f"LOAD {dat_name}",
         "",             # aceita o nome do perfil lido do arquivo
         "PANE",
@@ -869,6 +878,12 @@ class XfoilRunner:
             messages.extend(m for m in diag.messages if m != "convergência viscosa falhou")
 
             polar_path = workdir / polar_name
+            if ("SIGFPE" in stdout and not _PLOP_BROKEN["on"]
+                    and (not polar_path.is_file() or polar_path.stat().st_size < 400)):
+                _PLOP_BROKEN["on"] = True
+                logger.warning("Este XFOIL morre com SIGFPE quando o gráfico é desligado (PLOP/G F); "
+                               "repetindo sem o comando.")
+                return self._execute_once(request, iterations, attempt)
             if not polar_path.is_file():
                 messages.append("XFOIL não gerou arquivo de polar")
                 return None, messages

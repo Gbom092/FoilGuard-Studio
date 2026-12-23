@@ -95,15 +95,21 @@ class SensitivityTab(BaseTab):
             row=3, column=0, columnspan=2, sticky="ew", **PADDING
         )
 
+        self.upper_factor = LabeledEntry(
+            wav_box, "Fator do extradorso", 1.0, "float", width=10,
+            tooltip="1 = estufa para fora · negativo = afunda para dentro · 0 = extradorso liso",
+        )
+        self.upper_factor.grid(row=4, column=0, sticky="ew")
         self.lower_factor = LabeledEntry(
             wav_box, "Fator do intradorso", 1.0, "float", width=10,
-            tooltip="1 = simétrico · 0 = só extradorso · negativo = oposto",
+            tooltip="1 = estufa para fora · negativo = afunda para dentro · 0 = intradorso liso",
         )
-        self.lower_factor.grid(row=4, column=0, sticky="ew")
+        self.lower_factor.grid(row=4, column=1, sticky="ew")
         ttk.Label(
             wav_box,
-            text="Só a região entre os chapeamentos abaula. A perturbação vai suavemente "
-                 "a zero nas bordas, evitando degraus geométricos artificiais.",
+            text="Fatores: 1 = a superfície estufa para fora; negativo = afunda para dentro (filme puxado "
+                 "para a cavidade); 0 = lado liso. Só a região entre os chapeamentos abaula. A perturbação "
+                 "vai suavemente a zero nas bordas, evitando degraus geométricos artificiais.",
             foreground="#666666", font=("", 8), wraplength=520, justify="left",
         ).grid(row=5, column=0, columnspan=2, sticky="w", padx=6)
         wav_box.columnconfigure(0, weight=1)
@@ -441,6 +447,7 @@ class SensitivityTab(BaseTab):
             ", ".join(f"{a:g}" for a in construction.waviness.amplitudes)
         )
         self.lower_factor.set(construction.waviness.lower_surface_factor)
+        self.upper_factor.set(construction.waviness.upper_surface_factor)
 
         self.le_enabled.set(construction.leading_edge.enabled)
         self.le_position.set(construction.leading_edge.position)
@@ -524,6 +531,9 @@ class SensitivityTab(BaseTab):
         )
         construction.waviness.lower_surface_factor = self.lower_factor.get(
             construction.waviness.lower_surface_factor
+        )
+        construction.waviness.upper_surface_factor = self.upper_factor.get(
+            construction.waviness.upper_surface_factor
         )
 
         construction.leading_edge.enabled = bool(self.le_enabled.get())

@@ -77,3 +77,29 @@ def test_xfoil_ausente_continua_erro_com_avaliador_xfoil(config, tmp_path):
 
     with pytest.raises(XfoilNotFoundError):
         build_context(_no_xfoil(config), root=tmp_path)
+
+
+def test_main_solver_runs_aircraft_and_stall(config, tmp_path, profiles_folder):
+    """Solver principal NeuralFoil: a análise completa (com polares de elevon) e o estol rodam sem XFOIL."""
+    from aircraft.geometry import ControlSurface
+    from pipelines.aircraft import run_aircraft
+    from pipelines.stall import run_stall
+    from tests.test_stall import _plane
+
+    config.project.solver = "neuralfoil"
+    config.xfoil.executable = str(tmp_path / "nao_existe" / "xfoil")     # prova que o XFOIL não é chamado
+    config.performance.analysis3d.n_reynolds = 2
+    config.performance.analysis3d.alpha_step = 2.0
+    config.performance.analysis3d.alpha_max = 14.0
+    plane = _plane(0.6)
+    wing = plane.surfaces[0]
+    wing.controls.append(ControlSurface("elevon", hinge_chord=0.75, y_start=0.2, y_end=0.9))
+    config.performance.analysis3d.trim_control = "elevon"
+    context = build_context(config, root=tmp_path, evaluator="neuralfoil")
+    result = run_aircraft(context, aircraft=plane, profiles_folder=profiles_folder, compute_payload=False,
+                          generate_plots=False, generate_report=False)
+    assert result.polar is not None and result.polar.points
+    stall = run_stall(build_context(config, root=tmp_path, evaluator="neuralfoil"), plane, profiles_folder,
+                      generate_report=False)
+    assert stall.result is not None
+

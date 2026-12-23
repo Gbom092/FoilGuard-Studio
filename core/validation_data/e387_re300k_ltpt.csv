@@ -1,0 +1,18 @@
+# perfil: e387.dat
+# reynolds: 300000
+# ncrit: 9
+# fonte: NASA TM-4062 (McGhee, Walker & Millard, 1988), Langley LTPT, tabela B1, corridas 3, 4 e 5
+# obs: transcrito do PDF digitalizado; linhas com dígitos ilegíveis foram omitidas; acima de 11° o CD não foi medido
+alpha,cl,cd,cm
+-2.01,0.146,0.0118,-0.0788
+1.01,0.465,0.0093,-0.0784
+3.00,0.685,0.0104,-0.0795
+4.00,0.792,0.0109,-0.0794
+5.01,0.901,0.0114,-0.0799
+6.01,1.009,0.0117,-0.0799
+6.52,1.059,0.0123,-0.0793
+7.02,1.106,0.0129,-0.0785
+9.01,1.226,0.0228,-0.0711
+10.02,1.251,0.0316,-0.0661
+12.01,1.215,,-0.0690
+13.01,1.197,,-0.0689

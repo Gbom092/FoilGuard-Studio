@@ -142,6 +142,17 @@ class TestWaviness:
         assert np.max(np.abs(lower_new[:, 1] - lower_ref[:, 1])) < 1e-9
         assert np.max(np.abs(upper_new[:, 1] - upper_ref[:, 1])) > 1e-4
 
+    def test_upper_surface_factor_inverts_upper_only(self, naca2412):
+        upper_ref, lower_ref = naca2412.surfaces()
+        normal = apply_waviness(naca2412, 0.01, WavinessConfig()).surfaces()
+        inverted = apply_waviness(naca2412, 0.01, WavinessConfig(upper_surface_factor=-1.0)).surfaces()
+        d_normal = normal[0][:, 1] - upper_ref[:, 1]
+        d_inv = inverted[0][:, 1] - upper_ref[:, 1]
+        assert np.max(d_normal) > 1e-4 and np.allclose(d_inv, -d_normal)       # extradorso afunda
+        assert np.allclose(inverted[1][:, 1], normal[1][:, 1])                  # intradorso igual
+        flat = apply_waviness(naca2412, 0.01, WavinessConfig(upper_surface_factor=0.0)).surfaces()
+        assert np.max(np.abs(flat[0][:, 1] - upper_ref[:, 1])) < 1e-9
+
     def test_geometry_remains_valid(self, naca2412):
         deformed = apply_waviness(naca2412, 0.02, WavinessConfig())
         assert deformed.validate(repair=True).valid

@@ -462,9 +462,15 @@ class BaseTab(ttk.Frame):
     # ------------------------------------------------------------------ #
     # Resumo, histórico, perfil ativo, custo e validação
     # ------------------------------------------------------------------ #
+    #: ``True`` nas abas que sempre comparam contra o XFOIL (túnel).
+    xfoil_only = False
+
     def evaluator_for(self, config: Any) -> str:
-        """Avaliador das polares desta aba (``xfoil`` por padrão)."""
-        return "xfoil"
+        """Avaliador das polares desta aba: o solver principal do projeto."""
+        if self.xfoil_only:
+            return "xfoil"
+        solver = getattr(getattr(config, "project", None), "solver", "xfoil")
+        return solver if solver in ("xfoil", "neuralfoil") else "xfoil"
 
     @property
     def attr_name(self) -> str:
@@ -487,6 +493,7 @@ class BaseTab(ttk.Frame):
                 text += f" {len(self._failed_items)} caso(s) do XFOIL falharam: {hit[1]}"
         self.summary_text.set(text)
         failures = len(self._failed_items) + len(getattr(result, "failures", []) or [])
+        self._last_seconds, self._last_failures = seconds, failures
         try:
             self.result_header.show_result(result, seconds, text, failures)
         except Exception:  # noqa: BLE001 - o painel nunca derruba a aba
@@ -497,6 +504,72 @@ class BaseTab(ttk.Frame):
                 hook(self, result, text, numbers, seconds)
             except Exception:  # noqa: BLE001 - registro auxiliar não pode derrubar a aba
                 logger.debug("on_run_finished", exc_info=True)
+
+    # ------------------------------------------------------------------ #
+    # Análises salvas com o projeto
+    # ------------------------------------------------------------------ #
+    def snapshot(self):
+        """O resultado desta aba para salvar com o projeto (``None`` se não rodou)."""
+        from core.results_store import Entry
+
+        if self.last_result is None or not self.last_success_at:
+            return None
+        try:
+            figures = [str(p) for p in getattr(self.gallery, "_paths", [])]
+        except Exception:  # noqa: BLE001
+            figures = []
+        return Entry(self.last_result, float(self.last_success_at), float(getattr(self, "_last_seconds", 0.0)),
+                     figures, int(getattr(self, "_last_failures", 0)))
+
+    def restore(self, entry) -> None:
+        """Mostra um resultado salvo como se a aba tivesse acabado de rodar (sem registrar de novo)."""
+        from core.summaries import summarize
+
+        result = entry.result
+        self._restoring = True
+        try:
+            self.last_result = result
+            self.last_success_at = entry.when
+            self._last_seconds, self._last_failures = entry.seconds, entry.failures
+            self._outputs = dict(getattr(result, "outputs", {}) or {})
+            if self._outputs.get("report"):
+                self.report_button.configure(state="normal")
+            try:
+                self.on_success(result)
+            except Exception:  # noqa: BLE001 - a tabela da aba não pode impedir o resto
+                logger.debug("restaurar %s", self.attr_name, exc_info=True)
+            try:
+                text, _numbers = summarize(self.attr_name, result)
+            except Exception:  # noqa: BLE001
+                text = "Concluído."
+            self.summary_text.set(text)
+            try:
+                self.result_header.show_result(result, entry.seconds, text, entry.failures)
+                day = time.strftime("%d/%m/%Y %H:%M", time.localtime(entry.when))
+                self.result_header.status_text.set(f"Salvo com o projeto · calculado em {day}")
+            except Exception:  # noqa: BLE001
+                logger.debug("painel de resultados", exc_info=True)
+            paths = [Path(p) for p in entry.figures if Path(p).is_file()]
+            self.gallery.set_figures(paths)
+            n = len(paths)
+            self.monitor_book.tab(self.gallery, text=f"  Gráficos ({n})  " if n else "  Gráficos  ")
+            self.progress.stage.set("salvo com o projeto")
+        finally:
+            self._restoring = False
+
+    def clear_result(self) -> None:
+        """Esquece o resultado (outro projeto aberto)."""
+        self.last_result = None
+        self.last_success_at = None
+        self._outputs = {}
+        try:
+            self.summary_text.set("")
+            self.gallery.set_figures([])
+            self.monitor_book.tab(self.gallery, text="  Gráficos  ")
+            self.result_header._clear()
+            self.result_header.status_text.set("")
+        except Exception:  # noqa: BLE001
+            pass
 
     def open_help(self) -> None:
         opener = getattr(self.app, "open_manual", None)

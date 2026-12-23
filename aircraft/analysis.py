@@ -57,6 +57,9 @@ from core.logging_setup import get_logger
 
 logger = get_logger(__name__)
 
+#: Passo em que as polares das seções são lidas na iteração não linear [°].
+CL_STEP = 0.05
+
 
 @dataclass
 class StripState:
@@ -227,8 +230,10 @@ class AircraftPolar:
         best = self.best_efficiency()
         return {
             "CLmax utilizável": round(self.cl_max, 4),
-            "Alpha de estol [°]": round(self.stall_alpha, 2),
-            "Estol começa em |y|/(b/2)": round(self.stall_relative, 3),
+            "Alpha de estol [°]": (round(self.stall_alpha, 2) if math.isfinite(self.stall_alpha) else
+                                   "não atingido na faixa de α"),
+            "Estol começa em |y|/(b/2)": (round(self.stall_relative, 3) if math.isfinite(self.stall_relative)
+                                          else "—"),
             "Melhor CL/CD": round(best.efficiency, 2) if best else float("nan"),
             "Alpha do melhor CL/CD [°]": round(best.alpha, 2) if best else float("nan"),
             "Em efeito solo": (
@@ -347,6 +352,7 @@ class AircraftAnalyzer:
             propellers = getattr(config, "runtime_propellers", None)
         self.propellers = list(propellers or [])
         self.solver.set_slipstream(self.propellers)
+        configure_solver(self.solver, aircraft, config)
         if self.propellers:
             bound = np.array([1.0, 0.0, 0.0]) + self.solver.slip_bound
             self._q0 = self.solver.strip_q_ratio(bound)
@@ -515,6 +521,7 @@ class AircraftAnalyzer:
             return point
 
         neutral = self._solve(alpha_deg)
+        self.last_neutral = neutral
         self._check_solution(neutral, alpha_deg)
         neutral_point = self._assemble(neutral)
         if not self.trim_control:
@@ -780,6 +787,10 @@ class AircraftAnalyzer:
         two_pi = 2.0 * math.pi
         post = self._post_stall
 
+        memo = getattr(self, "_cl_memo", None)
+        if memo is None:
+            memo = self._cl_memo = {}
+
         def evaluate(twist: np.ndarray):
             sol = self.solver.solve(alpha_deg, deflections=deflections_vlm,
                                     strip_twist=twist if np.any(twist) else None)
@@ -794,14 +805,32 @@ class AircraftAnalyzer:
                 inner, outer, blend = mesh.strip_airfoils[i]
                 re_i = float(self._reynolds[i])
                 fl = flaps[i] if flaps else None
-                value = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]), re_i, flap=fl)
+                # Lê a polar em passos de 0,05° e guarda: a iteração volta
+                # muitas vezes aos mesmos ângulos de cada faixa.
+                key = (inner, outer, blend, re_i, fl)
+                store = memo.get(key)
+                if store is None:
+                    store = memo[key] = {}
+                pos = float(alpha_e[i]) / CL_STEP
+                if not math.isfinite(pos):
+                    continue
+                k = math.floor(pos)
+                part = pos - k
+                near = []
+                for n in range(k - 1, k + 3) if post else (k, k + 1):
+                    v = store.get(n)
+                    if v is None:
+                        v = store[n] = float(self.bank.cl_at_alpha(inner, outer, blend, n * CL_STEP, re_i, flap=fl))
+                    near.append(v)
+                mid = near[1:3] if post else near
+                value = mid[0] + part * (mid[1] - mid[0])
                 if math.isfinite(value):
                     target[i] = value
                     if post:
-                        ahead = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]) + 0.05, re_i, flap=fl)
-                        behind = self.bank.cl_at_alpha(inner, outer, blend, float(alpha_e[i]) - 0.05, re_i, flap=fl)
+                        ahead = near[2] + part * (near[3] - near[2])
+                        behind = near[0] + part * (near[1] - near[0])
                         if math.isfinite(ahead) and math.isfinite(behind):
-                            slope[i] = (ahead - behind) / math.radians(0.1)
+                            slope[i] = (ahead - behind) / math.radians(2 * CL_STEP)
             residual = target - cl_vlm
             if post and np.any(slope < 0):
                 # Viscosidade artificial nas faixas além do estol (Gallay e
@@ -1317,6 +1346,25 @@ def _ranges(values: Sequence[float]) -> str:
         prev = v
     out.append(f"{start:g}" if start == prev else f"{start:g}–{prev:g}")
     return ", ".join(out)
+
+
+def configure_solver(solver: VLMSolver, aircraft: Aircraft, config: Any) -> None:
+    """Fuselagem no VLM e esteira alinhada, conforme a configuração 3D."""
+    solver.relax_wake = int(getattr(config, "wake_relax", 0) or 0)
+    try:
+        solver.wing_surface = aircraft.surfaces.index(aircraft.wing)
+    except Exception:  # noqa: BLE001
+        solver.wing_surface = 0
+    fus = getattr(aircraft, "fuselage", None)
+    if getattr(config, "fuselage_vlm", False) and fus is not None:
+        try:
+            root_x = float(aircraft.wing.position[0])
+        except Exception:  # noqa: BLE001 - sem asa
+            root_x = 0.0
+        x, r = fus.radius_distribution(root_x)
+        solver.set_body(x, r, fus.z_axis)
+    else:
+        solver.body = None
 
 
 def spanwise_table(point: AeroPoint) -> List[Dict[str, object]]:

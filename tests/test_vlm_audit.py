@@ -79,7 +79,8 @@ def test_sustentacao_nao_linear_satura_no_clmax():
     peak = int(np.argmax(cl_nl))
     assert 0 < peak < len(cl_nl) - 1
     assert np.all(np.diff(cl_nl[:peak + 1]) > -1e-6)
-    assert cl_nl[-1] < cl_nl[peak] - 0.02
+    # (com o vortex lattice de Lan o patamar depois do pico é mais plano)
+    assert cl_nl[-1] < cl_nl[peak]
     # Cada faixa com polar respeita o clmax dela.
     for strip in nl.points[-1].strips:
         if math.isfinite(strip.cl_max):

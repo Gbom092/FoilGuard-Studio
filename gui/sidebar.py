@@ -16,39 +16,11 @@ Node = Union[Item, Tuple[str, Sequence[Item]]]       # item ou (subtítulo, iten
 
 #: Estrutura da navegação. Subtítulos agrupam itens (áreas da aeronave e as
 #: ferramentas de um perfil só).
-NAVIGATION: Sequence[Tuple[str, Sequence[Node]]] = (
-    ("Perfil (2D)", (("Seleção (TOPSIS)", "selection_tab"), ("Otimização", "optimization_tab"),
-                     ("Sensibilidade construtiva", "sensitivity_tab"),
-                     ("Ferramentas de um perfil", (("Editor de perfil", "editor_tab"), ("Flape", "flap_tab"),
-                                                   ("Túnel × XFOIL", "tunnel_tab"),
-                                                   ("Escoamento 2D", "flow_tab"))))),
-    ("Pré-dimensionamento", (("Pré-dimensionamento", "design_tab"),)),
-    ("Aeronave (3D)", (("Geometria", "geometry_page"),
-                       ("Aerodinâmica", (("Polar e estabilidade", "aircraft_tab"), ("Polar de arrasto", "drag_tab"),
-                                         ("Estol", "stall_tab"), ("Hélice (esteira)", "slipstream_tab"),
-                                         ("Winglet / endplate", "winglet_tab"))),
-                       ("Estabilidade", (("Estabilidade estática", "static_page"),
-                                         ("Esteira × profundor", "tail_wake_tab"),
-                                         ("Estabilidade dinâmica", "dynamics_page"))),
-                       ("Controle", (("Autoridade de controle", "control_page"),
-                                     ("Charneira e servos", "hinge_tab"))),
-                       ("Desempenho", (("Desempenho em voo", "flight_tab"),)),
-                       ("Cargas", (("Peso e balanceamento", "wb_page"), ("Diagrama V-n", "vn_page"))),
-                       ("Estruturas", (("Estrutura", "structure_page"),)))),
-    ("Missão", (("Decolagem", "takeoff_page"), ("Carga útil", "mission_tab"))),
-    ("Validação", (("CFD (OpenFOAM)", "openfoam_tab"),)),
-)
+from core.navigation import NAVIGATION, first_item  # noqa: E402,F401 - reexportados
+
 
 #: Marcadores de estado (forma e cor diferentes, para não depender só da cor).
 MARKS = {"done": "✓", "stale": "⚠", "pending": "○", "tool": "·"}
-
-
-def first_item(group: Sequence[Node]) -> str:
-    for node in group:
-        if isinstance(node[1], str):
-            return node[1]
-        return first_item(node[1])
-    return "home"
 
 
 class Sidebar(ttk.Frame):
@@ -66,6 +38,18 @@ class Sidebar(ttk.Frame):
 
         fix_row_heights(self)
         width = int(230 * max(1.0, float(self.winfo_fpixels("1i")) / 96.0))
+        from gui.report_flow import MODE_LABELS, MODE_PROJECT
+
+        top = ttk.Frame(self)
+        top.pack(side="top", fill="x", padx=4, pady=(4, 2))
+        ttk.Label(top, text="Ver:", foreground="#666666").pack(side="left")
+        self.mode_choice = tk.StringVar(value=MODE_LABELS[MODE_PROJECT])
+        self.mode_combo = ttk.Combobox(top, textvariable=self.mode_choice, state="readonly",
+                                       values=list(MODE_LABELS.values()), width=24)
+        self.mode_combo.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self.mode_combo.bind("<<ComboboxSelected>>", self._mode_picked)
+        self.mode = MODE_PROJECT
+        self.navigation = NAVIGATION
         self.tree = ttk.Treeview(self, show="tree", selectmode="browse", style="Nav.Treeview")
         self.tree.column("#0", width=width, stretch=True)
         scroll = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
@@ -76,15 +60,47 @@ class Sidebar(ttk.Frame):
         self.tree.tag_configure("area", font=("", 9, "italic"))
         self.tree.tag_configure("done", foreground="#3A8FD9")
         self.tree.tag_configure("stale", foreground="#D9822B")
-        home = self.tree.insert("", "end", text="Início", open=True, tags=("group",))
-        self._ids["home"] = home
-        self._labels["home"] = "Início"
-        for k, (group, nodes) in enumerate(NAVIGATION, start=1):
+        self.tree.tag_configure("final", foreground="#1F5FA6")
+        self._fill()
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.after(1000, self._refresh)
+
+    def _fill(self) -> None:
+        """Monta a árvore do modo atual (projeto completo ou relatório)."""
+        from gui.report_flow import MODE_REPORT, REPORT_NAVIGATION
+
+        self.tree.delete(*self.tree.get_children())
+        self._ids, self._labels = {}, {}
+        report = self.mode == MODE_REPORT
+        self.navigation = REPORT_NAVIGATION if report else NAVIGATION
+        if not report:
+            home = self.tree.insert("", "end", text="Início", open=True, tags=("group",))
+            self._ids["home"] = home
+            self._labels["home"] = "Início"
+        else:
+            self.tree.insert("", "end", text="Relatório de aerodinâmica", open=True, tags=("group",))
+        for k, (group, nodes) in enumerate(self.navigation, start=1):
             gid = self.tree.insert("", "end", text=f"{k} · {group}", open=True, tags=("group",))
             self._ids[f"__group{k}"] = gid
             self._add(gid, nodes)
-        self.tree.bind("<<TreeviewSelect>>", self._on_select)
-        self.after(1000, self._refresh)
+
+    def set_mode(self, mode: str) -> None:
+        from gui.report_flow import MODE_LABELS
+
+        self.mode = mode if mode in MODE_LABELS else self.mode
+        self.mode_choice.set(MODE_LABELS[self.mode])
+        self._fill()
+        self._refresh(once=True)
+
+    def _mode_picked(self, _event=None) -> None:
+        from gui.report_flow import MODE_LABELS
+
+        mode = next((k for k, v in MODE_LABELS.items() if v == self.mode_choice.get()), self.mode)
+        setter = getattr(self.app, "set_nav_mode", None)
+        if callable(setter):
+            setter(mode)
+        else:
+            self.set_mode(mode)
 
     def _add(self, parent: str, nodes: Sequence[Node]) -> None:
         for node in nodes:
@@ -140,7 +156,7 @@ class Sidebar(ttk.Frame):
             parent = self.tree.parent(parent)
         self.highlight_iid(iid)
 
-    def _refresh(self) -> None:
+    def _refresh(self, once: bool = False) -> None:
         home = getattr(self.app, "home", None)
         for attr, iid in self._ids.items():
             if attr.startswith("__") or attr == "home" or home is None:
@@ -157,7 +173,11 @@ class Sidebar(ttk.Frame):
                 mark, tag = MARKS["pending"], ()
             else:
                 mark, tag = MARKS["tool"], ()
+            if attr == "aircraft_tab" and self.mode != "projeto":
+                tag = tag + ("final",) if not tag else tag
             self.tree.item(iid, text=f" {mark}  {self._labels[attr]}", tags=tag)
+        if once:
+            return
         if self.winfo_exists():
             self.after(2000, self._refresh)
 

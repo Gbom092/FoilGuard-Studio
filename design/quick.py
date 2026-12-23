@@ -163,6 +163,29 @@ def size_wing(
     )
 
 
+def wing_map(
+    cl_max: float, cd_profile: float, mission: str, speed: float, empty_mass: float, wing_area_density: float,
+    chord_range: Tuple[float, float], span_range: Tuple[float, float], rho: float = RHO_SL,
+    max_aspect_ratio: float = 20.0, cl_margin: float = 1.0, n_grid: int = 60,
+) -> Dict[str, np.ndarray]:
+    """A mesma varredura de :func:`size_wing`, com as malhas inteiras (para o
+    mapa corda × envergadura): ``span``, ``chord``, ``ld``, ``drag``,
+    ``v_stall``, ``cl_req`` e ``feasible``."""
+    b = np.linspace(span_range[0], span_range[1], n_grid)[:, None]
+    c = np.linspace(chord_range[0], chord_range[1], n_grid)[None, :]
+    area = b * c
+    ar = b / c
+    weight = (empty_mass + area * wing_area_density) * G
+    q = 0.5 * rho * speed ** 2
+    cl_req = weight / (q * area)
+    e = np.vectorize(oswald_raymer)(ar)
+    cd = cd_profile + cl_req ** 2 / (np.pi * ar * e)
+    cl3 = 0.9 * cl_max
+    return {"span": b[:, 0], "chord": c[0, :], "ld": cl_req / cd, "drag": q * area * cd,
+            "v_stall": np.sqrt(2.0 * weight / (rho * area * cl3)), "cl_req": cl_req,
+            "feasible": (cl_req <= cl3 / cl_margin) & (ar <= max_aspect_ratio) & (cl_req > 0)}
+
+
 def rank_profiles_for_mission(
     profiles: Sequence[Dict[str, float]], **kwargs
 ) -> List[WingSizing]:

@@ -77,7 +77,7 @@ class WeightBalance:
             "massa carregada [kg]": self.loaded.mass_kg,
             "CG vazio [m] (% CMA)": f"{self.empty.cg_x:.4f} ({self.pct_mac(self.empty.cg_x):.1f} %)",
             "CG carregado [m] (% CMA)": f"{self.loaded.cg_x:.4f} ({self.pct_mac(self.loaded.cg_x):.1f} %)",
-            "passeio do CG [mm]": 1000 * (max(c.cg_x for c in self.cases) - min(c.cg_x for c in self.cases)),
+            "passeio do CG [mm]": round(1000 * (max(c.cg_x for c in self.cases) - min(c.cg_x for c in self.cases)), 2),
             "ponto neutro [m] (% CMA)": f"{self.neutral_point:.4f} ({self.pct_mac(self.neutral_point):.1f} %)",
             "margem estática vazio / carregado [%]":
                 f"{100 * self.empty.static_margin:.1f} / {100 * self.loaded.static_margin:.1f}",

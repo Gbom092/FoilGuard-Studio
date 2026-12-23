@@ -10,6 +10,99 @@ métricas de docilidade do estol e de eficiência trimada, o método de painéis
 o túnel de vento LBM-LES (agora com malha refinada e GPU) e as calculadoras de
 pré-dimensionamento. Detalhes na [seção 21](#21-módulos-herdados-do-foilguard).
 
+
+## Interface gráfica (PySide6)
+
+`python main.py` (ou `python main.py --config projeto.yaml gui`) abre a
+interface nova; `python -m gui_qt projeto.yaml` também. Tema escuro e claro
+(botão ☀/☾ no cabeçalho, ou Exibir › Tema escuro), barra lateral com as etapas
+(Projeto completo ou Relatório de aerodinâmica) e, ao abrir, o vídeo do logo
+como tela de carregamento (clique ou Esc pulam; Exibir › Mostrar a abertura e
+Som da abertura desligam).
+
+Todas as etapas estão nela: perfil 2D (seleção, otimização, sensibilidade,
+editor, flape, túnel × XFOIL, escoamento 2D e LBM), CFD com o OpenFOAM,
+aeronave 3D e as análises ligadas, desempenho em voo, pré-dimensionamento,
+carga útil e o painel do relatório (exportação em LaTeX). Os gráficos são
+gerados na hora pelas análises, nas cores do tema; na otimização e no CFD
+aparecem enquanto o cálculo roda.
+
+O projeto é o mesmo YAML e as análises salvas são o mesmo `*_analises.fgres`
+da interface clássica, que continua disponível: `python main.py gui --classica`
+ou Arquivo › Abrir a interface clássica. Sem o PySide6 instalado
+(`pip install PySide6`), `python main.py` abre a clássica.
+
+### Painel do projeto
+
+A interface abre no **Painel do projeto** (Início › Painel do projeto): área,
+envergadura, alongamento, massa e a margem estática pelo VLM linear, que saem
+da geometria na hora, e, depois da análise completa (Polar e estabilidade),
+carga útil, MTOW, corrida de decolagem contra a pista útil, velocidade de
+estol, CLmax e (L/D) máxima. Cada número tem um estado (✓ ok, ⚠ atenção,
+✕ problema), escrito além da cor. Embaixo ficam a checagem antes de rodar do
+projeto inteiro e atalhos (Geometria, rodar a análise completa, comparar
+versões, validar o solver).
+
+### Checagem antes de rodar
+
+Ao abrir uma página e ao clicar em rodar, o programa confere o que já dá para
+saber sem calcular nada pesado e mostra um selo no topo da página (⚠ avisos,
+⛔ erros; clique para ler):
+
+- pasta de perfis vazia ou inexistente;
+- aeronave instável (margem estática negativa pelo VLM linear), margem abaixo
+  do mínimo ou acima do máximo (o profundor pode não rodar o avião);
+- trem principal à frente do CG, ou muito atrás (rotação difícil);
+- faixa de α que não deve pegar o estol (perfis e aeronave);
+- Reynolds das polares longe do voo da aeronave (V·c/ν na corda média);
+- pista útil zero, massa vazia zero, arquivo da hélice que não existe;
+- otimização com mais de meia hora estimada.
+
+Erros perguntam se é para rodar mesmo assim; avisos entram no topo do log.
+
+### Comparar versões
+
+Início › Comparar versões põe lado a lado o projeto aberto e outra versão
+salva (`.yaml` ou `.fgproj`), ou duas versões salvas: só os parâmetros que
+mudaram (geometria primeiro, com Δ e Δ %) e, quando as duas têm a análise
+completa salva, carga útil, MTOW, decolagem, estol, CLmax, L/D e margem.
+
+### Projeto completo (.fgproj)
+
+Arquivo › Exportar projeto completo (`Ctrl+E`) junta tudo num arquivo só: a
+configuração com a aeronave, as análises salvas, os perfis das pastas de
+entrada (sem as quarentenas), o perfil ativo e os arquivos da hélice. Abrir
+um `.fgproj` (Arquivo › Abrir) extrai
+tudo numa pasta `<nome>_projeto` ao lado e salvar atualiza o `.fgproj` também.
+Como as análises salvas são um `pickle`, ao abrir um `.fgproj` o programa
+pergunta antes de carregá-las: aceite só arquivos de quem você confia.
+
+### Validação contra ensaios
+
+Validação › Ensaios de túnel roda o XFOIL ou o NeuralFoil no mesmo perfil e
+Reynolds de ensaios publicados e mede o erro: RMS de ΔCL na faixa linear,
+erro médio de CD na faixa colada, ΔCLmax (quando o ensaio passa do pico) e
+RMS de ΔCm, cada um com tolerância. Vêm com o programa o Eppler 387 a
+Re = 200 mil e 300 mil no túnel de baixa turbulência da NASA Langley
+(McGhee, Walker e Millard, NASA TM-4062, 1988), transcritos da tabela B1 (as
+linhas com dígitos ilegíveis no PDF digitalizado ficaram de fora). Para
+acrescentar os seus, ponha um CSV em `inputs/validacao/`:
+
+```
+# perfil: meu_perfil.dat        (ou um NACA de 4 dígitos)
+# reynolds: 300000
+# fonte: túnel da equipe, 2026
+alpha,cl,cd,cm
+0,0.35,0.011,-0.08
+...
+```
+
+Referência medida aqui: o NeuralFoil fica dentro das tolerâncias padrão nos
+dois casos; o XFOIL acerta CL, CD e Cm (CD dentro de 10 %) e superestima o
+CLmax em cerca de 0,1 a 0,12, o comportamento conhecido do XFOIL em perfis
+finos a baixo Reynolds. O teste `tests/test_project_tools.py` acusa se o
+NeuralFoil sair da tolerância.
+
 ## Instalação rápida (Windows)
 
 ```
@@ -88,10 +181,26 @@ Sete módulos que compartilham a mesma camada de análise:
 21. [Módulos herdados do FoilGuard](#21-módulos-herdados-do-foilguard)
 22. [LBM a Reynolds alto: malha refinada e GPU](#22-lbm-a-reynolds-alto-malha-refinada-e-gpu)
 23. [Módulo 8 — CFD RANS com o OpenFOAM](#23-módulo-8--cfd-rans-com-o-openfoam)
+24. [Estudos da aeronave 3D (interface nova)](#24-estudos-da-aeronave-3d-interface-nova)
 
 ---
 
 ## 1. Instalação
+
+### Validação da asa 3D
+
+Validação › Asas em túnel (3D) monta as sete asas NACA 44 da NACA TN 1270 (Neely,
+Bollech, Westrick e Graham, 1947; alongamento 8 a 12, afilamento 2,5 e 3,5) e roda
+a mesma análise de Polar e estabilidade no Reynolds do ensaio, contra os valores
+tabelados de CLα, α de sustentação nula, CLmax, CDmin e L/D máximo. A asa é
+construída por réguas: numa asa afilada a torção e a espessura não variam em linha
+reta com a envergadura.
+
+Medido aqui com o NeuralFoil: CLα −5 % em média (menos de 1 % nas asas de raiz com
+até 16 % de espessura), α de sustentação nula +0,3°, CDmin −18 %, L/D máximo
++12 % e **CLmax 0,25 acima do ensaio**. O CLmax alto vem das polares 2D; use margem
+sobre a V de estol calculada. O ensaio é a 3 a 4 milhões de Reynolds, acima do de
+aeromodelo: confere o método 3D, não o perfil a Reynolds baixo.
 
 ### 1.1 Windows, do zero até o OpenFOAM
 
@@ -314,9 +423,30 @@ perfil só ficam agrupadas em *Ferramentas de um perfil* (recolhido).
 | **Início** | mapa clicável das etapas, quadro Projeto (novo, abrir, salvar, qualidade, próximo passo) e primeiros passos |
 | **1 · Perfil (2D)** | Seleção (TOPSIS) · Otimização · Sensibilidade construtiva · *Ferramentas de um perfil*: Editor de perfil, Flape, Túnel × XFOIL, Escoamento 2D |
 | **2 · Pré-dimensionamento** | Pré-dimensionamento |
-| **3 · Aeronave (3D)** | **Geometria** · **Aerodinâmica** (Polar e estabilidade, Polar de arrasto, Estol, Hélice (esteira), Winglet / endplate) · **Estabilidade** (Estabilidade estática, Esteira × profundor, Estabilidade dinâmica) · **Controle** (Autoridade de controle, Charneira e servos) · **Desempenho** (Desempenho em voo) · **Cargas** (Peso e balanceamento, Diagrama V-n) · **Estruturas** (Estrutura) |
+| **3 · Aeronave (3D)** | **Geometria** · **Aerodinâmica** (Polar e estabilidade, Polar de arrasto, Estol, Hélice (esteira), Winglet / endplate) · **Estabilidade** (Estabilidade estática, Ventos laterais, Esteira × profundor, Estabilidade dinâmica) · **Controle** (Autoridade de controle, Charneira e servos) · **Desempenho** (Desempenho em voo) · **Cargas** (Peso e balanceamento, Diagrama V-n) · **Estruturas** (Estrutura) |
 | **4 · Missão** | Decolagem · Carga útil |
 | **5 · Validação** | CFD (OpenFOAM) |
+
+**Fluxo do relatório de aerodinâmica.** No topo da barra lateral, *Ver:
+Relatório de aerodinâmica* (ou Ferramentas › Fluxo do relatório de
+aerodinâmica) troca a lista por só as etapas do relatório, na ordem de
+projeto:
+
+| etapa | itens |
+|---|---|
+| **1 · Perfil (2D)** | Seleção de perfis (TOPSIS) · Otimização de perfis · Sensibilidade construtiva |
+| **2 · Validação 2D** | CFD 2D (OpenFOAM) |
+| **3 · Aeronave (3D)** | Geometria · Polar de arrasto · Esteira da hélice · Winglet / endplate · Estol |
+| **4 · Estabilidade e controle** | Downwash no profundor · Estabilidade estática · Ventos laterais · Autoridade de controle · Estabilidade dinâmica |
+| **5 · Desempenho** | Decolagem · Cruzeiro e envelope |
+| **6 · Fechamento** | Painel do relatório · Análise completa (tudo) |
+
+O **Painel do relatório** lista cada etapa com o estado (✓ ⚠ ○), como ela
+roda (própria aba, análise completa ou análise de voo), se está ligada
+(● ligado / ○ desligado; "— ao rodar" nas que rodam pela própria aba) e os
+parâmetros que determinam o resultado, lidos dos campos das abas na hora. Na
+linha da análise completa aparecem as análises ligadas e as desligadas. O
+painel também exporta o relatório LaTeX. A escolha do modo fica salva.
 
 - **Topo da janela:** nome do projeto, aeronave e pasta de perfis 3D, e o
   botão **⚙ Parâmetros do projeto**, que abre numa janela à parte o XFOIL, a
@@ -401,6 +531,20 @@ projeto guarda a aeronave como ela está no editor, mesmo editada ou importada
 do XFLR5 sem *Salvar aeronave*, e abrir o projeto a traz de volta. Sem esse
 bloco (projetos antigos), vale o arquivo de `performance.aircraft_file`.
 
+**As análises vão junto com o projeto.** Salvar grava, ao lado de
+`projeto.yaml`, o arquivo `projeto_analises.fgres` com o último resultado de
+cada aba que rodou (o mesmo que a aba mostra), a hora do cálculo, o tempo e as
+figuras da galeria. Abrir o projeto põe as abas de volta como depois da
+execução: tabelas, resumo, cartões, gráficos, ✓ na barra lateral e no Início
+("calculado em 14/12 15:30" quando é de outro dia) e as páginas que dependem
+da análise completa (estática, decolagem, ventos laterais…), sem rodar de
+novo. O cabeçalho do resultado mostra "Salvo com o projeto · calculado em …".
+A geometria continua vindo do projeto, nunca da análise salva. Abrir outro
+projeto ou criar um novo limpa as abas. Se algum resultado não puder ser
+gravado, os outros são gravados e a barra de estado diz qual ficou de fora.
+As figuras ficam onde a análise as gravou (`outputs/`); se forem apagadas, a
+aba volta sem os gráficos. O `.fgres` é um pickle comprimido: abra só os seus.
+
 **Qualidade das análises** (*Arquivo → Qualidade* ou o quadro Projeto do
 Início) mexe só no custo, nunca nos critérios:
 
@@ -427,6 +571,12 @@ pesos na Seleção; algoritmo, restrições geométricas, robustez e parada na
 Otimização; Monte Carlo, mapa, confiabilidade e índice na Sensibilidade; e as
 caixas equivalentes no CFD, no Escoamento 2D e no Estol. Os valores delas
 continuam valendo. *Exibir → Modo avançado* (`Ctrl+M`) abre todas.
+
+**Tempo que falta.** Em cima do botão de rodar de cada página fica uma barra com a
+porcentagem, o tempo decorrido e o estimado para terminar. A estimativa usa as
+últimas quatro execuções daquela página neste computador, etapa por etapa, e se
+ajusta ao ritmo e ao número de itens. Na primeira vez só dá para estimar a etapa
+que conta itens, e a barra diz "da etapa".
 
 **Dicas e validação na hora.** Passar o mouse sobre um campo mostra o que ele
 faz, o efeito de subir ou descer e a faixa usual. Um texto que não é número, ou
@@ -705,6 +855,18 @@ estol não ocorre dentro da faixa analisada, o valor é marcado como `truncated`
 e deve ser lido como um **limite inferior**.
 
 ### Avaliador: XFOIL ou NeuralFoil
+
+**Solver principal** (⚙ Parâmetros do projeto › *Solver principal das
+polares 2D*, `project.solver`): XFOIL ou NeuralFoil para todas as análises
+que calculam polares: aeronave 3D (polar, estol, voo, decolagem, polares com
+comando defletido), missão, sensibilidade, winglet, hélice, esteira,
+charneira e flape. Trocar o solver principal troca também a caixa da Seleção e
+da Otimização, que continuam podendo ser escolhidas na própria aba. A
+comparação com o túnel e a do relatório do CFD são sempre contra o XFOIL. O
+solver aparece na barra do topo, no log ("Polares 2D pelo NeuralFoil") e nas
+condições de cada seção do relatório exportado. Na sensibilidade, a transição
+pela rugosidade crítica precisa da camada-limite, que só o XFOIL dá: com o
+NeuralFoil ela usa a transição única.
 
 A caixa **Avaliador aerodinâmico** (Seleção e Otimização) escolhe quem calcula
 as polares:
@@ -1210,8 +1372,12 @@ abruptamente na fronteira do chapeamento, criando uma **descontinuidade de
 inclinação** que o XFOIL leria como degrau geométrico — um pico de pressão que
 seria artefato do modelo, não do defeito real.
 
-Amplitude configurável (ex.: 0,5 %, 1 %, 2 % da corda), com fator separado para
-o intradorso: `1,0` simétrico, `0,0` só extradorso, negativo para assimétrico.
+Amplitude configurável (ex.: 0,5 %, 1 %, 2 % da corda), com um fator para cada
+lado (`waviness.upper_surface_factor` e `waviness.lower_surface_factor`):
+`1,0` = a superfície estufa para fora, negativo = afunda para dentro (o filme
+puxado para a cavidade entre as nervuras), `0,0` = lado liso. Exemplos:
+extradorso `-1` e intradorso `1` = os dois lados afundam para dentro do perfil
+(filme que retrai); extradorso `1` e intradorso `0` = só o extradorso.
 
 ### Defeito 4 — Folga no bordo de fuga
 
@@ -1941,9 +2107,18 @@ Cl_β ≤ 0 por padrão e limita o aumento de CD a 3 %.
   winglet inferior), hipercubo latino e busca por padrões nos melhores.
 - Ao terminar abre uma janela com o **formato** (perspectiva, três vistas
   da ponta e cotas), **CL, CD e Cm × α** e **Cy, Cn e Cl × β** sem e com o
-  winglet, a tabela do melhor de cada tipo/posição e o botão para aplicar à
-  aeronave do editor. Os mesmos gráficos vão para o relatório e as curvas
-  para a planilha (abas `polar_*` e `beta_*`).
+  winglet e a tabela do melhor de cada tipo/posição. Os mesmos gráficos vão
+  para o relatório e as curvas para a planilha (abas `polar_*` e `beta_*`).
+- **Levar para a geometria:** *Aplicar o melhor à geometria* (no painel do
+  resultado e nos próximos passos), *Aplicar à geometria* em qualquer linha
+  da lista (o melhor de cada tipo/posição) ou *Aplicar o selecionado* na
+  tabela da janela de resultados. O winglet entra na **geometria atual** (as
+  edições feitas depois da análise ficam) como as superfícies `winglet
+  superior`/`winglet inferior`, substituindo um winglet aplicado antes; *Tirar
+  o winglet da geometria* (ou a linha "sem winglet") remove. Perfil NACA de 4
+  dígitos (o NACA0009 padrão) é gerado na hora pela análise completa; um
+  `.dat` que só está na pasta do winglet é copiado para a pasta de perfis 3D.
+  Depois rode Polar e estabilidade de novo e salve o projeto para manter.
 - Aferição: endplate em asa retangular AR 6 segue Hoerner,
   e/e₀ = 1 + 1,9 h/b, dentro de 2 % (h/b = 0,05 e 0,1).
 
@@ -2058,6 +2233,26 @@ esteira entra no VLM nos pontos de controle e nos vórtices ligados:
   sem hélice os dois métodos batem em ~1 %;
 - profundor e leme soprados ganham eficácia (aparece no dCm/dδ).
 
+**Modelo da esteira** (`performance.slipstream.model`): `disco` (padrão) é o
+disco atuador uniforme acima; `bemt` usa as mesmas integrais com a
+distribuição radial do elemento de pá da hélice de Desempenho › Hélice
+(diâmetro, passo, pás, fator de corda): a velocidade induzida axial e o swirl
+saem da tração e do torque de cada anel, quase nada perto do cubo, pico entre
+0,5 e 0,8 R e zero na ponta. As formas são normalizadas, então tração, vazão e
+torque totais são os do disco; muda onde a asa e o profundor recebem a esteira.
+O gráfico *Perfil radial* compara os dois modelos no bordo de ataque da asa.
+
+**Eixo curvo e força normal** (`curved`, `normal_force`, ligados por padrão):
+o jato sai do disco na linha de tração e vai se alinhando com o escoamento
+livre, com ângulo local `atan(V sen α / (V cos α + Δu))` (o mesmo em β); atrás do
+bordo de fuga da asa ainda desce com o downwash **calculado pelo próprio VLM**
+ao longo do eixo (ferraduras da asa, média de dois pontos a ±R/4; inclui
+torção, flape e efeito solo); a estimativa `dε/dα = 2a/(πA)` fica só como
+recurso fora do VLM. O VLM refaz a esteira em cada α, então a empenagem soprada deixa de ser superestimada em α
+alto. A força normal da hélice, `N = 0,6·ρA(V+v_i)V sen α` no disco, soma em CL e,
+com a hélice à frente do CG, reduz a estabilidade em arfagem e em guinada. O
+gráfico *Eixo da esteira* mostra o tubo em alguns α na vista lateral.
+
 A aba compara a aeronave com e sem a esteira na velocidade escolhida (a de
 rotação na decolagem é onde o efeito é maior): CL, CD, CM, CLmax, Cmα,
 eficácia do profundor, q médio no profundor e a carga na envergadura. A caixa
@@ -2074,6 +2269,138 @@ No gráfico com hélice, o `cl` dentro da esteira é referido à pressão local
 (maior), por isso fica menor, enquanto a carga sobe. Limitações: a esteira segue a linha
 de tração, sem se curvar com α nem com o downwash; refine `n_span` da asa para
 ter várias faixas dentro do disco.
+
+### Dimensionamento dos comandos (`aircraft/control_sizing.py`)
+
+Página **Aeronave (3D) › Controle › Dimensionar comandos**. Para a asa e a
+empenagem que já existem, procura corda móvel, trecho da envergadura e curso de
+aileron, profundor e leme com a menor área móvel e o menor servo que cumprem:
+
+| Comando | Requisito |
+|---|---|
+| Profundor | aceleração mínima em torno do trem em V_R; trimagem do voo lento ao rápido, carregado e vazio, dentro da fração do curso |
+| Profundor (opcional) | alcançar o CLmax com o curso, ou acabar o curso 1° antes dele, em voo lento e reto |
+| Aileron | tempo máximo para 30° na aproximação; pb/2V mínimo |
+| Leme | vento de través na rotação dentro da fração do curso |
+| Todos | torque de charneira dentro do servo, se informado |
+
+**Elevon (asa voadora).** Em *Arfagem e rolamento*, o **Automático** usa elevon
+quando a aeronave não tem empenagem horizontal; também dá para escolher à mão.
+Uma só superfície na asa cumpre os requisitos do profundor e os do aileron, e o
+programa escolhe a corda, o trecho, o curso total e quanto dele fica para arfar
+e para rolar (a soma cabe no batente). Entram na conta:
+
+- a sustentação perdida ao cabrar: o momento útil é o em torno do ponto neutro,
+  Cm_δ + SM·CL_δ;
+- o rolamento partindo da deflexão que já trima a aproximação, onde o flape
+  rende menos;
+- o servo com o curso total, porque ele move os dois modos.
+
+O resultado mostra a deflexão de trimagem na aproximação, o CL que ela tira e a
+margem estática (com aviso abaixo de 3 %). Ao aplicar, os comandos da asa no
+mesmo trecho dão lugar ao par `elevon_arfagem` (simétrico) e `elevon_rolagem`
+(antissimétrico), que as outras análises usam como profundor e aileron. A página
+Charneira e servos trata o par como um comando só.
+
+O VLM é linear na deflexão: a superfície é dividida em 12 trechos, resolvida em
+6 posições da dobradiça, e cada candidato vira uma soma (milhares por segundo).
+O escolhido é conferido no VLM completo e o torque final é o da análise de
+charneira. A eficácia dos flapes usa uma curva de projeto para flape simples,
+calibrada pelas polares defletidas quando a análise completa as calculou. O
+tempo para 30° considera só o rolamento; no voo simulado, a guinada adversa
+aumenta esse tempo em cerca de 10 a 15 %.
+
+**Tamanho da empenagem.** Se nenhum profundor ou leme cumprir os requisitos, a
+busca muda a área da empenagem (padrão: de 70 a 160 % da atual) e fica com a
+menor mudança que resolve. A forma e o ponto de 1/4 da corda da raiz não mudam.
+
+- *Horizontal*: maior dá mais momento para rodar e trimar.
+- *Deriva*: maior dá estabilidade direcional, mas piora o través, porque aponta
+  mais para o vento. Por isso entra um Cnβ mínimo (padrão 0,05 /rad, editável),
+  já descontada a fuselagem pela fórmula de Munk. Se o vento pedir deriva menor
+  e a estabilidade pedir maior, a empenagem fica como está e a figura "Tamanho
+  da empenagem" mostra o compromisso e o través que o leme segura.
+
+A massa e o CG não são recalculados: atualize-os na Geometria depois de aplicar.
+
+**Aplicar na Geometria** troca os comandos marcados na aeronave ativa e
+**Desfazer** devolve os anteriores. Se um requisito não couber nos limites, a
+página diz qual e o que mudar na aeronave.
+
+### Voo simulado em 3D (`aircraft/flight_show.py`, `gui_qt/flight3d.py`)
+
+Página **Aeronave (3D) › Desempenho › Voo simulado em 3D**. Capítulos: decolagem
+(6-DOF com trem e efeito solo), período curto, rolamento, dutch roll, fugoide,
+espiral, rajada, esteiras, progressão do estol, estol em voo e pouso.
+
+**Vento e rajada.** O través e a rajada da pista (os campos da Simulação 6-DOF)
+valem na decolagem e no pouso; as birutas apontam para onde o vento sopra. No
+pouso o piloto vem em caranguejo, tira o ângulo com o leme no arredondamento e
+baixa a asa do lado do vento. No capítulo Rajada, uma rajada 1−cos vertical e
+outra lateral atingem a aeronave em cruzeiro com os comandos presos: o quadro dá
+o fator de carga, a folga até o CLmax e a inclinação. A rajada chega à aeronave
+inteira de uma vez (sem o atraso de penetração), o que é conservador.
+
+**Comparar duas aeronaves.** *Guardar este voo*, mudar a Geometria e simular de
+novo, ou *Outra aeronave…* para abrir um arquivo: as duas voam lado a lado no
+mesmo instante de cada capítulo, com os números A × B e as curvas de B em amarelo
+tracejado. Na pista a distância entre elas é a real; em voo ficam emparelhadas,
+e a diferença de altura e velocidade está nos números.
+
+| Na vista | O que mostra |
+|---|---|
+| Asa colorida | cl/clmax de cada seção; listrado = estolada |
+| Tufos | retos com o escoamento preso, soltos na faixa estolada |
+| Folha azul e vórtices | esteira da asa; as setas são o downwash na empenagem |
+| Faixa rosa | esteira viscosa da asa (perda de pressão dinâmica) |
+| Hélices verdes | jato da hélice |
+| CG e PN | centro de gravidade e ponto neutro |
+| Eficácia | comando em relação a α de 4° sem jato: cai no estol, sobe com o jato |
+
+Controles: espaço reproduz ou pausa, ← e → andam um quadro (Shift: 10), Page
+Up/Down trocam de capítulo, arrastar gira a câmera e a roda aproxima. A
+velocidade vai de 0,1× a 2×. **Exportar vídeo** precisa do ffmpeg no PATH.
+
+A perda de aileron e profundor no estol é a resposta do VLM com as polares das
+seções a uma deflexão, em cada α. No estol em voo, cada semiasa usa o α dela
+(rolamento e a diferença de incidência informada): depois do clmax a asa que
+desce perde sustentação e a queda pode se alimentar sozinha. No estol o manche
+fica todo atrás e um piloto com 0,25 s de reação pede inclinação para os dois
+lados (*Teste de controle no estol*). Com o estol na raiz a aeronave costuma
+obedecer; com o estol na ponta o aileron fica na região descolada, o
+amortecimento de rolamento inverte e ela cai de asa sem comando. Se o estol da
+raiz se espalha até o aileron (asa que estola quase toda junta), o controle
+também se perde. O resultado sai da geometria, nada é imposto. "Não obedece" quer
+dizer que passou mais de 10° da inclinação pedida; "responde pouco", que quase não
+inclinou. Limites: sem histerese, flexibilidade ou parafuso desenvolvido.
+
+Esteiras e progressão do estol são varreduras lentas de α, sem dinâmica. A posição
+da hélice é a da página Hélice (esteira). Sem OpenGL 3.3 a vista usa um desenho
+simplificado.
+
+### Corrigir o estol (`aircraft/stall_fix.py`, `pipelines/stall_fix.py`)
+
+Página **Aeronave (3D) › Aerodinâmica › Corrigir o estol**. Faz o mesmo ensaio do
+Voo simulado, com a assimetria para os dois lados. Se a aeronave não obedece ao
+aileron, procura a menor mudança que resolve:
+
+| Mudança | O que mantém |
+|---|---|
+| Torção linear da raiz à ponta | planta da asa |
+| Ponta mais larga | área e linha de 25 % da corda |
+| Torção e ponta mais larga | área; metade do caminho em cada uma |
+| Outro perfil do aileron à ponta (se informado) | planta e torção |
+
+Cada opção mostra carga útil, L/D e V de estol, com a mesma massa no ensaio. A
+recomendada é a de maior carga útil. A vista 3D compara a atual (A) com a opção
+(B), e **Aplicar na Geometria** troca a asa, com **Desfazer**. Massa, CG e
+estrutura não são recalculados.
+
+A busca usa a asa em malha leve (30 faixas × 8 painéis) e só o que ela achar é
+confirmado na malha da análise. No fim, o programa testa também limitar o curso
+para cabrar, sem mexer na asa, e avisa se isso resolve. Além do último α da
+tabela, o voo segue uma placa plana, cujo centro de pressão recuado empurra o
+nariz para baixo.
 
 ### Momento de charneira e servos (`aircraft/hinge.py`)
 
@@ -2100,24 +2427,43 @@ batem em 1e-15 (`tests/test_vlm_audit.py`).
 
 ### Relatório consolidado do projeto (LaTeX)
 
-**Arquivo › Relatório consolidado do projeto** (`Ctrl+Shift+E`) junta os
-últimos resultados da sessão num documento LaTeX só, na ordem do relatório
-técnico:
+**Arquivo › Relatório consolidado do projeto** (`Ctrl+Shift+E`, ou o botão
+no Painel do relatório) junta um documento LaTeX na ordem do fluxo do
+relatório de aerodinâmica:
 
-1. metodologia e parâmetros (avaliador de cada etapa, Reynolds, faixa de α);
-2. seleção do perfil (ranking, pesos, ranking com incerteza, polares);
-3. otimização (ranking final, ganhos, original × otimizado);
-4. flape; 5. sensibilidade construtiva;
-6. aeronave: polar 3D, estabilidade lateral, polar de arrasto, estol, esteira
-   da hélice, winglet, esteira × profundor;
-7. estabilidade dinâmica, autoridade de controle, charneira e servos;
-8. peso e balanceamento, desempenho, diagrama V-n;
-9. missão: carga útil por perfil.
+1. metodologia e parâmetros; 2. seleção do perfil; 3. otimização;
+4. sensibilidade construtiva; 5. **validação 2D com CFD**; 6. geometria da
+   aeronave (dados de referência, estações, comandos, planta);
+7. polar da aeronave; 8. polar de arrasto; 9. esteira da hélice e carga com e
+   sem a hélice; 10. winglet; 11. estol; 12. downwash no profundor;
+13. estabilidade estática; 14. ventos laterais e látero-direcional;
+15. autoridade de controle; 16. estabilidade dinâmica; 17. decolagem e carga
+   útil; 18. cruzeiro e desempenho; 19. diagrama V-n.
 
-Só entram as etapas que rodaram. A pasta escolhida recebe
+Extras fora do padrão: flape 2D, charneira e servos, peso e balanceamento,
+estrutura, carga útil por perfil. As seções que entram são escolhidas no
+Painel do relatório (a escolha fica salva).
+
+**Os resultados ficam guardados.** Cada análise, ao terminar bem, grava as
+suas seções em `outputs/relatorio_secoes/<seção>/` (texto, figuras e as
+condições da análise naquele momento). O relatório junta o último resultado de
+cada seção, inclusive de sessões anteriores; quando a mesma seção vem de duas
+abas (ex.: autoridade de controle pela análise de voo ou pela completa), vale
+a mais recente. O painel mostra de quando é cada uma. Cada seção começa com
+**Condições da análise** (os parâmetros que determinaram o resultado) e a data.
+
+**CFD:** lido da pasta da última polar do OpenFOAM. Com o *Relatório completo
+da simulação* gerado na aba, entram as tabelas e figuras dele (malha, y⁺,
+resíduos, monitores, RANS × XFOIL, Cp, GCI); sem ele, entra a tabela de
+coeficientes por ângulo e um `[completar]` pedindo o relatório completo.
+
+Só entram as seções com resultado. A pasta escolhida recebe
 `relatorio_projeto.tex` (sumário, lista de figuras e de tabelas), `secoes/`
 com um `.tex` por etapa, numerados na ordem, para entrar com `\input` no
-relatório da equipe, e `figuras/`. Figuras e tabelas são numeradas pelo LaTeX
+relatório da equipe, `figuras/` (prefixadas pela seção) e `pacote/`, com cada
+tabela e cada figura num `.tex` próprio (ambiente completo, legenda e rótulo)
+e um `pacote/indice.tex`, para colar no template da equipe; a largura das
+figuras do pacote é a macro `\fglargura` (padrão `\linewidth`). Figuras e tabelas são numeradas pelo LaTeX
 (`\caption` + `\label`), e cada seção cita as suas pelo número ("Os resultados
 desta etapa estão na Tabela 2 e nas Figuras 1, 2 e 3"). Com o padrão de
 relatório das figuras ligado, entra a cópia vetorial em PDF. As legendas levam
@@ -2542,7 +2888,7 @@ Fora da faixa calculada o fator fica o da maior deflexão.
 **Trimagem rápida.** Na varredura trimada com a correção não linear, cada
 ângulo parte da deflexão prevista pela tendência dos anteriores e corrige pela
 secante dos dois últimos solves; o ponto neutro (comando fixo) deixa de ser um
-solve à parte: o Cm dele sai da mesma secante. No DV26 a polar trimada caiu
+solve à parte: o Cm dele sai da mesma secante. Na aeronave de teste a polar trimada caiu
 de 92 s para 43 s e a aba Estol trimada de 235 s para 97 s, com o mesmo
 resultado (CL dentro de 0,001, margem estática igual).
 
@@ -3565,6 +3911,176 @@ pontos aparecem como `oscilante`. A turbulência do escoamento livre (padrão
 Ncrit equivalente (Ncrit 9 ≈ Tu 0,07%).
 
 ---
+
+## 24. Estudos da aeronave 3D (interface nova)
+
+Páginas que só existem na interface PySide6. Todas usam a aeronave da
+Geometria e, quando precisam, a última análise completa (rodada antes se a
+geometria mudou).
+
+### Convergência do VLM
+
+Resolve a aeronave com a malha atual dividida e multiplicada pela razão de
+refino (padrão 2: metade, atual e o dobro dos painéis na envergadura e na
+corda) e calcula, como no CFD, o GCI de Roache de CL, CDi, Cm, CLα e do ponto
+neutro, com o valor extrapolado de Richardson. "Divergente" quer dizer que as
+diferenças crescem com o refino: a malha ainda não está na faixa assintótica.
+
+O núcleo dos vórtices é proporcional à largura de cada ferradura (5 %, com
+teto de 1 % da corda de referência): com núcleo fixo, o CL subia a cada
+refino. A corda usa o *quasi-vortex-lattice* de Lan (vórtice e ponto de
+controle em espaçamento de cosseno) e as estações de envergadura são presas às
+seções da planta.
+
+### Fuselagem no VLM e esteira alinhada
+
+Em Polar e estabilidade › Modelo do VLM. A fuselagem (comprimento, largura,
+posição do nariz e do eixo, na Geometria) entra como uma linha de dipolos de
+corpo esbelto: dá o upwash na raiz da asa com α e o sidewash na deriva com β.
+O alinhamento da esteira (1 a 3 iterações) faz o primeiro trecho de cada
+filamento livre seguir o escoamento local no bordo de fuga até passar da
+empenagem, em vez de sair reto na direção do escoamento livre.
+
+O *carry-over* (painéis da asa dentro do corpo) vê só o escoamento livre; o
+upwash da parede vale fora do corpo. Com o valor da parede (2 V⊥) o CLα subia
+8 %; assim sobe uns 2 %, entre a junção costurada do método de painéis (−4 %)
+e a teoria de corpo esbelto (+5 %).
+
+### XFLR5 e AVL
+
+Sobrepõe à polar 3D as polares de avião exportadas pelo XFLR5 (Polars ›
+Export) ou qualquer tabela com `alpha`, `CL`, `CD`, `Cm`, e grava a geometria
+em `.avl` e no `.xml` de plano do XFLR5.
+
+### Aeroelasticidade e flutter
+
+Laço VLM ↔ viga engastada: as cargas flexionam e torcem a asa, a torção
+elástica (e a flexão de um eixo elástico enflechado) muda o ângulo das faixas e
+o VLM roda de novo com o CL total fixo em n·W. EI e GJ vêm da longarina
+dimensionada na Estrutura (seção prismática: constantes na envergadura, com a
+massa dela uniforme) ou são informados e variam com (c/c_raiz)^expoente. A
+divergência torcional sai do autovalor de q·C·E·J.
+
+Na mesma página, o **flutter**: modos de viga engastada por elementos finitos
+(Euler–Bernoulli em flexão, Saint-Venant em torção; 3 de flexão e 2 de torção
+por padrão) acoplados pela inércia do CG da seção fora do eixo elástico,
+aerodinâmica de faixas de Theodorsen (parte circulatória escalada pela
+inclinação local do VLM) e método p-k. Saem os diagramas V-g e V-f, as formas
+dos modos, a velocidade e a frequência de flutter (com a margem sobre VD), a
+divergência pelo modelo dinâmico e a **reversão de aileron** (eficácia de
+rolamento flexível/rígida pelos modos de torção, com cl_δ e cm_δ de Glauert).
+Validado na asa de Goland: 7,88 e 13,86 Hz, flutter a 137 m/s, divergência a
+252 m/s.
+
+### Hélice (BEMT / APC)
+
+Elemento de pá com quantidade de movimento e perdas de ponta e de cubo de
+Prandtl, na pá genérica de hélice elétrica (fator de corda ajustável) ou na
+**tabela da pá** (`r/R, c/R, β°`, ou r e c dimensionais), e leitura dos
+`PER3_*.dat` da APC. As seções usam o perfil genérico (com efeito de Reynolds)
+ou **polares do perfil da pá** pelo NeuralFoil ou XFOIL em quatro Reynolds em
+volta do de 75 % do raio, e cada elemento interpola no Reynolds dele. A
+figura "Ao longo da pá" mostra corda, β, Reynolds e α das seções. A forma escolhida (`linear`, `bemt` ou `apc`)
+entra no modelo eletromecânico e daí na decolagem, na esteira da hélice e no
+torque; o nível segue calibrado pela tração de bancada.
+
+### Otimização e Pareto
+
+O otimizador da configuração aceita a pontuação da competição como expressão
+(`carga`, `vazia`, `total`, `envergadura`, `area`, `margem`, `clmax`, `ld`,
+`estol`, `v_estol`; funções `min`, `max`, `abs`, `sqrt`, `log`, `exp`). Todas
+as avaliações ficam guardadas e formam a frente de Pareto carga útil × margem
+estática × envergadura. Com o algoritmo **NSGA-II** (em vez da evolução
+diferencial) a busca é multiobjetivo nesses três eixos, com as restrições
+pela dominância restrita de Deb; a configuração entregue continua sendo a de
+melhor mérito viável.
+
+**Mais rápido.** Cada geração é avaliada em lote: os candidatos rodam em
+processos paralelos (Busca › Processos em paralelo; 0 usa os núcleos menos
+um) e, antes, um **modelo substituto** (RBF *thin-plate spline* ajustado às
+avaliações já feitas, com o erro medido em 20 % dos pontos separados) descarta
+os candidatos que ficam piores que a mediana do que já se viu mesmo com duas
+vezes esse erro a favor. Ao menos 30 % de cada lote e uma fração aleatória
+são sempre avaliados de verdade, e o vencedor é sempre reavaliado com o passo
+completo. No caso de teste o NSGA-II fez 82 avaliações em vez de 104 com o
+mesmo resultado; na evolução diferencial, cujos candidatos já nascem perto dos
+pais, o substituto descarta pouco e o ganho vem dos processos paralelos (1,7×
+com 2 núcleos). Em lote, a evolução diferencial só troca a população no fim de
+cada geração: num caso de teste o mérito saiu 2 % menor que avaliando um por
+vez com o mesmo número de gerações. Para o modo antigo, desligue a pré-triagem
+e use 1 processo. O
+progresso mostra quantos foram descartados e quanto tempo falta.
+
+### Robustez e limites do CG
+
+Monte Carlo sobre CG, massa vazia, CD0 e o CL dos perfis (margem, carga útil,
+estol, CL/CD), com o **trim pelo VLM em cada amostra** (α e profundor de
+trim no CG e na massa sorteados, carga na empenagem horizontal, CDi e CL/CD
+trimados; erro de incidência do profundor opcional) e o diagrama de CG: limite dianteiro pela autoridade do profundor
+na rotação (Desempenho em voo), traseiro pela margem mínima e o passeio do
+Peso e balanceamento.
+
+### Vista 3D e exportação
+
+Vista girável dos painéis coloridos por ΔCp ou cl local, com CG, ponto neutro e
+esteira; exporta STL (perfis reais, em mm) e DXF com a planta e as nervuras,
+com o furo da longarina, para corte.
+
+### Simulação 6-DOF de decolagem e pouso
+
+Corpo rígido integrado por RK4 com o trem de pouso (definido em Geometria ›
+Trem de pouso ou no estudo; três rodas como molas com amortecedor, atrito de rolamento ou de freio e força lateral de pneu
+saturada), a polar não linear da análise completa, o efeito solo variando com
+a altura (VLM com a imagem do solo em várias alturas) e as derivadas
+dinâmicas e de comando do VLM em convenção padrão, com α̇ de verdade (derivada
+filtrada de α, Cmα̇ e CLα̇ pelo atraso do downwash). O piloto **adaptativo**
+(padrão) faz inversão dinâmica: cancela o momento de arfagem previsto pelas
+tabelas, programa a banda com a velocidade, reduz o ganho quando o comando
+satura e protege α (0,9 CLmáx) e o ângulo de toque da cauda; o PID de ganhos
+fixos continua disponível. O piloto roda na V_R até a atitude pedida e segura a pista com leme e bequilha; no pouso, rampa,
+arredondamento e freio. Vento de través e rajada lateral 1−cos. Saem distância
+e tempo até sair do chão e até a altura alvo, atitude, α e taxa de arfagem
+máximos, desvio lateral, toque da cauda, razão de descida no toque e corrida
+de pouso, com a decolagem de ponto de massa para comparar.
+
+### Método de painéis 3D (com espessura)
+
+Fontes e dipolos constantes nas duas faces de cada superfície (formulação de
+Dirichlet, como o método 3D do XFLR5), com os perfis de verdade, tampas nas
+pontas e esteira de Kutta que segue o eixo x do corpo até depois da empenagem
+(para não atravessá-la) e daí o escoamento livre. Dá o Cp nas duas faces, o
+efeito da espessura e do arqueamento (sustenta em α = 0, ao contrário do VLM
+plano) e, opcionalmente, a fuselagem como corpo de revolução com a **junção
+costurada** (a raiz encosta na parede e os vértices do furo do corpo vão para
+o laço da raiz; a união fecha a 0,1 %). Uma deriva apoiada no profundor começa
+na face de cima dele (corpos sobrepostos quebram a formulação). O VLM de
+comparação recebe o α_L0 de cada perfil (mesma curvatura): sem fuselagem os
+dois batem em 2 %. Com o **acoplamento viscoso** ligado, cada faixa ganha uma
+torção virtual (transpiração) até o cl dela igualar o da polar 2D no ângulo
+efetivo: saem o CL viscoso, o estol pela polar e o arrasto de perfil
+∫cd·c·dy/S. Validado na esfera (Cp = 1 − 9/4 sen²θ).
+
+### CFD 3D da aeronave
+
+Malha com um STL por superfície (asa, profundor, deriva e fuselagem viram
+*patches* próprios, com forças, y⁺ e Cp separados), `blockMesh` e
+`snappyHexMesh` com refino na superfície e nas arestas, numa caixa em volta da
+aeronave e numa caixa de esteira atrás da asa até depois da empenagem, e
+camadas prismáticas com a primeira altura pelo **y⁺ alvo** (placa plana,
+`Cf = 0,026 Re^(−1/7)`). `checkMesh` entra no resumo (células, não
+ortogonalidade, assimetria). Meio modelo com plano de simetria; com
+derrapagem, o modelo inteiro.
+
+O solver segue as lições do CFD 2D: **arranque suave** (upwind e relaxação
+baixa nas primeiras iterações, trocando para o esquema final sem parar o caso),
+**continuação** (começa no α mais perto de +2° e cada ângulo parte do campo do
+vizinho, só com a nova direção na entrada) e **retomada** do próprio caso com
+relaxação menor se o CL ainda oscila. `forceCoeffs` total e por superfície,
+`yPlus` (com aviso se ficar longe do alvo) e a pressão na asa, de onde sai o
+Cp em três seções, comparado ao método de painéis no mesmo α. Opcionalmente,
+o **GCI** do mesmo α em três malhas de fundo (razão 1,5). A página mostra ao
+vivo os resíduos e o CL do ângulo em andamento. Usa o mesmo OpenFOAM do CFD
+2D (WSL no Windows).
 
 ## Créditos e referências
 

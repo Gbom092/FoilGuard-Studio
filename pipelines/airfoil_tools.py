@@ -65,6 +65,14 @@ def run_flap(context: RunContext, airfoil: Airfoil, x_hinge: float, deltas: Sequ
     if reporter.cancelled():
         raise PipelineCancelled("cancelado")
     out = ToolResult("flape", study)
+    bad = [c for c in study.cases if not c.ok]
+    if bad:
+        out.failures.append(("polares com flape",
+                             f"{len(bad)} de {len(study.cases)} deflexão(ões) sem polar no XFOIL "
+                             f"(δ = {', '.join(f'{c.delta:+g}°' for c in bad)}); veja o Log"))
+        if len(bad) == len(study.cases):
+            raise RuntimeError("O XFOIL não convergiu em nenhuma deflexão do flape (veja o Log). Tente outro "
+                               "Reynolds, menos painéis ou deflexões menores.")
     out.figures = figures(study, root / "figuras")
     out.outputs["tables"] = save_table([c.to_row() for c in study.cases], root, f"{safe_filename(airfoil.name)}_flape")
     if save_dat:

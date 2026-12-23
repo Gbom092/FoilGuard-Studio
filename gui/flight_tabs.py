@@ -17,6 +17,7 @@ from core.config import AppConfig
 from gui.base_tab import BaseTab
 from gui.widgets import PADDING, LabeledEntry
 from pipelines.context import RunContext
+from core.result_rows import FIGURE_GROUPS, ctrl_rows, dyn_rows, flight_figures, wb_rows  # noqa: F401
 
 
 def _f(text, default=0.0) -> float:
@@ -274,7 +275,8 @@ class FlightTab(BaseTab):
         self.latex_button.state(["!disabled"])
         # A análise completa usada fica disponível para as outras abas.
         tab = getattr(self.app, "aircraft_tab", None)
-        if tab is not None and result.base is not None and tab.last_result is not result.base:
+        if tab is not None and result.base is not None and tab.last_result is not result.base \
+                and not getattr(self, "_restoring", False):
             tab.last_result = result.base
 
     def _view(self) -> None:
@@ -291,45 +293,5 @@ class FlightTab(BaseTab):
             webbrowser.open(Path(tex).parent.resolve().as_uri())
 
 
-FIGURE_GROUPS = {
-    "desempenho": ("desempenho_empuxo_potencia", "desempenho_subida_teto_curva", "diagrama_vn"),
-    "vn": ("diagrama_vn",),
-    "peso": ("peso_balanceamento",),
-    "dinamica": ("dinamica_modos",),
-    "controle": ("controle_rotacao_trimagem",),
-}
 
 
-def flight_figures(result, group: str) -> List[Path]:
-    folder = getattr(result, "figure_dir", None)
-    if folder is None:
-        return []
-    return [Path(folder) / f"{n}.png" for n in FIGURE_GROUPS[group] if (Path(folder) / f"{n}.png").is_file()]
-
-
-def wb_rows(result) -> List[tuple]:
-    wb = getattr(result, "weight_balance", None)
-    if wb is None:
-        return []
-    rows = [(k, f"{v:.4g}" if isinstance(v, float) else v) for k, v in wb.summary().items()]
-    rows += [(f"  {c.name}", f"{c.mass_kg:.2f} kg, CG {c.cg_x:.4f} m, ME {100 * c.static_margin:.1f} %")
-             for c in wb.cases]
-    return rows + [("atenção", w) for w in wb.warnings]
-
-
-def dyn_rows(result) -> List[tuple]:
-    d = getattr(result, "dynamics", None)
-    if d is None:
-        return []
-    rows = [(k, f"{v:.4g}" if isinstance(v, float) else v) for k, v in d.summary().items()]
-    rows += [(f"  {m.name}: {m.criterion}", m.to_row()["atende"]) for m in d.modes if m.criterion]
-    rows += [(k, f"{v:+.4f}") for k, v in list(d.longitudinal.items()) + list(d.lateral.items())]
-    return rows + [("atenção", w) for w in d.warnings]
-
-
-def ctrl_rows(result) -> List[tuple]:
-    c = getattr(result, "control", None)
-    if c is None:
-        return []
-    rows = [(k, f"{v:.4g}" if isinstance(v, float) else v) for k, v in c.summary().items()]
-    return rows + [("atenção", w) for w in c.warnings]

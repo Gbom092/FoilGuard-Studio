@@ -24,6 +24,9 @@ numba>=0.58
 # da otimização. O software funciona sem ele; instale com:  pip install neuralfoil
 # neuralfoil>=0.3
 
+# Interface nova (em migração; a clássica em Tkinter continua funcionando).
+PySide6>=6.6
+
 # Testes (opcional em produção)
 pytest>=7.4
 

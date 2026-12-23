@@ -132,7 +132,9 @@ def run_mission(
     )
 
     # ------------------------------------------------------------------ #
-    reporter.stage("Análise XFOIL")
+    from pipelines.context import solver_name
+
+    reporter.stage(f"Análise {solver_name(context)}")
     if reporter.cancelled():
         raise PipelineCancelled("cancelado antes da análise XFOIL")
 

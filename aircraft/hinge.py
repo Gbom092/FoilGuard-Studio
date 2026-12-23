@@ -142,7 +142,19 @@ def analyze_hinge(aircraft, settings, cfg, speed: float, density: float = 1.225,
         n = int(round((cfg.alpha_max_deg - cfg.alpha_min_deg) / 2.0)) + 1
         alphas = list(np.linspace(cfg.alpha_min_deg, cfg.alpha_max_deg, max(n, 2)))
     mid = 0.5 * (mesh.vortex_a + mesh.vortex_b)
+    # Elevon: o servo move arfagem e rolamento juntos. O par vira um comando só,
+    # com a soma dos cursos, que é o batente dele.
+    pairs, skip = {}, set()
+    for surf in aircraft.surfaces:
+        for a in surf.controls:
+            for b in surf.controls:
+                if not a.antisymmetric and b.antisymmetric and a.name not in pairs and max(
+                        abs(a.y_start - b.y_start), abs(a.y_end - b.y_end), abs(a.hinge_chord - b.hinge_chord)) < 1e-6:
+                    pairs[a.name] = b
+                    skip.add(b.name)
     for ci, name in enumerate(mesh.control_names):
+        if name in skip:
+            continue
         mask = mesh.control_masks[ci]
         if not np.any(mask):
             continue
@@ -154,8 +166,12 @@ def analyze_hinge(aircraft, settings, cfg, speed: float, density: float = 1.225,
         surface = aircraft.surfaces[surf_idx]
         vertical = surface.kind == SURFACE_VTAIL
         limit = float(mesh.control_limits.get(name, 20.0))
+        label = name
+        if name in pairs:
+            limit += float(pairs[name].max_deflection)
+            label = f"{name} + {pairs[name].name}"
         deltas = [-limit, -0.5 * limit, 0.0, 0.5 * limit, limit]
-        ctrl = HingeControl(name=name, surface=surface.name, max_deflection=limit)
+        ctrl = HingeControl(name=label, surface=surface.name, max_deflection=limit)
         strip_side = mesh.strip_side[mesh.strip]
         sides = sorted({float(strip_side[k]) for k in np.where(mask)[0]}, reverse=True)
         side_data = {}

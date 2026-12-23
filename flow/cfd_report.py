@@ -97,18 +97,20 @@ def load_polar_dir(polar_dir: Path) -> Dict[str, Any]:
     run = read_json(polar_dir / "run_info.json")
     mesh = read_json(polar_dir / "_malha" / "mesh_info.json")
     cases = []
+    descent = []
     for d in sorted(polar_dir.glob("a*")):
         if not d.is_dir():
             continue
         try:
-            alpha = float(d.name[1:])
+            alpha = float(d.name[1:].split("_")[0])
         except ValueError:
             continue
         info = read_json(d / "case_info.json")
-        cases.append({"alpha": alpha, "dir": d, "info": info})
+        (descent if d.name.endswith("_d") else cases).append({"alpha": alpha, "dir": d, "info": info})
     cases.sort(key=lambda c: c["alpha"])
+    descent.sort(key=lambda c: c["alpha"])
     gci_path = polar_dir.parent / (polar_dir.name + "_gci") / "gci.json"
-    return {"dir": polar_dir, "run": run, "mesh": mesh, "cases": cases,
+    return {"dir": polar_dir, "run": run, "mesh": mesh, "cases": cases, "descent": descent,
             "gci": read_json(gci_path) if gci_path.is_file() else {}}
 
 
@@ -151,7 +153,8 @@ def case_results(case: Dict[str, Any], reynolds: float) -> Dict[str, Any]:
 
 def xfoil_reference(airfoil, alphas: Sequence[float], reynolds: float, tu: float,
                     xfoil_config=None, runtime=None,
-                    message: Callable[[str], None] = lambda _m: None) -> Dict[str, Any]:
+                    message: Callable[[str], None] = lambda _m: None,
+                    boundary_layer: bool = True) -> Dict[str, Any]:
     """Polar e camada limite do XFOIL nos mesmos ângulos (Ncrit pela Tu, Mack)."""
     from dataclasses import replace
 
@@ -178,7 +181,7 @@ def xfoil_reference(airfoil, alphas: Sequence[float], reynolds: float, tu: float
             out["polar"] = polar
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"polar do XFOIL falhou ({exc})"
-    for al in a:
+    for al in (a if boundary_layer else []):
         try:
             bl = runner.boundary_layer(airfoil, cfg, al)
         except Exception:  # noqa: BLE001
@@ -186,6 +189,11 @@ def xfoil_reference(airfoil, alphas: Sequence[float], reynolds: float, tu: float
         if bl is not None:
             out["bl"][al] = bl
     return out
+
+
+def xfoil_at(ref: Dict[str, Any], alpha: float) -> Dict[str, float]:
+    """CL, CD, CM e transição (Top_Xtr, Bot_Xtr) do XFOIL no ângulo mais perto."""
+    return _xfoil_at(ref, alpha)
 
 
 def _xfoil_at(ref: Dict[str, Any], alpha: float) -> Dict[str, float]:
@@ -434,6 +442,46 @@ def monitor_figure(res: List[Dict[str, Any]], window: int, out: Path) -> Optiona
     return _save(fig, out)
 
 
+def _case_cl(info: Dict[str, Any]) -> float:
+    src = info.get("urans") if info.get("status") == "URANS" else info.get("steady", {})
+    try:
+        return float((src or {}).get("cl", np.nan))
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def hysteresis_rows(data: Dict[str, Any], rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Tabela dos dois ramos nos ângulos do ramo de descida."""
+    up = {round(r["alpha"], 4): r for r in rows}
+    out = []
+    for c in data.get("descent", []):
+        a = round(c["alpha"], 4)
+        cl_d = _case_cl(c["info"])
+        cl_u = float(up[a]["cl"]) if a in up else float("nan")
+        out.append({"α [°]": c["alpha"], "CL subida": _fmt(cl_u), "CL descida": _fmt(cl_d),
+                    "ΔCL": _fmt(cl_d - cl_u), "status descida": c["info"].get("status", "—")})
+    return out
+
+
+def hysteresis_figure(rows: List[Dict[str, Any]], descent: List[Dict[str, Any]], out: Path) -> Optional[Path]:
+    if not descent:
+        return None
+    fig = _fig(6.5, 3.8)
+    ax = fig.add_subplot(111)
+    a = np.array([r["alpha"] for r in rows])
+    cl = np.array([r["cl"] for r in rows])
+    ok = np.array([r["ok"] for r in rows])
+    ax.plot(a[ok], cl[ok], color=C[0], marker="o", ms=4, label="subida")
+    ad = np.array([c["alpha"] for c in descent])
+    cd = np.array([_case_cl(c["info"]) for c in descent])
+    m = np.isfinite(cd)
+    ax.plot(ad[m], cd[m], color=C[1], marker="v", ms=5, ls="--", label="descida")
+    ax.set_xlabel("α [°]")
+    ax.set_ylabel("CL")
+    ax.legend()
+    return _save(fig, out)
+
+
 def polar_figure(rows: List[Dict[str, Any]], xf: Dict[str, Any], out: Path) -> Path:
     fig = _fig(11, 3.6)
     a1, a2, a3 = fig.subplots(1, 3)
@@ -641,7 +689,10 @@ def gci_figure(gci: Dict[str, Any], out: Path) -> Optional[Path]:
 _TEX_SUBS = {"⁺": "$^+$", "α": "$\\alpha$", "Δ": "$\\Delta$", "σ": "$\\sigma$", "φ": "$\\phi$",
              "°": "$^\\circ$", "¼": "$_{1/4}$", "½": "$^{1/2}$", "γ": "$\\gamma$", "θ": "$\\theta$",
              "ν": "$\\nu$", "ω": "$\\omega$", "×": "$\\times$", "≈": "$\\approx$", "–": "--",
-             "%": "\\%", "&": "\\&", "_": "\\_", "#": "\\#"}
+             "%": "\\%", "&": "\\&", "_": "\\_", "#": "\\#", "^": "\\^{}", "~": "\\~{}",
+             "²": "$^2$", "³": "$^3$", "μ": "$\\mu$", "≤": "$\\leq$", "≥": "$\\geq$", "≲": "$\\leq$",
+             "−": "-", "—": "--", "→": "$\\rightarrow$", "β": "$\\beta$", "ρ": "$\\rho$", "τ": "$\\tau$",
+             "Γ": "$\\Gamma$", "∞": "$\\infty$", "·": "$\\cdot$", "±": "$\\pm$", "₁": "$_1$", "₂": "$_2$"}
 
 
 def _tex(text: Any) -> str:
@@ -814,12 +865,40 @@ def build_cfd_report(polar_dir: Path | str, out_dir: Optional[Path | str] = None
         {"termo": "distância à parede", "esquema": "meshWave"},
     ])
     tg = run.get("residual_targets", {})
+    algo = str(cs.get("algorithm", "auto")).lower()
+    classic = algo == "simple"
     rb.heading("Solvers lineares, relaxação e resíduos-alvo", 3)
     rb.table([
-        {"campo": "p", "solver": "GAMG (GaussSeidel), tol 1e-8, relTol 0,05", "relaxação": "implícita (SIMPLEC consistent)", "alvo": tg.get("p")},
-        {"campo": "U", "solver": "smoothSolver symGaussSeidel, tol 1e-9, relTol 0,1", "relaxação": 0.8, "alvo": tg.get("U")},
-        {"campo": "k, ω, Reθt, γ", "solver": "smoothSolver symGaussSeidel, tol 1e-9, relTol 0,1", "relaxação": 0.6, "alvo": tg.get("k")},
+        {"campo": "p", "solver": "GAMG (GaussSeidel), tol 1e-8, relTol 0,05",
+         "relaxação": cs.get("relax_p", 0.3) if classic else "implícita (SIMPLEC consistent)", "alvo": tg.get("p")},
+        {"campo": "U", "solver": "smoothSolver symGaussSeidel, tol 1e-9, relTol 0,1",
+         "relaxação": cs.get("relax_u", 0.8), "alvo": tg.get("U")},
+        {"campo": "k, ω", "solver": "smoothSolver symGaussSeidel, tol 1e-9, relTol 0,1",
+         "relaxação": cs.get("relax_turbulence", 0.6), "alvo": tg.get("k")},
+        {"campo": "Reθt, γ", "solver": "smoothSolver symGaussSeidel, tol 1e-9, relTol 0,1",
+         "relaxação": cs.get("relax_transition", 0.6), "alvo": tg.get("ReThetat", tg.get("k"))},
     ])
+    rb.paragraph("Algoritmo: " + {"simple": "SIMPLE clássico (p relaxado)", "simplec": "SIMPLEC",
+                                  "auto": "SIMPLEC, com recuo automático para o SIMPLE clássico se divergir"}
+                 .get(algo, algo) + ".")
+    ramp_n = int(cs.get("ramp_iterations") or 0)
+    rr = list(cs.get("ramp_relax") or (0.55, 0.25, 0.5, 0.45))
+    init_rows = {
+        "Continuação (partida a quente)": (
+            f"ligada: cada ângulo parte do último instante convergido do vizinho mais próximo (até "
+            f"{cs.get('warm_max_gap', 4)}°) na mesma malha, com U, p, k, ω, Reθt, γ e νt; só a direção do "
+            f"escoamento livre no contorno muda. 1º ângulo: o mais perto de {cs.get('start_alpha', 3)}° na faixa "
+            "de +2° a +5°" if cs.get("continuation") else "desligada (cada ângulo parte do zero)"),
+        "Arranque suave (partida do zero)": (
+            f"{ramp_n} iterações em 1ª ordem (upwind em todas as equações), SIMPLE clássico com U {rr[0]:g}, "
+            f"p {rr[1]:g}, k/ω {rr[2]:g}, Reθt/γ {rr[3]:g}; depois os esquemas e fatores acima, trocados com o "
+            "solver rodando" if ramp_n else "desligado"),
+        "Ciclo oscilatório": (
+            f"interrompido depois de {cs.get('oscillation_check', 1500)} iterações após o arranque, se forte, "
+            "e repetido uma vez a partir do vizinho com sub-relaxação menor" if cs.get("oscillation_abort")
+            else "sem interrupção"),
+    }
+    rb.key_values(init_rows, "Inicialização")
     rb.paragraph("Os resíduos são os <i>initial residuals</i> do OpenFOAM, já escalados pela "
                  "magnitude da solução (norma L1 normalizada). Com SIMPLE consistent "
                  "(SIMPLEC) não há fator de relaxação em p e nNonOrthogonalCorrectors = 0 "
@@ -955,6 +1034,9 @@ def build_cfd_report(polar_dir: Path | str, out_dir: Optional[Path | str] = None
         worst = max(fr, key=lambda f: fr[f] / max(tg.get(f, 1e-6), 1e-30)) if fr else ""
         crows.append({
             "α [°]": r["alpha"], "status": info.get("status", "—"), "esquema": info.get("scheme", ""),
+            "partida": (f"de {Path(info['warm_start_from']).name}" if info.get("warm_start_from") else
+                        ("do zero, arranque suave" if info.get("ramp_iterations") else "do zero"))
+                       + (" · ciclo interrompido e repetido" if info.get("oscillation_retry") else ""),
             "iterações": info.get("iterations"),
             "resíduo p final": _fmt(fr.get("p")), "resíduo U final": _fmt(max(fr.get("Ux", 0), fr.get("Uy", 0))),
             "pior/alvo": f"{worst} {fr.get(worst, np.nan) / max(tg.get(worst, 1e-6), 1e-30):.0f}×" if worst else "—",
@@ -1037,6 +1119,17 @@ def build_cfd_report(polar_dir: Path | str, out_dir: Optional[Path | str] = None
         tex.append(("Coeficientes aerodinâmicos: RANS e XFOIL", "tab:cfd_polar", prow,
                     ["α [°]", "CL", "CD", "CM¼", "CL/CD", "CL XFOIL", "CD XFOIL", "ΔCL [%]", "ΔCD [%]"]))
     rb.image(polar_figure(rows, xf, figs / "polar.png"), "Polar RANS e XFOIL nos mesmos ângulos.")
+    hyst = hysteresis_rows(data, rows)
+    if hyst:
+        rb.heading("Histerese do estol", 3)
+        rb.paragraph("Ramo de descida: depois da subida, cada ângulo parte do anterior, começando pelo mais alto "
+                     "calculado (escoamento já separado). Diferença entre os ramos indica histerese: a bolha ou a "
+                     "separação não recola na mesma condição em que se formou.")
+        rb.table(hyst)
+        tex.append(("Histerese: ramos de subida e de descida", "tab:cfd_histerese", hyst, list(hyst[0].keys())))
+        p = hysteresis_figure(rows, data["descent"], figs / "histerese.png")
+        if p:
+            rb.image(p, "CL × α nos ramos de subida e de descida.")
     for key, fname, cap in (("cp", "cp.png", "Cp na superfície, RANS × XFOIL (Cp = 1 − Ue² no XFOIL)."),
                             ("cf", "cf.png", "Cf com sinal: negativo marca recirculação (bolha laminar ou separação).")):
         p = distributions_figure(res, xf, key, figs / fname)
@@ -1065,41 +1158,51 @@ def build_cfd_report(polar_dir: Path | str, out_dir: Optional[Path | str] = None
     # ------------------------------------------------------------------ GCI
     rb.heading("7. Independência de malha (GCI)")
     if g:
-        mrows = []
-        for lvl, hh in zip(("fina", "média", "grossa"), g["h"]):
-            m = g["meshes"][lvl]
-            mrows.append({"malha": lvl, "células": m["cells"], "h = (A/N)^½": _fmt(hh, 5),
-                          "1ª célula [c]": _fmt(m["first_cell"]), "superfície": m.get("n_surface"),
-                          "esteira": m.get("n_wake"), "normal": m.get("n_normal"),
-                          "CL": _fmt(m["cl"]), "CD": _fmt(m["cd"], 5), "CM": _fmt(m["cm"]), "status": m["status"],
-                          "numérica": m.get("scheme", "")})
-        rb.paragraph(f"α = {g['alpha']:+.1f}°, razão de refinamento r = {g['ratio']:g} em cada direção "
-                     "(e na altura da 1ª célula), procedimento de Celik et al. (2008).")
-        rb.table(mrows)
-        if g.get("warnings"):
-            rb.note("<br>".join(html.escape(w) for w in g["warnings"]), "fail")
-        tex.append(("Malhas do estudo de independência", "tab:cfd_gci_malhas", mrows,
-                    ["malha", "células", "h = (A/N)^½", "1ª célula [c]", "CL", "CD", "CM"]))
-        grows = []
-        for qn, gg in g["gci"].items():
-            grows.append({"grandeza": qn.upper(), "φ1 (fina)": _fmt(gg["phi1"], 5), "φ2": _fmt(gg["phi2"], 5),
-                          "φ3 (grossa)": _fmt(gg["phi3"], 5), "r21": _fmt(gg["r21"], 3), "r32": _fmt(gg["r32"], 3),
-                          "p aparente": _fmt(gg.get("p"), 3), "φ extrapolado": _fmt(gg.get("phi_ext"), 5),
-                          "e_a21 [%]": _fmt(100 * gg.get("e_a21", np.nan), 3),
-                          "e_ext21 [%]": _fmt(100 * gg.get("e_ext21", np.nan), 3),
-                          "GCI fino [%]": _fmt(100 * gg.get("gci21", np.nan), 3),
-                          "assintótico": _fmt(gg.get("asymptotic"), 3), "convergência": gg.get("convergence")})
-        rb.table(grows)
-        tex.append(("Índice de convergência de malha (GCI)", "tab:cfd_gci", grows,
-                    ["grandeza", "φ1 (fina)", "φ2", "φ3 (grossa)", "p aparente", "φ extrapolado",
-                     "GCI fino [%]", "assintótico"]))
-        rb.paragraph("GCI<sub>fino</sub> = 1,25·e<sub>a21</sub>/(r<sub>21</sub><sup>p</sup> − 1); "
-                     "a razão GCI<sub>32</sub>/(r<sub>21</sub><sup>p</sup>·GCI<sub>21</sub>) perto de 1 "
-                     "indica faixa assintótica. Convergência oscilatória ou p fora de 0,5–3 tornam a "
-                     "estimativa menos confiável.")
-        p = gci_figure(g, figs / "gci.png")
-        if p:
-            rb.image(p, "Resultado das três malhas, extrapolação de Richardson e banda do GCI.")
+        subs = list((g.get("studies") or {"": g}).values())
+        if len(subs) > 1:
+            rb.paragraph("Estudo em " + ", ".join(f"α = {x['alpha']:+.1f}°" for x in subs) + ": o erro de "
+                         "discretização costuma crescer perto do estol, onde a bolha e a esteira dependem mais "
+                         "da malha.")
+        for k_gs, gs in enumerate(subs):
+            if len(subs) > 1:
+                rb.heading(f"α = {gs['alpha']:+.1f}°", 3)
+            mrows = []
+            for lvl, hh in zip(("fina", "média", "grossa"), gs["h"]):
+                m = gs["meshes"][lvl]
+                mrows.append({"malha": lvl, "células": m["cells"], "h = (A/N)½": _fmt(hh, 5),
+                              "1ª célula [c]": _fmt(m["first_cell"]), "superfície": m.get("n_surface"),
+                              "esteira": m.get("n_wake"), "normal": m.get("n_normal"),
+                              "CL": _fmt(m["cl"]), "CD": _fmt(m["cd"], 5), "CM": _fmt(m["cm"]), "status": m["status"],
+                              "numérica": m.get("scheme", "")})
+            rb.paragraph(f"α = {gs['alpha']:+.1f}°, razão de refinamento r = {gs['ratio']:g} em cada direção "
+                         "(e na altura da 1ª célula), procedimento de Celik et al. (2008).")
+            rb.table(mrows)
+            if gs.get("warnings"):
+                rb.note("<br>".join(html.escape(w) for w in gs["warnings"]), "fail")
+            tex.append(("Malhas do estudo de independência" + (f" (α = {gs['alpha']:+.1f}°)" if len(subs) > 1 else ""),
+                        "tab:cfd_gci_malhas" + (f"_{k_gs}" if len(subs) > 1 else ""), mrows,
+                        ["malha", "células", "h = (A/N)½", "1ª célula [c]", "CL", "CD", "CM"]))
+            grows = []
+            for qn, gg in gs["gci"].items():
+                grows.append({"grandeza": qn.upper(), "φ1 (fina)": _fmt(gg["phi1"], 5), "φ2": _fmt(gg["phi2"], 5),
+                              "φ3 (grossa)": _fmt(gg["phi3"], 5), "r21": _fmt(gg["r21"], 3), "r32": _fmt(gg["r32"], 3),
+                              "p aparente": _fmt(gg.get("p"), 3), "φ extrapolado": _fmt(gg.get("phi_ext"), 5),
+                              "e_a21 [%]": _fmt(100 * gg.get("e_a21", np.nan), 3),
+                              "e_ext21 [%]": _fmt(100 * gg.get("e_ext21", np.nan), 3),
+                              "GCI fino [%]": _fmt(100 * gg.get("gci21", np.nan), 3),
+                              "assintótico": _fmt(gg.get("asymptotic"), 3), "convergência": gg.get("convergence")})
+            rb.table(grows)
+            tex.append(("Índice de convergência de malha (GCI" + (f", α = {gs['alpha']:+.1f}°" if len(subs) > 1 else "")
+                        + ")", "tab:cfd_gci" + (f"_{k_gs}" if len(subs) > 1 else ""), grows,
+                        ["grandeza", "φ1 (fina)", "φ2", "φ3 (grossa)", "p aparente", "φ extrapolado",
+                         "GCI fino [%]", "assintótico"]))
+            rb.paragraph("GCI<sub>fino</sub> = 1,25·e<sub>a21</sub>/(r<sub>21</sub><sup>p</sup> − 1); "
+                         "a razão GCI<sub>32</sub>/(r<sub>21</sub><sup>p</sup>·GCI<sub>21</sub>) perto de 1 "
+                         "indica faixa assintótica. Convergência oscilatória ou p fora de 0,5–3 tornam a "
+                         "estimativa menos confiável.")
+            p = gci_figure(gs, figs / ("gci.png" if len(subs) == 1 else f"gci_{k_gs}.png"))
+            if p:
+                rb.image(p, "Resultado das três malhas, extrapolação de Richardson e banda do GCI.")
     else:
         rb.paragraph("Estudo de malha não rodado para esta polar (botão “Estudo de malha (GCI)” na aba OpenFOAM).")
 

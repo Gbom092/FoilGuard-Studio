@@ -998,7 +998,7 @@ def solve_aircraft(aircraft: Aircraft, alpha: float = 6.0):
 
 FLYING_WING_XML = """<?xml version="1.0"?>
 <explane><Units><length_unit_to_meter>0.001</length_unit_to_meter></Units><Plane>
-<Name>DV26</Name><Inertia><CoG_x>300</CoG_x></Inertia>
+<Name>aviao_teste</Name><Inertia><CoG_x>300</CoG_x></Inertia>
  <wing><Name>Main Wing</Name><Type>MAINWING</Type><Symetric>true</Symetric>
   <Position>0,0,0</Position><Tilt_angle>2</Tilt_angle>
   <Sections>
@@ -1045,7 +1045,7 @@ class TestFlyingWingWithFins:
 
     @pytest.fixture()
     def plane(self, tmp_path: Path) -> Aircraft:
-        path = tmp_path / "dv26.xml"
+        path = tmp_path / "aviao_teste.xml"
         path.write_text(FLYING_WING_XML, encoding="utf-8")
         aircraft, _ = import_plane(path)
         return aircraft

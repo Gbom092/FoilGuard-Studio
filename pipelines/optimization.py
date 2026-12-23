@@ -142,6 +142,8 @@ def run_optimization(
         optimizer = ProfileOptimizer(
             config, context.runner, progress=progress,
             should_stop=reporter.should_cancel,
+            # Só a interface nova define ``observe`` (perfil e gráficos ao vivo).
+            observer=getattr(reporter, "observe", None),
         )
         try:
             result = optimizer.optimize(airfoil)

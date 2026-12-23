@@ -9,6 +9,8 @@ Fluxo::
 
 from __future__ import annotations
 
+import re
+
 import copy
 
 import math
@@ -180,7 +182,9 @@ def run_aircraft(
         )
 
     # ------------------------------------------------------------------ #
-    reporter.stage("Analisando perfis no XFOIL")
+    from pipelines.context import solver_name
+
+    reporter.stage(f"Analisando perfis no {solver_name(context)}")
     if reporter.cancelled():
         raise PipelineCancelled("cancelado antes da análise XFOIL")
 
@@ -274,6 +278,9 @@ def run_aircraft(
         reporter.stage("Estabilidade látero-direcional")
         reference_alpha = lateral_alpha
         lateral_analyzer = LateralAnalyzer(plane, mesh=analyzer.mesh)
+        from aircraft.analysis import configure_solver
+
+        configure_solver(lateral_analyzer.solver, plane, settings)
         lateral_alpha = reference_alpha
         outcome.lateral = lateral_analyzer.evaluate(reference_alpha)
         reporter.message(
@@ -370,6 +377,9 @@ def run_aircraft(
 
     # ------------------------------------------------------------------ #
     controls = ControlAnalyzer(plane, mesh=analyzer.mesh)
+    from aircraft.analysis import configure_solver as _cfg_solver
+
+    _cfg_solver(controls.solver, plane, settings)
     if controls.has_controls() and settings.control_analysis:
         reporter.stage("Superfícies de controle")
         try:
@@ -519,6 +529,18 @@ def run_aircraft(
         ):
             if figure is not None:
                 written.append(figure)
+        if outcome.payload is not None and outcome.payload.takeoff is not None:
+            # Trajetória da decolagem na carga máxima (página Missão › Decolagem).
+            try:
+                from plots.mission_plots import plot_takeoff_forces
+
+                figure = plot_takeoff_forces(outcome.payload, plots_dir, "decolagem_corrida",
+                                             obstacle_height_m=performance.mission.obstacle_height_m,
+                                             runway_m=performance.mission.usable_runway_m)
+                if figure is not None:
+                    written.append(figure)
+            except Exception as exc:  # noqa: BLE001 - gráfico não derruba a análise
+                logger.warning("Gráfico da decolagem não gerado: %s", exc)
         outcome.outputs["plots"] = written
 
     if generate_report:
@@ -632,6 +654,12 @@ def _resolve_airfoils(
     missing: List[str] = []
     for name in aircraft.airfoil_names():
         found = index.get(_key(name))
+        if found is None:
+            # NACA de 4 dígitos (ex.: o NACA0009 padrão dos winglets) é gerado na hora.
+            m = re.fullmatch(r"naca(\d{4})", _key(name))
+            if m:
+                found = Airfoil.naca4(m.group(1))
+                found.name = name
         if found is None:
             missing.append(name)
             continue

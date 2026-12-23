@@ -199,6 +199,7 @@ def build_context(
 
         runner = NeuralFoilRunner(config.xfoil, config.runtime, log_dir=workspace.logs,
                                   cancelled=channel.cancelled, model_size=config.neuralfoil.model_size)
+        channel.message(f"Polares 2D pelo NeuralFoil (rede {config.neuralfoil.model_size}).")
     else:
         runner = XfoilRunner(
             config.xfoil,
@@ -212,3 +213,8 @@ def build_context(
         runner=runner,
         reporter=channel,
     )
+
+
+def solver_name(context: "RunContext") -> str:
+    """``NeuralFoil`` ou ``XFOIL``, conforme o executor desta execução."""
+    return "NeuralFoil" if type(context.runner).__name__.startswith("NeuralFoil") else "XFOIL"

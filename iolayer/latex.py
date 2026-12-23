@@ -85,9 +85,19 @@ def table(rows: Sequence[Mapping[str, Any]], caption: str, label: str, columns: 
             f"    \\bottomrule\n  \\end{{tabular}}}}\n\\end{{table}}\n")
 
 
+def escape_math(text: Any) -> str:
+    """Escapa para LaTeX com CL, CD, CM, α… em modo matemático (``CL × α`` → ``$C_L$ × $\\alpha$``)."""
+    try:
+        from plots.style import to_math
+    except Exception:  # noqa: BLE001 - sem matplotlib: texto simples
+        return escape(text)
+    pieces = to_math(str(text)).split("$")
+    return "".join(f"${p}$" if k % 2 else escape(p) for k, p in enumerate(pieces))
+
+
 def figure(path: Path, caption: str, label: str, width: str = r"\linewidth") -> str:
     return (f"\\begin{{figure}}[htbp]\n  \\centering\n  \\includegraphics[width={width}]{{figuras/{path.name}}}\n"
-            f"  \\caption{{{escape(caption)}}}\n  \\label{{fig:{label}}}\n\\end{{figure}}\n")
+            f"  \\caption{{{escape_math(caption)}}}\n  \\label{{fig:{label}}}\n\\end{{figure}}\n")
 
 
 @dataclass

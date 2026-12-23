@@ -330,9 +330,14 @@ def build_parser() -> argparse.ArgumentParser:
                      help="upwind (1ª ordem) em k, ω, Reθ e γ em vez de 2ª ordem")
     ofm.add_argument("--urans", action="store_true",
                      help="URANS (pimpleFoam) nos ângulos que oscilarem no permanente (demorado)")
-    ofm.add_argument("--gci", type=float, default=None, metavar="ALFA",
-                     help="estudo de malha (GCI, 3 malhas) nesse ângulo em vez da polar")
+    ofm.add_argument("--gci", type=float, nargs="+", default=None, metavar="ALFA",
+                     help="estudo de malha (GCI, 3 malhas) nesse(s) ângulo(s) em vez da polar "
+                          "(ex.: --gci 4 12: um colado e um perto do estol)")
     ofm.add_argument("--gci-ratio", type=float, default=1.4, help="razão de refinamento do GCI")
+    ofm.add_argument("--hysteresis", action="store_true",
+                     help="depois da subida, desce de novo pela faixa do estol (ramo de descida)")
+    ofm.add_argument("--no-adaptive", action="store_true",
+                     help="sem passo adaptativo (não refina perto do estol nem pula depois dele)")
     ofm.add_argument("--report", action="store_true",
                      help="gera o relatório completo da simulação (HTML + PDF) no fim")
     ofm.add_argument("--to-selection", action="store_true",
@@ -356,7 +361,11 @@ def build_parser() -> argparse.ArgumentParser:
     demo.add_argument(
         "--count", type=int, default=6, help="quantidade de perfis a gerar"
     )
-    subparsers.add_parser("gui", help="abre a interface gráfica (padrão)")
+    gui = subparsers.add_parser("gui", help="abre a interface gráfica (padrão)")
+    gui.add_argument(
+        "--classica", action="store_true",
+        help="abre a interface clássica (Tkinter) em vez da nova (PySide6)",
+    )
 
     return parser
 
@@ -767,7 +776,20 @@ def command_aircraft(args: argparse.Namespace) -> int:
 
 
 def command_gui(args: argparse.Namespace) -> int:
-    """Abre a interface gráfica."""
+    """Abre a interface gráfica: a nova (PySide6) por padrão, a clássica (Tkinter)
+    com ``gui --classica`` ou quando o PySide6 não está instalado."""
+    if not getattr(args, "classica", False):
+        try:
+            import PySide6  # noqa: F401
+
+            from gui_qt.app import main as qt_main
+        except ImportError as exc:
+            print(
+                f"Interface nova indisponível ({exc}); abrindo a clássica.\n"
+                "Para a nova: pip install PySide6"
+            )
+        else:
+            return int(qt_main(sys.argv[:1], args.config) or 0)
     try:
         from gui.main_window import launch
     except ImportError as exc:
@@ -969,6 +991,13 @@ def command_openfoam(args: argparse.Namespace) -> int:
         urans_flow_throughs=float(getattr(fl, "openfoam_urans_time", 15.0)),
         **URANS_PRESETS.get(getattr(fl, "openfoam_urans_preset", "preciso"), {}),
         procs=args.procs or getattr(fl, "openfoam_procs", 1),
+        algorithm=fl.openfoam_algorithm, relax_u=fl.openfoam_relax_u, relax_p=fl.openfoam_relax_p,
+        relax_turbulence=fl.openfoam_relax_turbulence, relax_transition=fl.openfoam_relax_transition,
+        continuation=bool(fl.openfoam_continuation), start_alpha=float(fl.openfoam_start_alpha),
+        ramp_iterations=int(fl.openfoam_ramp_iterations), ramp_relax=tuple(fl.openfoam_ramp_relax),
+        oscillation_abort=bool(fl.openfoam_oscillation_abort),
+        adaptive=bool(fl.openfoam_adaptive) and not args.no_adaptive,
+        hysteresis=bool(fl.openfoam_hysteresis) or args.hysteresis,
     )
     ms = MeshSettings(y_plus=args.y_plus, radius=args.domain)
     if args.fine_mesh:

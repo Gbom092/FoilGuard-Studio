@@ -162,7 +162,8 @@ class StallTab(BaseTab):
         for w in res.warnings:
             self.tree.insert("", "end", values=("atenção", w[:90]))
         self.viewer_button.state(["!disabled"])
-        self._open_viewer()
+        if not getattr(self, "_restoring", False):
+            self._open_viewer()
 
     # ------------------------------------------------------------------ #
     def _open_viewer(self) -> None:

@@ -103,6 +103,14 @@ class MeshSettings:
     y_plus: float = 1.0
     growth_rate: float = 1.08
     wake_growth: float = 1.08
+    #: Suavização do crescimento ao longo da esteira: a razão entre células
+    #: vizinhas sobe de 1 (junto ao bordo de fuga, com o espaçamento da
+    #: superfície) até ``wake_growth`` ao longo desta fração das células da
+    #: esteira, em vez de começar já em ``wake_growth``. Sem saltos de
+    #: tamanho onde a esteira e o descolamento do bordo de fuga são
+    #: resolvidos (perfis muito arqueados, como S1223 e FX 63-137, divergiam
+    #: ali). 0 = crescimento geométrico constante (versões anteriores).
+    wake_ramp: float = 0.35
     refine_x0: float = 0.05
     refine_x1: float = 0.80
     refine_factor: float = 2.0
@@ -152,10 +160,58 @@ def resolve_counts(s: "MeshSettings", reynolds: float = _REF_RE) -> Dict[str, in
     if int(s.n_wake):
         n_wake = int(s.n_wake)
     else:
-        dx0 = _surface_te_spacing(s.n_surface)
-        g = max(float(s.wake_growth), 1.0001)
-        n_wake = int(math.ceil(math.log(1.0 + (g - 1.0) * L / dx0) / math.log(g)))
+        n_wake = wake_cells_for_growth(_surface_te_spacing(s.n_surface), L, s.wake_growth,
+                                       getattr(s, "wake_ramp", 0.0))
     return {"n_surface": int(s.n_surface), "n_wake": max(n_wake, 5), "n_normal": max(n_normal, 10)}
+
+
+def _wake_ratios(n: int, g: float, ramp: float) -> np.ndarray:
+    """Razões entre células vizinhas da esteira: sobem de 1 a ``g`` (curva
+    suave, sem quina) ao longo de ``ramp·n`` células e ficam em ``g``."""
+    k = np.arange(n, dtype=float)
+    m = max(ramp * n, 1e-9)
+    t = np.clip(k / m, 0.0, 1.0) if ramp > 0 else np.ones(n)
+    return 1.0 + (g - 1.0) * t * t * (3.0 - 2.0 * t)
+
+
+def wake_steps(dx0: float, length: float, n: int, ramp: float = 0.0) -> np.ndarray:
+    """Tamanhos das ``n`` células da esteira, a 1ª ``dx0``, somando ``length``."""
+    n = max(int(n), 1)
+    if dx0 * n >= length:
+        return np.full(n, length / n)
+
+    def total(g: float) -> float:
+        return float(dx0 * np.cumprod(np.concatenate([[1.0], _wake_ratios(n - 1, g, ramp)])).sum())
+
+    lo, hi = 1.0, 1.5
+    while total(hi) < length:
+        hi = 1.0 + 2.0 * (hi - 1.0)
+        if hi > 50:
+            break
+    for _ in range(100):
+        mid = 0.5 * (lo + hi)
+        if total(mid) < length:
+            lo = mid
+        else:
+            hi = mid
+    g = 0.5 * (lo + hi)
+    steps = dx0 * np.cumprod(np.concatenate([[1.0], _wake_ratios(n - 1, g, ramp)]))
+    return steps * (length / steps.sum())
+
+
+def wake_cells_for_growth(dx0: float, length: float, growth: float, ramp: float = 0.0) -> int:
+    """Células da esteira para chegar a ``length`` com razão máxima ``growth``."""
+    g = max(float(growth), 1.0001)
+    n = int(math.ceil(math.log(1.0 + (g - 1.0) * length / dx0) / math.log(g)))
+    if ramp <= 0:
+        return n
+    # A rampa gasta células com razão < g: acrescenta até a soma alcançar o comprimento.
+    for _ in range(2000):
+        steps = dx0 * np.cumprod(np.concatenate([[1.0], _wake_ratios(n - 1, g, ramp)]))
+        if steps.sum() >= length:
+            return n
+        n += 1
+    return n
 
 
 def normal_cells_for_growth(h1: float, growth: float, wall_tangent: float = 3.0) -> int:
@@ -203,7 +259,7 @@ def settings_for_cells(base: "MeshSettings", target_cells: int, reynolds: float)
         nw = max(int(round(ref["n_wake"] * r)), 8)
         g_n = _invert_growth(lambda g: normal_cells_for_growth(h1, g, base.wall_tangent), nn)
         dx0 = _surface_te_spacing(ns)
-        g_w = _invert_growth(lambda g: int(math.ceil(math.log(1.0 + (g - 1.0) * L / dx0) / math.log(g))), nw)
+        g_w = _invert_growth(lambda g: wake_cells_for_growth(dx0, L, g, base.wake_ramp), nw)
         return _replace(base, n_surface=ns, n_normal=0, n_wake=0, growth_rate=g_n, wake_growth=g_w)
 
     lo, hi = 0.2, 5.0
@@ -375,10 +431,9 @@ def c_grid(
 
     # Esteira: primeiro espaçamento igual ao último do perfil, crescendo.
     dx0 = 0.5 * (float(np.linalg.norm(up_s[-1] - up_s[-2])) + float(np.linalg.norm(lo_s[-1] - lo_s[-2])))
-    r_w = _geometric_ratio(dx0, s.wake_length, s.n_wake)
-    steps = dx0 * r_w ** np.arange(s.n_wake)
+    steps = wake_steps(dx0, s.wake_length, s.n_wake, s.wake_ramp)
+    r_w = float(np.max(steps[1:] / steps[:-1])) if len(steps) > 1 else 1.0
     xw = 1.0 + np.cumsum(steps)
-    xw *= (1.0 + s.wake_length) / xw[-1]
     xw = np.concatenate([[1.0], xw])                      # inclui o BF
     wake_y = te[1] * np.exp(-(xw - 1.0) * 3.0)             # leve alinhamento com a esteira
 
@@ -912,6 +967,41 @@ class CaseSettings:
     relax_u: float = 0.8
     relax_turbulence: float = 0.6           # k e ω
     relax_transition: float = 0.6           # Reθt e γ (modelo kOmegaSSTLM)
+    #: Arranque suave de um ângulo que parte do zero (potencial ou campo
+    #: uniforme): nas primeiras ``ramp_iterations`` iterações tudo em upwind
+    #: (1ª ordem, inclusive U) e SIMPLE clássico com ``ramp_relax`` (U, p,
+    #: k/ω, Reθt/γ); depois o programa troca, com o solver rodando, para os
+    #: esquemas de 2ª ordem e os fatores escolhidos. 0 desliga.
+    ramp_iterations: int = 500
+    ramp_relax: Tuple[float, float, float, float] = (0.55, 0.25, 0.5, 0.45)
+    #: Idem para um ângulo que parte da solução de um vizinho (normalmente 0:
+    #: o campo já está assentado).
+    warm_ramp_iterations: int = 0
+    #: Continuação: cada ângulo parte dos campos convergidos (U, p, k, ω,
+    #: Reθt, γ, νt) do vizinho mais próximo, mudando só a direção do
+    #: escoamento livre no contorno. O 1º ângulo (o mais perto de
+    #: ``start_alpha``, de preferência entre +2° e +5°, onde o escoamento é
+    #: colado) parte do zero com o arranque suave; a fila anda dele para cima
+    #: e para baixo. Também vale para ângulos acrescentados depois: partem do
+    #: vizinho já convergido na mesma malha.
+    continuation: bool = True
+    start_alpha: float = 3.0
+    #: Distância máxima [°] até o vizinho usado como partida.
+    warm_max_gap: float = 4.0
+    #: Interromper cedo um ângulo que entrou num ciclo oscilatório forte
+    #: (depois do arranque e de ``oscillation_check`` iterações) e tentar uma
+    #: vez de novo, partindo do vizinho convergido com sub-relaxação menor.
+    oscillation_abort: bool = True
+    oscillation_check: int = 1500
+    #: Passo adaptativo (com a continuação): acrescenta ângulos até
+    #: ``adaptive_min_step`` em volta do CLmax e onde dCL/dα cai, e deixa de
+    #: subir quando o CL já caiu ``stall_drop`` abaixo do máximo.
+    adaptive: bool = True
+    adaptive_min_step: float = 0.5
+    stall_drop: float = 0.08
+    #: Histerese: depois da subida, desce de novo pela faixa do estol partindo
+    #: do ângulo mais alto (ramo de descida, casos ``aXX_d``).
+    hysteresis: bool = False
 
     def relaxation(self, classic: bool, automatic_fallback: bool) -> Dict[str, float]:
         """Fatores efetivos de uma tentativa.
@@ -946,6 +1036,11 @@ RELAX_PRESETS: Dict[str, Dict[str, Any]] = {
     # transição "andando" entre iterações): SIMPLE clássico e fatores menores.
     "amortecido": {"algorithm": "simple", "relax_p": 0.2, "relax_u": 0.6, "relax_turbulence": 0.5,
                    "relax_transition": 0.4},
+    # Perfis muito arqueados (S1223, FX 63-137): SIMPLE clássico com fatores
+    # intermediários, rápido o bastante para varrer a recirculação inicial
+    # sem explodir (use com a continuação e o arranque suave).
+    "alta curvatura": {"algorithm": "simple", "relax_p": 0.25, "relax_u": 0.6, "relax_turbulence": 0.5,
+                       "relax_transition": 0.45},
     # Para casos que já convergem bem e só demoram.
     "rápido": {"algorithm": "simplec", "relax_p": 0.3, "relax_u": 0.9, "relax_turbulence": 0.7,
                "relax_transition": 0.7},
@@ -1069,7 +1164,8 @@ def _field(name: str, cls: str, dims: str, internal: str, boundaries: Dict[str, 
 
 
 def write_case(case: Path, alpha_deg: float, settings: CaseSettings, radius: float = 30.0,
-               transient: bool = False, first_order: bool = False, relaxed: bool = False) -> None:
+               transient: bool = False, first_order: bool = False, relaxed: bool = False,
+               ramp: Optional[Dict[str, float]] = None) -> None:
     """Escreve ``0/``, ``constant/`` e ``system/`` para um ângulo (a malha já existe).
 
     ``transient`` grava o caso do pimpleFoam (URANS) sem tocar em ``0/``.
@@ -1171,8 +1267,27 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings, radius: flo
         # média estabiliza (parada automática).
         "timeFormat      general;\ntimePrecision   6;\nrunTimeModifiable true;\n\n"
         + functions)
-    second = settings.turbulence_schemes == "second" and not first_order
+    if int(settings.procs) > 1:
+        (case / "system" / "decomposeParDict").write_text(
+            _foam_header("dictionary", "decomposeParDict", "system")
+            + f"numberOfSubdomains {int(settings.procs)};\n\nmethod          scotch;\n")
+    write_numerics(case, settings, transient=transient, first_order=first_order, relaxed=relaxed, ramp=ramp)
+
+
+def write_numerics(case: Path, settings: CaseSettings, transient: bool = False, first_order: bool = False,
+                   relaxed: bool = False, ramp: Optional[Dict[str, float]] = None) -> None:
+    """Grava ``system/fvSchemes`` e ``system/fvSolution``.
+
+    ``ramp`` (fatores ``U``, ``p``, ``turbulence``, ``transition``) grava o
+    arranque suave: upwind em todas as equações e SIMPLE clássico com esses
+    fatores. Com ``runTimeModifiable`` o solver relê os dois arquivos, então o
+    programa troca para os esquemas e fatores definitivos sem reiniciar.
+    """
+    case = Path(case)
+    second = settings.turbulence_schemes == "second" and not first_order and ramp is None
     bounded = "" if transient else "bounded "
+    # Arranque suave: tudo em upwind (inclusive U) até a solução assentar.
+    u_div = "Gauss upwind" if ramp is not None else "Gauss linearUpwind grad(U)"
     if second:
         turb_div = (f"    div(phi,k) {bounded}Gauss linearUpwind grad(k);\n"
                     f"    div(phi,omega) {bounded}Gauss linearUpwind grad(omega);\n"
@@ -1183,16 +1298,12 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings, radius: flo
                            for f in ("k", "omega", "ReThetat", "gammaInt"))
     ddt = (("backward" if str(settings.urans_time_scheme).lower() == "backward" else "Euler")
            if transient else "steadyState")
-    if int(settings.procs) > 1:
-        (case / "system" / "decomposeParDict").write_text(
-            _foam_header("dictionary", "decomposeParDict", "system")
-            + f"numberOfSubdomains {int(settings.procs)};\n\nmethod          scotch;\n")
     (case / "system" / "fvSchemes").write_text(
         _foam_header("dictionary", "fvSchemes", "system") +
         f"ddtSchemes {{ default {ddt}; }}\n"
         "gradSchemes { default Gauss linear; grad(U) cellLimited Gauss linear 1; "
         "grad(k) cellLimited Gauss linear 1; grad(omega) cellLimited Gauss linear 1; }\n"
-        f"divSchemes\n{{\n    default none;\n    div(phi,U) {bounded}Gauss linearUpwind grad(U);\n"
+        f"divSchemes\n{{\n    default none;\n    div(phi,U) {bounded}{u_div};\n"
         "    div(div(phi,U)) Gauss linear;\n" + turb_div +
         "    div((nuEff*dev2(T(grad(U))))) Gauss linear;\n}\n"
         "laplacianSchemes { default Gauss linear corrected; }\n"
@@ -1214,8 +1325,13 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings, radius: flo
                      "        smoother symGaussSeidel;\n        tolerance 1e-9;\n        relTol 0;\n    }\n"
                      "    pFinal\n    {\n        solver GAMG;\n        smoother GaussSeidel;\n"
                      "        tolerance 1e-7;\n        relTol 0;\n    }\n") if transient else ""
-    rf = settings.relaxation(classic=relaxed,
-                             automatic_fallback=relaxed and str(settings.algorithm).lower() != "simple")
+    if ramp is not None:
+        relaxed = True
+        rf = {"p": float(ramp.get("p", 0.25)), "U": float(ramp.get("U", 0.55)),
+              "turbulence": float(ramp.get("turbulence", 0.5)), "transition": float(ramp.get("transition", 0.45))}
+    else:
+        rf = settings.relaxation(classic=relaxed,
+                                 automatic_fallback=relaxed and str(settings.algorithm).lower() != "simple")
     eq_relax = (f"        U {rf['U']:g};\n        \"(k|omega)\" {rf['turbulence']:g};\n"
                 f"        \"(ReThetat|gammaInt)\" {rf['transition']:g};\n")
     (case / "system" / "fvSolution").write_text(
@@ -1235,6 +1351,7 @@ def write_case(case: Path, alpha_deg: float, settings: CaseSettings, radius: flo
            f"        \"(k|omega|ReThetat|gammaInt)\" {settings.residual_turbulence:g};\n    }}\n}}\n\n"
            "relaxationFactors\n{\n" + (f"    fields {{ p {rf['p']:g}; }}\n" if relaxed else "")
            + "    equations\n    {\n" + eq_relax + "    }\n}\n"))
+
 
 
 #: Resíduos-alvo do ``residualControl`` (o SIMPLE para quando todos chegam lá).
@@ -1842,6 +1959,13 @@ class PolarPoint:
     #: CL e CD do permanente (antes do URANS).
     steady_cl: float = float("nan")
     steady_cd: float = float("nan")
+    #: "" = polar normal (subida); "descida" = ramo de descida da histerese.
+    branch: str = ""
+    #: y⁺ máximo obtido (centro da 1ª célula) e transição pelo γ (x/c) em
+    #: cada face, calculados ao fim do ângulo.
+    yplus_max: float = float("nan")
+    xtr_top: float = float("nan")
+    xtr_bot: float = float("nan")
 
 
 _FO_CACHE: Dict[str, Dict[str, object]] = {}
@@ -2112,6 +2236,334 @@ def run_urans(case: Path, alpha: float, cs: CaseSettings, radius: float, launche
     return out
 
 
+#: Campos copiados do vizinho na continuação (os que existirem no caso).
+WARM_FIELDS = ("U", "p", "k", "omega", "nut", "ReThetat", "gammaInt")
+#: Estados que servem de partida para o vizinho (solução permanente assentada).
+WARM_OK_STATUS = ("convergiu", "média estável", "limite de iterações")
+
+
+def mesh_signature(x: np.ndarray, y: np.ndarray, reynolds: float, ms: "MeshSettings") -> str:
+    """Impressão digital da malha (perfil, Reynolds e ajustes): casos com a
+    mesma assinatura têm a mesma malha, e um pode partir dos campos do outro."""
+    import hashlib
+    import json as _json
+    from dataclasses import asdict
+
+    payload = _json.dumps({"x": np.round(np.asarray(x, float), 9).tolist(),
+                           "y": np.round(np.asarray(y, float), 9).tolist(),
+                           "re": round(float(reynolds), 3), "mesh": asdict(ms)}, sort_keys=True, default=str)
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+
+
+_INTERNAL_RE = None
+
+
+def _internal_field_block(text: str) -> Optional[str]:
+    """Trecho ``internalField ...;`` de um arquivo de campo ASCII do OpenFOAM."""
+    import re
+
+    global _INTERNAL_RE
+    if _INTERNAL_RE is None:
+        _INTERNAL_RE = re.compile(r"internalField\s+(?:uniform[^;]*;|nonuniform\s+List<\w+>\s*\d+\s*\(.*?\)\s*;)",
+                                  re.S)
+    m = _INTERNAL_RE.search(text)
+    return m.group(0) if m else None
+
+
+def warm_start_fields(case: Path, source: Path) -> List[str]:
+    """Copia o campo interno do último instante de ``source`` para ``case/0``.
+
+    Os contornos continuam os de ``case`` (escritos para o novo ângulo): só a
+    direção do escoamento livre muda, e a solução do vizinho vira a condição
+    inicial (sem o choque de partida do campo uniforme). Devolve os campos
+    copiados; vazio se ``source`` não tem um instante gravado com U e p.
+    """
+    src = latest_time_dir(Path(source))
+    if src is None:
+        return []
+    copied: List[str] = []
+    for name in WARM_FIELDS:
+        target, origin = Path(case) / "0" / name, src / name
+        if not target.is_file() or not origin.is_file():
+            continue
+        block = _internal_field_block(origin.read_text(encoding="utf-8", errors="replace"))
+        text = target.read_text(encoding="utf-8")
+        old = _internal_field_block(text)
+        if not block or not old:
+            continue
+        target.write_text(text.replace(old, block, 1), encoding="utf-8")
+        copied.append(name)
+    return copied if {"U", "p"} <= set(copied) else []
+
+
+def warm_sources(folders: Sequence[Path], signature: str) -> Dict[float, Path]:
+    """Ângulos já resolvidos nesta malha (``case_info.json`` com a mesma
+    assinatura e estado assentado) que podem servir de partida."""
+    out: Dict[float, Path] = {}
+    for folder in folders:
+        if folder is None or not Path(folder).is_dir():
+            continue
+        for d in Path(folder).glob("a*"):
+            info = read_json(d / "case_info.json")
+            if (not info or info.get("mesh_signature") != signature or info.get("branch")
+                    or str(info.get("status", "")) not in WARM_OK_STATUS):
+                continue
+            if latest_time_dir(d) is None:
+                continue
+            out.setdefault(round(float(info["alpha"]), 4), d)
+    return out
+
+
+def continuation_order(alphas: Sequence[float], start: float = 3.0) -> float:
+    """Ângulo de partida da continuação: o mais perto de ``start``, preferindo
+    a faixa de escoamento colado (+2° a +5°)."""
+    pool = [a for a in alphas if 2.0 - 1e-9 <= a <= 5.0 + 1e-9] or list(alphas)
+    return min(pool, key=lambda a: (abs(a - start), a))
+
+
+SKIPPED_STATUS = "pulado (pós-estol)"
+
+
+def adaptive_plan(points: Dict[float, Tuple[float, bool]], planned: Sequence[float], min_step: float = 0.5,
+                  stall_drop: float = 0.08) -> Tuple[List[float], List[float]]:
+    """Ângulos a acrescentar perto do estol e a deixar de rodar depois dele.
+
+    ``points``: α → (CL, assentado?) do que já terminou; ``planned``: o que já
+    está na fila ou rodando. Acrescenta o meio dos intervalos (até ``min_step``)
+    em volta do CLmax e onde a inclinação cai abaixo de 60 % da linear; pula os
+    ângulos acima de um ponto que já caiu ``stall_drop`` abaixo do CLmax (ou de
+    dois seguidos sem solução permanente acima do CLmax).
+    """
+    ok = sorted((a, c) for a, (c, good) in points.items() if good and math.isfinite(c))
+    add: List[float] = []
+    drop: List[float] = []
+    if len(ok) < 3:
+        return add, drop
+    a = np.array([p[0] for p in ok])
+    c = np.array([p[1] for p in ok])
+    k = int(np.argmax(c))
+    a_max, c_max = float(a[k]), float(c[k])
+    slopes = np.diff(c) / np.maximum(np.diff(a), 1e-9)
+    lin = slopes[a[1:] <= a_max - 1.5]
+    ref = float(np.median(lin)) if lin.size else float(slopes[0])
+    taken = {round(float(x), 4) for x in list(points) + list(planned)}
+    for i in range(len(a) - 1):
+        lo, hi = float(a[i]), float(a[i + 1])
+        if hi - lo < 1.5 * min_step - 1e-9 or hi <= 0.0:
+            continue
+        # Só um máximo de verdade (com ponto depois dele), não o fim da faixa.
+        near_max = (i == k - 1 or i == k) and c_max > 0 and k < len(a) - 1
+        weak = ref > 0 and slopes[i] < 0.6 * ref and lo >= a_max - 4.0
+        if not (near_max or weak):
+            continue
+        mid = round(round(0.5 * (lo + hi) / min_step) * min_step, 4)
+        if lo + 1e-6 < mid < hi - 1e-6 and mid not in taken:
+            add.append(mid)
+            taken.add(mid)
+    # Depois do estol: um ponto bem abaixo do CLmax já mostra a queda.
+    after = [(x, cl) for x, cl in ok if x > a_max + 1e-9 and cl < (1.0 - stall_drop) * c_max]
+    cut = min((x for x, _ in after), default=None)
+    bad = sorted(x for x, (cl, good) in points.items() if not good and x > a_max + 1e-9)
+    for x1, x2 in zip(bad, bad[1:]):
+        between = [x for x, _ in ok if x1 < x < x2]
+        if not between:
+            cut = x2 if cut is None else min(cut, x2)
+            break
+    if cut is not None:
+        drop = [x for x in planned if x > cut + 1e-9]
+    return sorted(add), sorted(drop)
+
+
+def _run_chained(alphas: List[float], one: Callable[..., PolarPoint], good: Dict[float, Path],
+                 lock: threading.Lock, nearest_source: Callable[..., Optional[Path]], cs: CaseSettings,
+                 workers: int, cancelled: Callable[[], bool], message: Callable[[str], None],
+                 report: Callable[..., None] = lambda *_a, **_k: None,
+                 known_cl: Optional[Dict[float, float]] = None) -> List[PolarPoint]:
+    """Fila da continuação: roda primeiro os ângulos vizinhos de um já
+    convergido (partindo dele); sem nenhum, começa do zero pelo ângulo de
+    partida. Duas frentes (para cima e para baixo) andam em paralelo; com 3
+    ou mais processos abre uma 2ª semente na parte alta da faixa colada
+    (perto de α de partida + 7°). Com ``cs.adaptive`` acrescenta ângulos perto
+    do estol e pula os de depois dele."""
+    from concurrent.futures import FIRST_COMPLETED, wait
+
+    pending = sorted({round(float(a), 4) for a in alphas})
+    all_known = sorted(set(pending) | set(good))
+    steps = np.diff(all_known) if len(all_known) > 1 else np.array([2.0])
+    step = float(np.min(steps[steps > 1e-6])) if np.any(steps > 1e-6) else 2.0
+    near = min(max(1.6 * step, 0.6), float(cs.warm_max_gap))
+    results: Dict[float, PolarPoint] = {}
+    finished: Dict[float, Tuple[float, bool]] = {a: (cl, True) for a, cl in (known_cl or {}).items()}
+    running: Dict[Any, float] = {}
+    seeds: List[float] = []
+    max_seeds = 2 if workers >= 3 else 1
+    if workers > 4:
+        message(f"Continuação: até 4 ângulos por vez (duas sementes, cada uma com uma frente para cima e outra "
+                f"para baixo); os outros {workers - 4} processo(s) ficam livres. Use núcleos por ângulo (MPI) "
+                "para aproveitá-los.")
+
+    def pick() -> Optional[Tuple[float, Optional[Path]]]:
+        with lock:
+            known = dict(good)
+        busy = set(running.values())
+        ready = []
+        for a in pending:
+            if a in busy:
+                continue
+            cands = [(abs(a - k), k) for k in known if 1e-6 < abs(a - k) <= near + 1e-9]
+            if cands:
+                d, k = min(cands)
+                ready.append((d, abs(a - cs.start_alpha), a, known[k]))
+        if ready:
+            _d, _s, a, src = min(ready)
+            return a, src
+        anchors = list(known) + list(busy) + seeds
+        if running and len(seeds) < max_seeds:
+            # 2ª semente: longe de tudo que já existe, na parte alta da faixa colada.
+            free = [a for a in pending if -1.0 <= a <= cs.start_alpha + 8.0
+                    and all(abs(a - x) > 2.0 * cs.warm_max_gap - 1e-9 for x in anchors)]
+            if free:
+                a = min(free, key=lambda x: (abs(x - (cs.start_alpha + 7.0)), x))
+                seeds.append(a)
+                message(f"Continuação: 2ª semente em α = {a:+.1f}° (do zero) para usar os processos livres.")
+                return a, None
+        if running:
+            return None
+        far = [(abs(a - k), a, known[k]) for a in pending for k in known
+               if 1e-6 < abs(a - k) <= cs.warm_max_gap + 1e-9]
+        if far:
+            _d, a, src = min(far)
+            return a, src
+        a = continuation_order(pending, cs.start_alpha)
+        seeds.append(a)
+        message(f"Continuação: começando por α = {a:+.1f}° do zero; os vizinhos partem dele.")
+        return a, None
+
+    def adapt() -> None:
+        if not getattr(cs, "adaptive", False):
+            return
+        planned = list(pending) + list(running.values())
+        add, drop = adaptive_plan(finished, planned, cs.adaptive_min_step, cs.stall_drop)
+        drop = [a for a in drop if a in pending]
+        for a in drop:
+            pending.remove(a)
+            pt = PolarPoint(alpha=a, status=SKIPPED_STATUS)
+            results[a] = pt
+            report(a, state=SKIPPED_STATUS, point=pt)
+        if drop:
+            message("Estol já passou: pulando " + ", ".join(f"{a:+.1f}°" for a in drop) + ".")
+        lo, hi = (min(alphas), max(alphas)) if alphas else (-90.0, 90.0)
+        add = [a for a in add if lo - 1e-9 <= a <= hi + 1e-9 and a not in results]
+        for a in add:
+            pending.append(a)
+            report(a, state="na fila", max_iterations=cs.iterations, added=True)
+        if add:
+            pending.sort()
+            message("Refinando perto do estol: acrescentando " + ", ".join(f"{a:+.2g}°" for a in add) + ".")
+
+    cap = min(workers, 2 * max_seeds)
+    with ThreadPoolExecutor(max_workers=max(cap, 1)) as pool:
+        while pending or running:
+            while pending and len(running) < cap and not cancelled():
+                choice = pick()
+                if choice is None:
+                    break
+                a, src = choice
+                pending.remove(a)
+                running[pool.submit(one, a, src)] = a
+            if not running:
+                break
+            done, _ = wait(list(running), timeout=1.0, return_when=FIRST_COMPLETED)
+            for fut in done:
+                a = running.pop(fut)
+                try:
+                    pt = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    pt = PolarPoint(alpha=a, status=f"falhou: {exc}")
+                results[a] = pt
+                finished[a] = (pt.cl, pt.status in WARM_OK_STATUS)
+            if done and not cancelled():
+                adapt()
+    for a in pending:  # cancelados antes de começar
+        results[a] = one(a)
+    return [results[a] for a in sorted(results)]
+
+
+def _run_descent(results: Sequence[PolarPoint], good: Dict[float, Path], root: Path,
+                 one: Callable[..., PolarPoint], cs: CaseSettings,
+                 message: Callable[[str], None]) -> List[PolarPoint]:
+    """Ramo de descida da histerese: parte do ângulo mais alto já calculado
+    depois do CLmax e desce, cada ângulo a partir do anterior, até 2 passos
+    abaixo do CLmax (casos ``aXX_d``)."""
+    main = [p for p in results if not p.branch and p.status not in ("cancelado", SKIPPED_STATUS)
+            and not str(p.status).startswith("falhou")]
+    ok = [p for p in main if p.status in WARM_OK_STATUS and math.isfinite(p.cl)]
+    if len(ok) < 3:
+        message("Histerese: poucos ângulos assentados na subida; ramo de descida não rodado.")
+        return []
+    pmax = max(ok, key=lambda p: p.cl)
+    above = [p for p in main if p.alpha > pmax.alpha + 1e-9 and latest_time_dir(root / f"a{p.alpha:+06.2f}")]
+    if not above:
+        message("Histerese: a subida não passou do CLmax; ramo de descida não rodado (aumente o α final).")
+        return []
+    top = max(above, key=lambda p: p.alpha)
+    alphas = sorted({p.alpha for p in main}, reverse=True)
+    steps = np.diff(sorted(alphas))
+    step = float(np.median(steps)) if steps.size else 1.0
+    desc = [a for a in alphas if pmax.alpha - 2.0 * step - 1e-9 <= a < top.alpha - 1e-9]
+    message(f"Histerese: descendo de {top.alpha:+.1f}° até {min(desc, default=top.alpha):+.1f}°, cada ângulo a "
+            "partir do anterior (ramo de descida).")
+    src: Optional[Path] = root / f"a{top.alpha:+06.2f}"
+    out: List[PolarPoint] = []
+    for a in desc:
+        pt = one(a, src, branch="d")
+        out.append(pt)
+        case = root / f"a{a:+06.2f}_d"
+        if pt.status == "cancelado":
+            break
+        if latest_time_dir(case) is not None and not str(pt.status).startswith("falhou"):
+            src = case
+    return out
+
+
+def surface_post(case: Path, reynolds: float, point: "PolarPoint", info: Dict[str, object],
+                 message: Callable[[str], None] = lambda _m: None) -> None:
+    """y⁺ obtido, transição (γ e mínimo de Cf) e bolhas ao fim de um ângulo.
+
+    Usa a média da janela (``wall_mean.npz``) quando existe. Grava
+    ``superficie.npz`` (x, Cp, Cf, y⁺, γ por face) e o resumo em ``info``;
+    avisa quando o y⁺ passa de 2 (o γ-Reθ pede y⁺ ≲ 1 em toda a superfície).
+    """
+    from flow import cfd_post
+
+    try:
+        case = Path(case)
+        z = dict(np.load(case / "wall_mean.npz")) if (case / "wall_mean.npz").is_file() else None
+        if z is not None:
+            dist = cfd_post.wall_distribution(case, reynolds, arrays=z, gamma=z.get("gamma"))
+        else:
+            dist = cfd_post.wall_distribution(case, reynolds, time_dir=latest_time_dir(case))
+        last = latest_time_dir(case)
+        if "gamma" not in dist and last is not None and (last / "gammaInt").is_file():
+            dist["gamma"] = cfd_post.near_wall_max(case, cfd_post._internal(last / "gammaInt"))
+        yp = cfd_post.yplus_summary(dist)
+        tr = cfd_post.transition_and_bubbles(dist)
+        np.savez(case / "superficie.npz", **{k: np.asarray(v) for k, v in dist.items()})
+        info["yplus"] = yp
+        info["transition"] = {side: {"xtr_gamma": t.get("xtr_gamma"), "xtr_cf": t.get("xtr_cf"),
+                                     "separations": [list(map(float, b)) for b in t.get("separations", [])]}
+                              for side, t in tr.items()}
+        point.yplus_max = float(yp.get("max", float("nan")))
+        point.xtr_top = float(tr.get("extradorso", {}).get("xtr_gamma", float("nan")))
+        point.xtr_bot = float(tr.get("intradorso", {}).get("xtr_gamma", float("nan")))
+        if math.isfinite(point.yplus_max) and point.yplus_max > 2.0:
+            message(f"α = {point.alpha:+.1f}°: y⁺ máximo {point.yplus_max:.1f} em x/c = {yp.get('x_max', 0):.2f} "
+                    f"({100 * yp.get('frac_above_1', 0):.0f}% da superfície acima de 1); o γ-Reθ pede y⁺ ≲ 1: "
+                    "diminua o y⁺ alvo da malha.")
+    except Exception as exc:  # noqa: BLE001 - ângulo sem campos
+        info["surface_error"] = str(exc)
+
+
 def run_polar(
     x: np.ndarray, y: np.ndarray, name: str, alphas: Sequence[float], workdir: Path | str,
     case_settings: Optional[CaseSettings] = None, mesh_settings: Optional[MeshSettings] = None,
@@ -2167,17 +2619,36 @@ def run_polar(
     if killed:
         message(f"{killed} simpleFoam de uma execução anterior desta polar encerrado(s).")
     mesh_case = root / "_malha"
-    if mesh_case.exists():
-        shutil.rmtree(mesh_case, ignore_errors=True)
-    mesh = prepare_mesh(x, y, mesh_case, cs.reynolds, ms, cs, launcher, rc, message)
+    signature = mesh_signature(x, y, cs.reynolds, ms)
+    old_mesh = read_json(mesh_case / "mesh_info.json") if mesh_case.is_dir() else {}
+    if (old_mesh.get("signature") == signature
+            and (mesh_case / "constant" / "polyMesh" / "points").is_file()
+            and (mesh_case / "constant" / "wall_geometry.npz").is_file()):
+        # Mesma malha da rodada anterior: reaproveita (e os ângulos novos podem
+        # partir dos campos dos já resolvidos).
+        mesh = old_mesh
+        message(f"Malha da rodada anterior reaproveitada ({int(mesh['stats']['cells']):,} células).")
+    else:
+        if mesh_case.exists():
+            shutil.rmtree(mesh_case, ignore_errors=True)
+        mesh = prepare_mesh(x, y, mesh_case, cs.reynolds, ms, cs, launcher, rc, message)
+        mesh["signature"] = signature
+        write_json(mesh_case / "mesh_info.json", mesh)
+        if old_mesh:
+            message("Malha diferente da rodada anterior desta polar: os ângulos novos partem do zero, e os "
+                    "antigos que ficarem na polar foram calculados na outra malha.")
     if ms.block_on_quality and mesh["issues"]:
         raise RuntimeError("Malha reprovada nos limites de qualidade: " + "; ".join(mesh["issues"]))
     turb = inlet_turbulence(cs, ms.radius)
     targets = {"p": cs.residual_p, "U": cs.residual_u, "Ux": cs.residual_u, "Uy": cs.residual_u,
                "k": cs.residual_turbulence, "omega": cs.residual_turbulence,
                "ReThetat": cs.residual_turbulence, "gammaInt": cs.residual_turbulence}
+    prev_run = read_json(root / "run_info.json")
+    all_alphas = sorted({round(float(a), 4) for a in alphas}
+                        | ({round(float(a), 4) for a in prev_run.get("alphas", [])}
+                           if prev_run.get("mesh_signature") == signature else set()))
     write_json(root / "run_info.json", {
-        "name": name, "alphas": [float(a) for a in alphas], "case": asdict(cs), "mesh": asdict(ms),
+        "name": name, "alphas": all_alphas, "mesh_signature": signature, "case": asdict(cs), "mesh": asdict(ms),
         "coords": {"x": [float(v) for v in x], "y": [float(v) for v in y]},
         "turbulence": turb, "retheta_t": retheta_t(turb["tu_le"]), "residual_targets": targets,
         "launcher": launcher, "openfoam_version": version, "bashrc": rc,
@@ -2189,23 +2660,58 @@ def run_polar(
     message(f"Turbulência: Tu na entrada {turb['tu_in'] * 100:.3f}% → {turb['tu_le'] * 100:.3f}% "
             f"esperado no bordo de ataque ({turb['distance']:.0f} cordas).")
 
-    def one(alpha: float) -> PolarPoint:
-        point = PolarPoint(alpha=float(alpha))
+    rr = tuple(cs.ramp_relax) + (0.55, 0.25, 0.5, 0.45)[len(tuple(cs.ramp_relax)):]
+    ramp_relax = {"U": float(rr[0]), "p": float(rr[1]), "turbulence": float(rr[2]), "transition": float(rr[3])}
+    run_set = {round(float(a), 4) for a in alphas}
+    export_root = Path(export_dir) / rel_root if export_dir is not None else None
+    good_lock = threading.Lock()
+    # Ângulos já resolvidos nesta malha (rodadas anteriores) que não vão ser
+    # refeitos agora: partidas possíveis para os novos.
+    # (Sem a continuação, só servem para repetir um ângulo que entrou em ciclo oscilatório.)
+    good: Dict[float, Path] = {a: d for a, d in warm_sources([root], signature).items() if a not in run_set}
+
+    def nearest_source(alpha: float, max_gap: Optional[float] = None) -> Optional[Path]:
+        gap = float(cs.warm_max_gap if max_gap is None else max_gap)
+        with good_lock:
+            cands = [(abs(a - alpha), a, d) for a, d in good.items() if 1e-6 < abs(a - alpha) <= gap + 1e-9]
+        return min(cands)[2] if cands else None
+
+    def one(alpha: float, source: Optional[Path] = None, branch: str = "") -> PolarPoint:
+        """Um ângulo. ``branch="d"``: ramo de descida da histerese (caso ``aXX_d``)."""
+
+        def rep_(a: float, **info) -> None:
+            if branch:
+                info["branch"] = "descida"
+            report(a, **info)
+
+        point = PolarPoint(alpha=float(alpha), branch="descida" if branch else "")
         if cancelled():
             point.status = "cancelado"
-            report(alpha, state="cancelado", point=point)
+            rep_(alpha, state="cancelado", point=point)
             return point
-        report(alpha, state="preparando", max_iterations=cs.iterations)
-        case = root / f"a{alpha:+06.2f}"
+        rep_(alpha, state="preparando", max_iterations=cs.iterations)
+        case = root / (f"a{alpha:+06.2f}" + (f"_{branch}" if branch else ""))
 
-        def prepare(first_order: bool, relaxed: bool = False) -> None:
+        def prepare(first_order: bool, relaxed: bool = False, warm: Optional[Path] = None,
+                    settings: Optional[CaseSettings] = None, ramp_its: int = 0) -> bool:
+            """Escreve o caso; com ``warm``, parte dos campos do vizinho. Devolve
+            se a partida a quente deu certo."""
             if case.exists():
                 shutil.rmtree(case, ignore_errors=True)
             shutil.copytree(mesh_case / "constant" / "polyMesh", case / "constant" / "polyMesh")
             shutil.copy2(mesh_case / "constant" / "wall_geometry.npz",
                          case / "constant" / "wall_geometry.npz")
-            write_case(case, alpha, _replace(cs, function_objects=cur["fo"]), radius=ms.radius,
-                       first_order=first_order, relaxed=relaxed)
+            st_ = _replace(settings or cs, function_objects=cur["fo"])
+            write_case(case, alpha, st_, radius=ms.radius, first_order=first_order, relaxed=relaxed,
+                       ramp=ramp_relax if ramp_its > 0 else None)
+            monitor["ramp_until"] = int(ramp_its)
+            monitor["ramp_final"] = (st_, first_order, relaxed)
+            if warm is not None:
+                copied = warm_start_fields(case, warm)
+                if copied:
+                    return True
+                message(f"α = {alpha:+.1f}°: não deu para ler os campos de {Path(warm).name}; partindo do zero.")
+            return False
 
         message(f"α = {alpha:+.1f}°: simpleFoam ({cs.model}, {cs.iterations} iterações máx.)…")
         monitor: Dict[str, object] = {}
@@ -2218,12 +2724,40 @@ def run_polar(
 
         def reset() -> None:
             monitor.update(last_cl_t=-1, cl=float("nan"), cd=float("nan"), last=0.0,
-                           hist=[], stopped_at=0, diverged=False)
+                           hist=[], stopped_at=0, diverged=False, ramp_until=0, ramp_done=False,
+                           osc_abort=0, checked=0)
+
+        def settled() -> List:
+            """Histórico depois do arranque suave (o que vale para médias e parada)."""
+            r_end = int(monitor.get("ramp_until") or 0)
+            return [r for r in monitor["hist"] if r[0] > r_end] if r_end else monitor["hist"]
+
+        def ramp_check(it: int) -> None:
+            r_end = int(monitor.get("ramp_until") or 0)
+            if r_end and not monitor["ramp_done"] and it >= r_end:
+                st_, fo_, rx_ = monitor["ramp_final"]
+                write_numerics(case, st_, first_order=fo_, relaxed=rx_)
+                monitor["ramp_done"] = True
+                message(f"α = {alpha:+.1f}°: arranque suave concluído em {it} iterações; seguindo com "
+                        + ("2ª ordem" if st_.turbulence_schemes == "second" and not fo_ else "1ª ordem")
+                        + (" e SIMPLE clássico." if rx_ else " e SIMPLEC."))
+
+        def oscillating() -> bool:
+            """Ciclo oscilatório forte já depois do arranque: não vai virar
+            solução permanente, e esperar o fim só gasta horas."""
+            if not cs.oscillation_abort or monitor["stopped_at"]:
+                return False
+            h = settled()
+            nw = n_win()
+            if len(h) < 2 * nw or h[-1][0] - h[0][0] < cs.oscillation_check:
+                return False
+            last = np.array([r[1] for r in h[-nw:]])
+            return oscillation_level(float(last.mean()), float(last.std())) == "forte"
 
         def stable() -> bool:
-            h = monitor["hist"]
+            h = settled()
             nw = n_win()
-            if len(h) < 2 * nw or h[-1][0] < cs.min_iterations:
+            if len(h) < 2 * nw or h[-1][0] < cs.min_iterations + int(monitor.get("ramp_until") or 0):
                 return False
             new = np.array([r[1:] for r in h[-nw:]])
             old = np.array([r[1:] for r in h[-2 * nw:-nw]])
@@ -2239,6 +2773,7 @@ def run_polar(
             monitor["last"] = elapsed
             st = log_status(case)
             it = int(st["iteration"])
+            ramp_check(it)
             if cur["fo"]:
                 h = fo_history(case)
                 if h:
@@ -2257,6 +2792,10 @@ def run_polar(
                             monitor["stopped_at"] = t_w
                             message(f"α = {alpha:+.1f}°: médias de CL, CD e CM estáveis em {t_w} "
                                     "iterações, parando.")
+                        elif oscillating() and request_stop(case):
+                            monitor["stopped_at"] = monitor["osc_abort"] = t_w
+                            message(f"α = {alpha:+.1f}°: ciclo oscilatório forte em {t_w} iterações; "
+                                    "interrompendo.")
             # CL do último instante gravado (a cada write_interval iterações).
             newest = (it // max(cs.write_interval, 1)) * max(cs.write_interval, 1)
             if not cur["fo"] and newest > monitor["last_cl_t"] and newest > 0:
@@ -2276,19 +2815,33 @@ def run_polar(
                         monitor["stopped_at"] = t_w
                         message(f"α = {alpha:+.1f}°: médias de CL, CD e CM estáveis em {t_w} "
                                 "iterações, parando.")
+                    elif (not monitor["stopped_at"] and t_w < cs.iterations and oscillating()
+                          and request_stop(case)):
+                        monitor["stopped_at"] = monitor["osc_abort"] = t_w
+                        message(f"α = {alpha:+.1f}°: ciclo oscilatório forte em {t_w} iterações; "
+                                "interrompendo.")
             rate = it / elapsed if elapsed > 0 and it > 0 else 0.0
-            report(alpha, state="rodando", iteration=it, max_iterations=cs.iterations,
+            rep_(alpha, state="rodando", iteration=it, max_iterations=cs.iterations,
                    residuals=st["residuals"], residual_targets=targets,
                    elapsed=elapsed, eta=(cs.iterations - it) / rate if rate else float("nan"),
                    cl=monitor["cl"], cd=monitor["cd"], cl_iteration=monitor["last_cl_t"],
+                   ramp_until=int(monitor.get("ramp_until") or 0),
                    error=st["error"], stopping=bool(monitor["stopped_at"]))
 
-        def solve(potential: bool, first_order: bool, relaxed: bool = False) -> int:
+        def solve(att: Dict[str, Any]) -> int:
             reset()
-            prepare(first_order, relaxed)
-            report(alpha, state="rodando", iteration=0, max_iterations=cs.iterations)
+            warm_ok = prepare(att["fo"], att["rx"], warm=att.get("warm"), settings=att.get("settings"),
+                              ramp_its=att["ramp"] if not att.get("warm") else cs.warm_ramp_iterations)
+            if att.get("warm") is not None and not warm_ok:
+                # Sem os campos do vizinho: do zero, com o arranque suave.
+                att["warm"] = None
+                prepare(att["fo"], att["rx"], settings=att.get("settings"), ramp_its=att["ramp"])
+            att["warm_used"] = att.get("warm") if warm_ok else None
+            rep_(alpha, state="rodando", iteration=0, max_iterations=cs.iterations, restart=True,
+                 warm_from=Path(att["warm_used"]).name if att.get("warm_used") else "",
+                 ramp_until=int(monitor.get("ramp_until") or 0))
             code = run_solver(case, launcher, rc, cancelled=lambda: cancelled() or monitor["diverged"],
-                              on_poll=poll, potential_init=potential,
+                              on_poll=poll, potential_init=att["pot"] and not warm_ok,
                               soft_stop=lambda: bool(monitor["stopped_at"]), procs=cs.procs)
             if int(cs.procs) > 1 and not cancelled():
                 reconstruct(case, launcher, rc)
@@ -2307,6 +2860,7 @@ def run_polar(
             return bool(monitor["diverged"] or code != 0 or log_status(case)["error"])
 
         second = cs.turbulence_schemes == "second"
+        ramp = max(int(cs.ramp_iterations), 0)
         # SIMPLE clássico (não consistente, p relaxado a 0,3): mais lento,
         # mas estável onde o SIMPLEC explode no transitório inicial. Em malhas
         # finas (≳ 90 mil elementos, domínio grande) o SIMPLEC explodiu em
@@ -2314,40 +2868,80 @@ def run_polar(
         fine = int(mesh["stats"]["cells"]) > 90_000
         algorithm = str(getattr(cs, "algorithm", "auto")).lower()
         if algorithm == "simple" or (algorithm == "auto" and fine):
-            attempts = [(cs.potential_init, False, True)] if algorithm == "simple" else [(False, False, True)]
+            cold = [(cs.potential_init, False, True)] if algorithm == "simple" else [(False, False, True)]
             if algorithm == "simple" and cs.potential_init:
-                attempts.append((False, False, True))
+                cold.append((False, False, True))
         else:
-            attempts = [(cs.potential_init, False, False)]
+            cold = [(cs.potential_init, False, False)]
             if cs.potential_init:
-                attempts.append((False, False, False))
+                cold.append((False, False, False))
             if algorithm == "auto":
-                attempts.append((False, False, True))
+                cold.append((False, False, True))
         if second:
-            attempts.append((False, True, True))
+            cold.append((False, True, True))
+        attempts: List[Dict[str, Any]] = []
+        rx0 = cold[0][2]
+        if source is not None:
+            attempts.append({"warm": Path(source), "pot": False, "fo": False, "rx": rx0, "ramp": ramp})
+        attempts += [{"warm": None, "pot": pot, "fo": fo, "rx": rx, "ramp": ramp} for pot, fo, rx in cold]
+        damped = _replace(cs, algorithm="simple", relax_u=min(cs.relax_u, 0.5), relax_p=min(cs.relax_p, 0.2),
+                          relax_turbulence=min(cs.relax_turbulence, 0.4),
+                          relax_transition=min(cs.relax_transition, 0.35))
         code = 0
         used_first = not second
         relaxed_used = False
-        for k, (pot, fo, rx) in enumerate(attempts):
-            if k:
+        retried_osc = False
+        k = 0
+        last_att: Dict[str, Any] = attempts[0]
+        while k < len(attempts):
+            att = attempts[k]
+            if k and not att.get("osc_retry"):
                 prev = attempts[k - 1]
-                why = ("partindo do escoamento potencial" if prev[0] else
-                       ("com SIMPLE clássico" if prev[2] else "com SIMPLEC"))
-                nxt = "do campo uniforme" + (f" com SIMPLE clássico (p relaxado a {cs.relax_p:g})" if rx else "") + \
-                      (" e 1ª ordem na turbulência" if fo and second else "")
+                why = ("partindo do vizinho" if prev.get("warm_used") else
+                       "partindo do escoamento potencial" if prev["pot"] else
+                       ("com SIMPLE clássico" if prev["rx"] else "com SIMPLEC"))
+                nxt = ("do zero" + (" (arranque suave)" if att["ramp"] else "")
+                       + (f" com SIMPLE clássico (p relaxado a {cs.relax_p:g})" if att["rx"] else "")
+                       + (" e 1ª ordem na turbulência" if att["fo"] and second else ""))
                 message(f"α = {alpha:+.1f}°: divergiu {why}; repetindo {nxt}.")
-            used_first = fo or not second
-            relaxed_used = rx
-            code = solve(pot, fo, rx)
-            if cancelled() or not failed(code):
+            elif att.get("warm") is not None and not att.get("osc_retry"):
+                message(f"α = {alpha:+.1f}°: partindo dos campos convergidos de {Path(att['warm']).name} "
+                        "(só a direção do escoamento livre muda).")
+            elif not att.get("osc_retry") and att["ramp"]:
+                message(f"α = {alpha:+.1f}°: do zero, com arranque suave ({att['ramp']} iterações em 1ª ordem, "
+                        f"SIMPLE clássico, U {ramp_relax['U']:g}, p {ramp_relax['p']:g}, k/ω "
+                        f"{ramp_relax['turbulence']:g}, Reθt/γ {ramp_relax['transition']:g}).")
+            used_first = att["fo"] or not second
+            relaxed_used = att["rx"] or att.get("settings") is not None
+            last_att = att
+            code = solve(att)
+            if cancelled():
                 break
+            if monitor["osc_abort"] and not retried_osc:
+                retried_osc = True
+                src_now = (nearest_source(alpha) if nearest_source is not None and not branch else None) or att.get("warm_used")
+                message(f"α = {alpha:+.1f}°: repetindo uma vez "
+                        + (f"a partir de {Path(src_now).name}" if src_now else "do zero (arranque mais longo)")
+                        + " com SIMPLE clássico e sub-relaxação menor (U 0,5, p 0,2, k/ω 0,4, Reθt/γ 0,35).")
+                attempts.insert(k + 1, {"warm": src_now, "pot": cs.potential_init and not src_now, "fo": att["fo"],
+                                        "rx": True, "ramp": ramp * 2 if not src_now else ramp,
+                                        "settings": damped, "osc_retry": True})
+                k += 1
+                continue
+            if not failed(code):
+                break
+            k += 1
         point.scheme = ("1ª ordem" if not second else
                         ("1ª ordem (2ª divergiu)" if used_first else "2ª ordem"))
         if relaxed_used:
             point.scheme += ", SIMPLE clássico"
+        if last_att.get("warm_used"):
+            point.scheme += f", partida de {Path(last_att['warm_used']).name}"
+        elif last_att["ramp"]:
+            point.scheme += ", arranque suave"
         if cancelled():
             point.status = "cancelado"
-            report(alpha, state="cancelado", point=point)
+            rep_(alpha, state="cancelado", point=point)
             return point
         try:
             if monitor["hist"]:
@@ -2392,7 +2986,7 @@ def run_polar(
                     st["error"] = why
                     point.status += f" [{why}]"
             message(f"α = {alpha:+.1f}°: {point.status}. Veja {case / 'log.simpleFoam'}")
-            report(alpha, state="falhou", point=point, error=st["error"] or str(exc),
+            rep_(alpha, state="falhou", point=point, error=st["error"] or str(exc),
                    iteration=st["iteration"], max_iterations=cs.iterations)
             write_json(case / "case_info.json", {"alpha": alpha, "status": point.status,
                                                  "scheme": point.scheme})
@@ -2434,6 +3028,11 @@ def run_polar(
                        "cm_std": point.cm_std},
             "final_residuals": log_status(case)["residuals"],
             "function_objects": bool(fo_rows), "procs": int(cs.procs),
+            "mesh_signature": signature, "branch": "descida" if branch else "",
+            "warm_start_from": str(last_att.get("warm_used") or ""),
+            "ramp_iterations": int(monitor.get("ramp_until") or 0),
+            "oscillation_abort": int(monitor.get("osc_abort") or 0),
+            "oscillation_retry": bool(retried_osc),
             "window_drift_cl": drift,
             "wall_integration_check": wall_check,
             "stability": ({nm: monitor_stability(hist[:, c], win)
@@ -2462,9 +3061,10 @@ def run_polar(
                 info["wall_mean_samples"] = int(z["n"])
         except Exception as exc:  # noqa: BLE001 - só o relatório usa
             info["wall_mean_error"] = str(exc)
+        surface_post(case, cs.reynolds, point, info, message)
         if cs.urans_wanted(alpha, point.status) and not cancelled():
             try:
-                u = run_urans(case, alpha, cs, ms.radius, launcher, rc, cancelled, message, report)
+                u = run_urans(case, alpha, cs, ms.radius, launcher, rc, cancelled, message, rep_)
                 info["urans"] = u
                 if not cancelled() and np.isfinite(u["cl"]):
                     point.cl, point.cd, point.cm = u["cl"], u["cd"], u["cm"]
@@ -2489,16 +3089,40 @@ def run_polar(
                 point.case_dir = str(case)
         else:
             point.case_dir = str(case)
+        if not branch and point.status in WARM_OK_STATUS and latest_time_dir(case) is not None:
+            with good_lock:
+                good[round(float(alpha), 4)] = case
         st = log_status(case)
-        report(alpha, state=point.status, point=point, iteration=n, max_iterations=cs.iterations,
+        rep_(alpha, state=point.status, point=point, iteration=n, max_iterations=cs.iterations,
                residuals=st["residuals"], residual_targets=targets,
                elapsed=st["exec_time"], cl=point.cl, cd=point.cd)
         return point
 
     for a in alphas:
         report(a, state="na fila", max_iterations=cs.iterations)
-    with ThreadPoolExecutor(max_workers=max(int(workers), 1)) as pool:
-        results = list(pool.map(one, list(alphas)))
+    if cs.continuation:
+        known_cl = {}
+        for a_k, d_k in good.items():
+            info_k = read_json(Path(d_k) / "case_info.json")
+            cl_k = float((info_k.get("steady") or {}).get("cl", float("nan")))
+            if math.isfinite(cl_k):
+                known_cl[a_k] = cl_k
+        results = _run_chained(list(alphas), one, good, good_lock, nearest_source, cs, max(int(workers), 1),
+                               cancelled, message, report=report, known_cl=known_cl)
+    else:
+        with ThreadPoolExecutor(max_workers=max(int(workers), 1)) as pool:
+            results = list(pool.map(one, list(alphas)))
+    if cs.hysteresis and not cancelled():
+        results = list(results) + _run_descent(results, good, root, one, cs, message)
+    # Ângulos acrescentados pelo passo adaptativo entram na lista da polar; os pulados, não.
+    run_info = read_json(root / "run_info.json")
+    ran = {round(p.alpha, 4) for p in results if p.status not in ("cancelado", SKIPPED_STATUS) and not p.branch}
+    skipped = {round(p.alpha, 4) for p in results if p.status == SKIPPED_STATUS}
+    desc = sorted({round(p.alpha, 4) for p in results if p.branch and p.status != "cancelado"})
+    if desc:
+        run_info["descent_alphas"] = sorted(set(run_info.get("descent_alphas", [])) | set(desc))
+    run_info["alphas"] = sorted((set(run_info.get("alphas", [])) - skipped) | ran)
+    write_json(root / "run_info.json", run_info)
     if export_dir is not None:
         dest = Path(export_dir) / rel_root
         try:
@@ -2510,7 +3134,7 @@ def run_polar(
             shutil.copy2(root / "run_info.json", dest / "run_info.json")
         except OSError as exc:
             message(f"Não deu para copiar a malha para {dest} ({exc}).")
-    return sorted(results, key=lambda p: p.alpha)
+    return sorted(results, key=lambda p: (p.branch, p.alpha))
 
 
 #: Caracteres que o OpenFOAM recusa num caminho (fileName::valid): espaços e
@@ -2693,12 +3317,13 @@ def _saved_drift(case: Path, info: Dict[str, object]) -> Optional[float]:
     return None
 
 
-def saved_points(polar_dir: Path | str) -> List[PolarPoint]:
-    """Ângulos já salvos numa pasta de polar exportada (``case_info.json``)."""
+def saved_points(polar_dir: Path | str, branch: str = "") -> List[PolarPoint]:
+    """Ângulos já salvos numa pasta de polar exportada (``case_info.json``).
+    ``branch="descida"``: o ramo de descida da histerese."""
     pts = []
     for d in sorted(Path(polar_dir).glob("a*")):
         info = read_json(d / "case_info.json")
-        if not info or "alpha" not in info:
+        if not info or "alpha" not in info or str(info.get("branch", "") or "") != branch:
             continue
         st = str(info.get("status", ""))
         src = info.get("urans") if st == "URANS" else info.get("steady", {})
@@ -2709,7 +3334,12 @@ def saved_points(polar_dir: Path | str) -> List[PolarPoint]:
                               cd=float(src.get("cd", float("nan"))), cm=float(src.get("cm", float("nan"))),
                               cl_std=float(src.get("cl_std", float("nan"))),
                               iterations=int(info.get("iterations") or 0), status=st, case_dir=str(d),
-                              scheme=str(info.get("scheme", ""))))
+                              scheme=str(info.get("scheme", "")), branch=branch,
+                              yplus_max=float((info.get("yplus") or {}).get("max", float("nan"))),
+                              xtr_top=float(((info.get("transition") or {}).get("extradorso") or {})
+                                            .get("xtr_gamma", float("nan")) or float("nan")),
+                              xtr_bot=float(((info.get("transition") or {}).get("intradorso") or {})
+                                            .get("xtr_gamma", float("nan")) or float("nan"))))
     return sorted(pts, key=lambda p: p.alpha)
 
 
@@ -2723,7 +3353,10 @@ def save_polar_merged(points: Sequence[PolarPoint], polar_dir: Optional[Path | s
         for p in saved_points(polar_dir):
             merged[round(p.alpha, 4)] = p
     for p in points:
-        if p.status not in ("cancelado",) and not (str(p.status).startswith("falhou") and round(p.alpha, 4) in merged):
+        if p.branch:
+            continue
+        if p.status not in ("cancelado", SKIPPED_STATUS) and not (str(p.status).startswith("falhou")
+                                                                 and round(p.alpha, 4) in merged):
             merged[round(p.alpha, 4)] = p
     return save_polar(sorted(merged.values(), key=lambda p: p.alpha), name, reynolds, folder, model=model)
 

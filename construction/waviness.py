@@ -38,10 +38,12 @@ geométrico — gerando um pico de pressão espúrio que nada tem a ver com o de
 real. Com :math:`W`, a amplitude e sua primeira derivada vão suavemente a zero
 nas duas bordas, que é o comportamento físico do filme colado ao chapeamento.
 
-O intradorso recebe a mesma perturbação multiplicada por
-``lower_surface_factor``, o que permite representar desde abaulamento simétrico
-(``1.0``) até defeito só no extradorso (``0.0``) ou assimétrico/oposto
-(negativo).
+O extradorso recebe a perturbação multiplicada por ``upper_surface_factor``
+(``1.0`` = para fora; negativo = para dentro, o filme puxado para a cavidade) e
+o intradorso por ``lower_surface_factor``, o que permite representar desde
+abaulamento simétrico (``1.0`` e ``1.0``) até defeito só no extradorso
+(intradorso ``0.0``), só no intradorso (extradorso ``0.0``) ou com os dois
+lados no mesmo sentido (um dos fatores negativo).
 
 Número de bolhas: da geometria real, não de um palpite
 -------------------------------------------------------
@@ -265,7 +267,7 @@ def apply_waviness(
 
     new_upper = upper.copy()
     new_lower = lower.copy()
-    new_upper[:, 1] += amplitude * shape_upper
+    new_upper[:, 1] += amplitude * getattr(config, "upper_surface_factor", 1.0) * shape_upper
     new_lower[:, 1] -= amplitude * config.lower_surface_factor * shape_lower
 
     coords = np.vstack([new_upper[::-1], new_lower[1:]])

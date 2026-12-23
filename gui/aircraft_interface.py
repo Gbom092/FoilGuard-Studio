@@ -1638,7 +1638,8 @@ class AircraftTab(BaseTab):
         ):
             for warning in source:
                 self.tree.insert("", "end", values=("atenção", warning))
-        if result.aircraft is not None:
+        # Ao reabrir o projeto a geometria vem do arquivo do projeto, não da análise salva.
+        if result.aircraft is not None and not getattr(self, "_restoring", False):
             self.aircraft = result.aircraft
             self._refresh_all()
 

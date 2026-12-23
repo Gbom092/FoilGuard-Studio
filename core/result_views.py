@@ -191,12 +191,68 @@ def _aircraft(result: Any) -> Tuple[List[Card], Optional[TopList]]:
     return cards[:4], None
 
 
+def winglet_options(result: Any) -> List[Tuple[str, Any]]:
+    """``(chave, métricas)`` do melhor formato e do melhor de cada tipo/posição."""
+    study = getattr(result, "study", None)
+    best = getattr(study, "best", None)
+    if best is None:
+        return []
+    out = [("best", best)]
+    try:
+        for (family, layout), m in study.best_by_layout().items():
+            if m is not best:
+                out.append((f"{family}|{layout}", m))
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def winglet_design(result: Any, key: str) -> Any:
+    """O formato de uma linha da lista curta do winglet."""
+    for k, m in winglet_options(result):
+        if k == key:
+            return m.design
+    return None
+
+
+def _winglet_name(design: Any, short: bool = False) -> str:
+    """``winglet acima e abaixo, 120 mm`` (o rótulo completo fica na tabela de Detalhes)."""
+    family = {"winglet": "winglet", "endplate": "endplate"}.get(design.family, design.family)
+    layout = {"up": "acima", "down": "abaixo", "both": "acima e abaixo"}.get(design.layout, design.layout)
+    if short:
+        return f"{family} {layout}"
+    return f"{family} {layout}, {1000 * design.height:.0f} mm"
+
+
+def _winglet(result: Any) -> Tuple[List[Card], Optional[TopList]]:
+    study = getattr(result, "study", None)
+    options = winglet_options(result)
+    if study is None or not options:
+        return [], None
+    b, w = study.baseline, study.best
+    cards: List[Card] = [("Melhor", _winglet_name(w.design, short=True))]
+    for label, value in (("ΔCD", 100 * (w.cd / b.cd - 1) if b.cd else float("nan")),
+                         ("ΔCL/CD", 100 * (w.ld / b.ld - 1) if b.ld else float("nan"))):
+        if _ok(value):
+            cards.append((label, f"{value:+.1f} %".replace(".", ",")))
+    if _ok(w.cn_beta):
+        cards.append(("Cnβ", fmt(w.cn_beta)))
+    rows = []
+    for key, m in options:
+        row = m.to_row(b)
+        name = ("★ " if key == "best" else "") + _winglet_name(m.design)
+        rows.append(([name, f"{_f(row.get('dCD_%')):+.1f}", f"{_f(row.get('dCL/CD_%')):+.1f}",
+                      fmt(m.cn_beta)], key))
+    return cards[:4], (["Formato", "ΔCD %", "ΔCL/CD %", "Cnβ"], rows)
+
+
 RECIPES: Dict[str, Callable[[Any], Tuple[List[Card], Optional[TopList]]]] = {
     "selection_tab": _selection,
     "optimization_tab": _optimization,
     "mission_tab": _mission,
     "sensitivity_tab": _sensitivity,
     "aircraft_tab": _aircraft,
+    "winglet_tab": _winglet,
 }
 
 #: Para as abas sem receita: que entradas do ``summary()`` viram cartão.

@@ -70,12 +70,14 @@ def test_relatorio_consolidado(tmp_path):
     body = main.read_text(encoding="utf-8")
     assert "\\listoffigures" in body and "\\input{secoes/02_selecao}" in body
     sel = (tmp_path / "rel" / "secoes" / "02_selecao.tex").read_text(encoding="utf-8")
-    assert "figuras/topsis_ranking.pdf" in sel                 # cópia vetorial preferida
+    assert "figuras/selecao__topsis_ranking.pdf" in sel        # cópia vetorial preferida, prefixada pela seção
     assert "$C_L$ $\\times$ $\\alpha$" in sel
-    assert (tmp_path / "rel" / "figuras" / "topsis_ranking.pdf").is_file()
+    assert (tmp_path / "rel" / "figuras" / "selecao__topsis_ranking.pdf").is_file()
 
 
-def test_coleta_so_o_que_rodou():
-    app = SimpleNamespace(app_config=AppConfig())
+def test_coleta_so_o_que_rodou(tmp_path):
+    cfg = AppConfig()
+    cfg.runtime.outputs_dir = str(tmp_path / "outputs")
+    app = SimpleNamespace(app_config=cfg)
     keys = [s.key for s in collect(app)]
     assert keys == ["metodo"]

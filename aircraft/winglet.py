@@ -300,8 +300,8 @@ class WingletEvaluator:
         # Na busca: VLM linear, sem trimagem (comparação justa e rápida).
         self.settings.nonlinear_lift = False
         self.bank = bank
-        self.viscous_source = ("polares do XFOIL" if bank is not None and self.settings.viscous
-                               else "estimativa de placa plana (sem XFOIL)")
+        self.viscous_source = ("polares 2D dos perfis (XFOIL/NeuralFoil)" if bank is not None and self.settings.viscous
+                               else "estimativa de placa plana (sem polares 2D)")
         self.parasite_cd = float(parasite_cd)
         lateral = cfg.objective in LATERAL_OBJECTIVES
         self.need_lateral = lateral if need_lateral is None else bool(need_lateral)

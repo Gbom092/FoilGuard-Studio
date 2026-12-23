@@ -124,6 +124,13 @@ class FigureGallery(ttk.Frame):
         self.live_frame = ttk.Frame(self)
         self.live_frame.rowconfigure(0, weight=1)
         self.live_frame.columnconfigure(0, weight=1)
+        # A figura fica centrada aqui com o tamanho da figura original reduzido por igual
+        # (como a imagem): muda a resolução, não as polegadas, para as letras não se amontoarem.
+        self.live_host = tk.Frame(self.live_frame, background="white")
+        self.live_host.grid(row=0, column=0, sticky="nsew")
+        self.live_host.bind("<Configure>", lambda _e: self._schedule_fit())
+        self._fit_job = None
+        self._live_inches = (6.4, 4.8)
         self._live_path = None
         self._live_widgets = None
         self._empty_text = empty_text
@@ -208,20 +215,66 @@ class FigureGallery(ttk.Frame):
         except Exception:  # noqa: BLE001 - versão diferente do matplotlib etc.: fica o PNG
             return False
         self._drop_live()
-        canvas = FigureCanvasTkAgg(fig, master=self.live_frame)
-        canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
+        # Figura gravada pelo pyplot volta com uma janela própria (escondida): fecha.
+        try:
+            import matplotlib.pyplot as plt
+
+            plt.close(fig)
+        except Exception:  # noqa: BLE001
+            pass
+        self._live_inches = tuple(float(v) for v in fig.get_size_inches())
+        canvas = FigureCanvasTkAgg(fig, master=self.live_host)
+        widget = canvas.get_tk_widget()
+        widget.configure(highlightthickness=0, borderwidth=0)
+        # No Windows com escala de tela o matplotlib troca a resolução ao mostrar: reencaixa.
+        widget.bind("<Configure>", lambda _e: self._check_fit(), add="+")
         toolbar = NavigationToolbar2Tk(canvas, self.live_frame, pack_toolbar=False)
         toolbar.update()
         toolbar.grid(row=1, column=0, sticky="ew")
-        canvas.draw_idle()
         self._live_path = lp
         self._live_widgets = (canvas, toolbar, fig)
+        self.after_idle(self._fit_live)
         return True
+
+    def _schedule_fit(self) -> None:
+        if self._fit_job is not None:
+            try:
+                self.after_cancel(self._fit_job)
+            except tk.TclError:
+                pass
+        self._fit_job = self.after(80, self._fit_live)
+
+    def _check_fit(self) -> None:
+        if self._live_widgets is None:
+            return
+        w, h = self._live_widgets[2].get_size_inches()
+        ow, oh = self._live_inches
+        if abs(w - ow) > 0.02 * ow or abs(h - oh) > 0.02 * oh:
+            self._schedule_fit()
+
+    def _fit_live(self) -> None:
+        """Encaixa a figura viva no espaço mantendo o desenho igual ao do PNG."""
+        self._fit_job = None
+        if self._live_widgets is None:
+            return
+        canvas, _toolbar, fig = self._live_widgets
+        W, H = self.live_host.winfo_width(), self.live_host.winfo_height()
+        if W < 20 or H < 20:
+            return
+        ow, oh = self._live_inches
+        dpi = max(8.0, min(W / ow, H / oh))
+        w, h = max(1, int(ow * dpi)), max(1, int(oh * dpi))
+        fig.set_dpi(dpi)
+        widget = canvas.get_tk_widget()
+        widget.place(relx=0.5, rely=0.5, anchor="center", width=w, height=h)
+        # O redimensionamento do Tk calcula polegadas = pixels / dpi: confere e redesenha.
+        fig.set_size_inches(ow, oh, forward=False)
+        canvas.draw_idle()
 
     def _drop_live(self) -> None:
         if self._live_widgets is not None:
             canvas, toolbar, fig = self._live_widgets
-            for w in (canvas.get_tk_widget(), toolbar):
+            for w in (canvas.get_tk_widget(), toolbar):  # noqa: B007
                 try:
                     w.destroy()
                 except tk.TclError:

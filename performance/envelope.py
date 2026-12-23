@@ -403,7 +403,10 @@ def figures(perf: FlightPerformance, out_dir) -> List[Tuple[object, str]]:
         a2.axvline(0, color="#999999", lw=0.8)
         a2.set_xlabel("razão de subida máxima [m/s]")
         a2.set_ylabel("altitude [m]")
-        a2.set_title(f"Teto: serviço {perf.ceiling_service:.0f} m, absoluto {perf.ceiling_absolute:.0f} m",
+        top = max(h)
+        names = [f"{k} {v:.0f} m" if math.isfinite(v) else f"{k} acima de {top:.0f} m" for k, v in
+                 (("serviço", perf.ceiling_service), ("absoluto", perf.ceiling_absolute))]
+        a2.set_title("Teto: " + ", ".join(names),
                      fontsize=9)
     tv = [t for t in perf.turn if math.isfinite(t.radius)]
     if tv:

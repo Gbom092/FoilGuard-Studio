@@ -83,6 +83,30 @@ def _flight_next(self, result) -> Actions:
             ("Estabilidade dinâmica", lambda: app.goto("dynamics_page"))]
 
 
+# -- Winglet / endplate ----------------------------------------------------- #
+def _winglet_apply(self, key: str) -> None:
+    from core.result_views import winglet_design
+
+    design = winglet_design(self.last_result, key)
+    cfg = getattr(self.app.app_config.performance, "winglet", None)
+    ns.apply_winglet(self.app, design, getattr(cfg, "n_span", 6),
+                     self.folder_var.get() or self.app.aircraft_tab.folder_var.get() or None)
+
+
+def _winglet_rows(self) -> Actions:
+    return [("Aplicar à geometria", lambda key: _winglet_apply(self, key))]
+
+
+def _winglet_next(self, result) -> Actions:
+    out: Actions = []
+    if getattr(getattr(result, "study", None), "best", None) is not None:
+        out.append(("Aplicar o melhor à geometria", lambda: _winglet_apply(self, "best")))
+    if ns.current_winglet(self.app):
+        out.append(("Tirar o winglet da geometria", lambda: ns.remove_winglet(self.app)))
+    out.append(("Rodar Polar e estabilidade", lambda: ns.run_tab(self.app, "aircraft_tab")))
+    return out
+
+
 def _extra_next(target: str, label: str):
     def fn(self, result) -> Actions:
         return [(label, lambda: self.app.goto(target))]
@@ -112,5 +136,12 @@ def install() -> None:
         DragPolarTab.next_actions = _extra_next("aircraft_tab", "Ir para Polar e estabilidade")
         HingeTab.next_actions = _extra_next("control_page", "Autoridade de controle")
         SlipstreamTab.next_actions = _extra_next("stall_tab", "Ver o estol")
+    except ImportError:
+        pass
+    try:
+        from gui.aircraft3d_tabs import WingletTab
+
+        WingletTab.row_actions = _winglet_rows
+        WingletTab.next_actions = _winglet_next
     except ImportError:
         pass

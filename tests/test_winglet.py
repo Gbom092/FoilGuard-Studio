@@ -216,3 +216,51 @@ def test_pipeline(tmp_path, profiles_folder, config):
     assert result.comparison["base"]["sweep"].derivatives.cn_beta != result.comparison["best"]["sweep"].derivatives.cn_beta
     back = Aircraft.load(result.outputs["aircraft"][0])
     assert any(s.tilt != 0 or s.name == UPPER_NAME for s in back.surfaces)
+
+
+def test_apply_best_to_current_geometry_and_analyse(tmp_path, profiles_folder, config):
+    """O formato escolhido vai para a geometria atual (não a da análise) e a análise completa roda com ele."""
+    from aircraft.winglet import WINGLET_NAMES, attach_winglets
+    from core.result_views import view, winglet_design, winglet_options
+    from pipelines.aircraft import run_aircraft
+    from pipelines.context import build_context
+    from pipelines.winglet import run_winglet
+
+    w = config.performance.winglet
+    w.samples, w.refine_iterations, w.refine_top = 10, 2, 1
+    a3 = config.performance.analysis3d
+    a3.alpha_max, a3.alpha_step, a3.n_reynolds = 8.0, 4.0, 1
+    plane = example_aircraft(airfoil="NACA4412", tip_airfoil="NACA2412")
+    for s in plane.surfaces:
+        if s.kind != "wing":
+            for sec in s.sections:
+                sec.airfoil = "NACA2412"
+    result = run_winglet(build_context(config, root=tmp_path), plane, profiles_folder, generate_report=False)
+    keys = [k for k, _m in winglet_options(result)]
+    assert keys[0] == "best"
+    cards, top = view("winglet_tab", result)
+    assert cards and top and top[1][0][1] == "best"
+
+    # Geometria editada depois da análise: o winglet entra nela, sem desfazer a edição.
+    edited = plane.copy() if hasattr(plane, "copy") else __import__("copy").deepcopy(plane)
+    edited.cg_x = plane.cg_x + 0.01
+    design = winglet_design(result, "best")
+    with_w = attach_winglets(edited, design, w.n_span)
+    assert with_w.cg_x == pytest.approx(edited.cg_x)
+    assert sum(s.name in WINGLET_NAMES for s in with_w.surfaces) >= 1
+    again = attach_winglets(with_w, design, w.n_span)       # aplicar de novo substitui, não duplica
+    assert sum(s.name in WINGLET_NAMES for s in again.surfaces) == sum(s.name in WINGLET_NAMES
+                                                                      for s in with_w.surfaces)
+
+    # O perfil do winglet (NACA0009) não está na pasta: é gerado, sem falha de perfil.
+    out = run_aircraft(build_context(config, root=tmp_path), aircraft=with_w, profiles_folder=profiles_folder,
+                       compute_payload=False, generate_plots=False, generate_report=False)
+    assert out.polar is not None
+    assert not [f for f in out.failures if f[0] == design.airfoil]
+
+    # Salva e abre como projeto: o winglet continua lá.
+    path = tmp_path / "com_winglet.yaml"
+    with_w.save(path)
+    back = Aircraft.load(path)
+    assert [s.name for s in back.surfaces if s.name in WINGLET_NAMES] == \
+        [s.name for s in with_w.surfaces if s.name in WINGLET_NAMES]

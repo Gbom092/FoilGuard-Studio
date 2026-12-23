@@ -115,6 +115,9 @@ class PanelMesh:
     control_hinge_points: List[np.ndarray] = field(default_factory=list)
     #: Área da superfície móvel em cada faixa coberta (faixa -> m²), por comando.
     control_strip_area: List[Dict[int, float]] = field(default_factory=list)
+    #: Cantos de cada painel ``(n, 4, 3)`` (BA-in, BA-out, BF-out, BF-in), para
+    #: desenho e exportação.
+    corners: Optional[np.ndarray] = None
 
     @property
     def n_panels(self) -> int:
@@ -156,6 +159,25 @@ class PanelMesh:
         return self.control_hinges[index]
 
 
+def hinge_share(hinge: float, j: int, n: int) -> float:
+    r"""Fração da deflexão que o ponto de controle do painel ``j`` sente.
+
+    No vortex lattice de Lan o ponto de controle fica na borda de trás do
+    painel, em :math:`\theta = (j+1)\pi/N`, e representa a célula de largura
+    :math:`\pi/N` centrada nele (meia célula no bordo de fuga). A inclinação de
+    um flape é um degrau na dobradiça; ligar ou desligar o painel inteiro
+    deixa a corda móvel efetiva presa à malha e a eficácia do comando 15 a
+    35 % baixa com poucos painéis. Com a fração da célula atrás da dobradiça a
+    resposta fica contínua na posição dela e converge para a do perfil fino,
+    :math:`\tau = 1 - (\theta_h - \sin\theta_h)/\pi`.
+    """
+    step = math.pi / n
+    theta_h = math.acos(max(-1.0, min(1.0, 1.0 - 2.0 * hinge)))
+    centre = (j + 1) * step
+    lo, hi = centre - 0.5 * step, min(centre + 0.5 * step, math.pi)
+    return float(max(0.0, min(1.0, (hi - max(lo, theta_h)) / (hi - lo))))
+
+
 def build_mesh(
     aircraft: Aircraft,
     zero_lift_angles: Optional[Mapping[str, float]] = None,
@@ -182,6 +204,7 @@ def build_mesh(
     control: List[np.ndarray] = []
     trail_a: List[np.ndarray] = []
     trail_b: List[np.ndarray] = []
+    corners: List[tuple] = []
     normal: List[np.ndarray] = []
     area: List[float] = []
     chord: List[float] = []
@@ -308,9 +331,16 @@ def build_mesh(
 
                 for j in range(n_chord):
                     f0, f1 = chord_fractions[j], chord_fractions[j + 1]
-                    # Vórtice ligado a 1/4 do painel; controle a 3/4.
-                    f_vortex = f0 + 0.25 * (f1 - f0)
-                    f_control = f0 + 0.75 * (f1 - f0)
+                    # Vortex lattice quase contínuo de Lan (1974): com as
+                    # bordas dos painéis em cosseno (θ = jπ/N), o vórtice vai
+                    # no meio do painel em θ e o ponto de controle na borda de
+                    # trás. A regra 1/4–3/4 com espaçamento em cosseno faz o
+                    # CL crescer ~3 % de 4 a 48 painéis na corda; assim ele já
+                    # é exato na placa plana 2D com qualquer N.
+                    th0 = j * math.pi / n_chord
+                    th1 = (j + 1) * math.pi / n_chord
+                    f_vortex = 0.5 * (1.0 - math.cos(0.5 * (th0 + th1)))
+                    f_control = f1
 
                     p_in = _point(surface, y_in, c_in, off_in, f_vortex, mirror)
                     p_out = _point(surface, y_out, c_out, off_out, f_vortex, mirror)
@@ -336,6 +366,12 @@ def build_mesh(
                     trail_a.append(t_in)
                     trail_b.append(t_out)
                     control.append(p_ctrl)
+                    corners.append((
+                        _point(surface, y_in, c_in, off_in, f0, mirror),
+                        _point(surface, y_out, c_out, off_out, f0, mirror),
+                        _point(surface, y_out, c_out, off_out, f1, mirror),
+                        _point(surface, y_in, c_in, off_in, f1, mirror),
+                    ))
                     normal.append(
                         _panel_normal(surface, total_twist, dihedral, mirror)
                     )
@@ -344,10 +380,8 @@ def build_mesh(
                     strip_of_panel.append(strip_counter)
                     surface_of_panel.append(surface_index)
 
-                    # O painel obedece ao comando se o **ponto de controle**
-                    # dele está atrás da dobradiça. Usar o ponto de controle,
-                    # e não a borda do painel, é o que mantém a transição
-                    # estável quando a malha refina.
+                    # Cada ponto de controle recebe a fração da deflexão que
+                    # corresponde à parte da célula dele atrás da dobradiça.
                     for name in control_names:
                         # ``item``, e não ``control``: ``control`` é a lista de
                         # pontos de controle dos painéis, e sombreá-la aqui
@@ -355,12 +389,10 @@ def build_mesh(
                         item = next(
                             (c for c in active if c.name.strip() == name), None
                         )
-                        behind = (
-                            item is not None
-                            and f_control >= item.hinge_chord - 1e-9
-                        )
+                        share = hinge_share(item.hinge_chord, j, n_chord) if item is not None else 0.0
+                        behind = share > 1e-9
                         panel_signs[name].append(
-                            signs[item.name] if behind else 0.0
+                            signs[item.name] * share if behind else 0.0
                         )
                         panel_hinges[name].append(
                             hinge_axes[item.name] if behind else np.zeros(3)
@@ -411,6 +443,7 @@ def build_mesh(
             np.asarray(panel_hinge_points[name], float).reshape(-1, 3) for name in control_names
         ],
         control_strip_area=[dict(strip_flap_area[name]) for name in control_names],
+        corners=np.asarray(corners, float).reshape(-1, 4, 3),
     )
 
 

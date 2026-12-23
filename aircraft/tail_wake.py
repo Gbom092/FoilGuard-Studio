@@ -180,7 +180,7 @@ def wing_downwash(solver: VLMSolver, gamma: np.ndarray, alpha_deg: float,
     """
     mesh = solver.mesh
     spacing = np.median(np.linalg.norm(mesh.vortex_b[wing_mask] - mesh.vortex_a[wing_mask], axis=1))
-    core = max(solver.core_radius, 0.5 * float(spacing))
+    core = max(float(np.max(solver.core_radius)), 0.5 * float(spacing))
     a = math.radians(alpha_deg)
     wake = np.array([math.cos(a), 0.0, math.sin(a)])
     w = np.where(wing_mask)[0]

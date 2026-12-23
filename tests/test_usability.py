@@ -26,9 +26,9 @@ def test_presets_de_qualidade_ida_e_volta():
 
 
 def test_assistente_monta_projeto():
-    c = apply_wizard(AppConfig(), WizardAnswers(name="DV27", mission="carga_maxima", re_min=4e5, re_max=2e5,
+    c = apply_wizard(AppConfig(), WizardAnswers(name="projeto_b", mission="carga_maxima", re_min=4e5, re_max=2e5,
                                                 runway_m=45, quality="Rápido"))
-    assert c.project.name == "DV27"
+    assert c.project.name == "projeto_b"
     assert 2e5 < c.xfoil.reynolds < 4e5          # média geométrica, faixa invertida aceita
     assert c.topsis.flight_phases.enabled
     assert [p.reynolds for p in c.topsis.flight_phases.phases][0] == 2e5

@@ -424,7 +424,16 @@ class OpenFoamTab(ttk.Frame):
             urans_time_scheme=self._key(self.URANS_SCHEMES, self.urans_scheme.get(), "backward"),
             urans_auto_stop=bool(self.urans_auto.get()),
             **self._relax_values(),
+            **self._strategy(),
             **URANS_PRESETS[self._key(self.URANS_PRESETS_LABELS, self.urans_preset.get(), "preciso")])
+
+    def _strategy(self) -> dict:
+        """Encadeamento, arranque suave, passo adaptativo e histerese (da configuração)."""
+        fl = self.app.app_config.flow
+        return dict(continuation=bool(fl.openfoam_continuation), start_alpha=float(fl.openfoam_start_alpha),
+                    ramp_iterations=int(fl.openfoam_ramp_iterations), ramp_relax=tuple(fl.openfoam_ramp_relax),
+                    oscillation_abort=bool(fl.openfoam_oscillation_abort), adaptive=bool(fl.openfoam_adaptive),
+                    hysteresis=bool(fl.openfoam_hysteresis))
 
     def _relax_preset_chosen(self) -> None:
         key = self._key(self.RELAX_LABELS, self.relax_preset.get(), "padrão")
@@ -585,9 +594,22 @@ class OpenFoamTab(ttk.Frame):
         canvas = tk.Canvas(holder, highlightthickness=0, height=170)
         sb = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
         self.prog_rows_frame = ttk.Frame(canvas)
+        self.prog_rows_frame.columnconfigure(2, weight=1)
         self.prog_rows_frame.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.create_window((0, 0), window=self.prog_rows_frame, anchor="nw")
+        win = canvas.create_window((0, 0), window=self.prog_rows_frame, anchor="nw")
         canvas.configure(yscrollcommand=sb.set)
+        # As linhas acompanham a largura do painel e o texto de cada ângulo quebra
+        # dentro dela, em vez de passar da borda.
+        self._prog_canvas = canvas
+
+        def fit(event=None) -> None:
+            width = canvas.winfo_width() if event is None else event.width
+            if width < 50:
+                return
+            canvas.itemconfigure(win, width=width)
+            self._wrap_progress_info(width)
+
+        canvas.bind("<Configure>", fit)
         canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
         self._prog_rows: Dict[float, Dict[str, Any]] = {}
@@ -776,17 +798,41 @@ class OpenFoamTab(ttk.Frame):
             a = float(a)
             ttk.Label(self.prog_rows_frame, text=labels[i] if labels else f"α {a:+5.1f}°",
                       font=("Consolas", 9)).grid(
-                row=i, column=0, sticky="w", padx=(4, 6))
+                row=2 * i, column=0, sticky="w", padx=(4, 6), pady=(3, 0))
             bar = ttk.Progressbar(self.prog_rows_frame, length=180, maximum=max(int(max_it), 1))
-            bar.grid(row=i, column=1, padx=4, pady=1)
-            state = tk.Label(self.prog_rows_frame, text="na fila", width=17, anchor="w",
+            bar.grid(row=2 * i, column=1, padx=4, pady=(3, 0))
+            state = tk.Label(self.prog_rows_frame, text="na fila", anchor="w",
                              font=("", 8, "bold"), fg=self._STATE_COLORS["na fila"])
-            state.grid(row=i, column=2, sticky="w")
-            info = tk.Label(self.prog_rows_frame, text="", anchor="w", font=("Consolas", 8))
-            info.grid(row=i, column=3, sticky="w", padx=4)
+            state.grid(row=2 * i, column=2, sticky="w", pady=(3, 0))
+            # Detalhes na linha de baixo, na largura toda: quebram em vez de passar da borda.
+            info = tk.Label(self.prog_rows_frame, text="", anchor="w", justify="left", font=("Consolas", 8))
+            info.grid(row=2 * i + 1, column=1, columnspan=2, sticky="ew", padx=4)
             self._prog_rows[a] = {"bar": bar, "state": state, "info": info, "final": False}
         self._bottom.select(0)
         self._update_summary()
+        self.after_idle(lambda: self._wrap_progress_info(self._prog_canvas.winfo_width()))
+
+    def _wrap_progress_info(self, width: int) -> None:
+        """Quebra o texto de cada ângulo no espaço que sobra à direita do estado."""
+        rows = list(self._prog_rows.values())
+        if not rows:
+            return
+        if int(width) < 50:
+            # Painel ainda não desenhado (aba escondida): tenta de novo daqui a pouco.
+            self.after(250, lambda: self._wrap_progress_info(self._prog_canvas.winfo_width()))
+            return
+        try:
+            self.prog_rows_frame.update_idletasks()
+            x0 = self.prog_rows_frame.grid_bbox(1, 0)[0]
+        except (tk.TclError, IndexError, TypeError):
+            return
+        wrap = max(int(width) - int(x0) - 12, 120)
+        for r in rows:
+            try:
+                if int(str(r["info"].cget("wraplength")) or 0) != wrap:
+                    r["info"].configure(wraplength=wrap)
+            except tk.TclError:
+                pass
 
     @staticmethod
     def _fmt_time(sec) -> str:

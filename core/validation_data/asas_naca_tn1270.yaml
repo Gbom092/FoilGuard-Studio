@@ -1,0 +1,22 @@
+# Asas 3D ensaiadas no túnel de 19 pés da NACA em Langley: valores EXPERIMENTAIS
+# com bordo de ataque liso, das Tabelas I (geometria) e II (resultados).
+# Campo vazio: valor ilegível na cópia digitalizada; não é comparado.
+fonte: "Neely, Bollech, Westrick e Graham, NACA TN 1270, 1947 (Tabelas I e II, bordo de ataque liso)"
+link: https://ntrs.nasa.gov/citations/19930081871
+envergadura_m: 4.572
+perfil_ponta: {m: 4, p: 4, t: 12.0}
+asas:
+  - {nome: 2.5-8-44.16, AR: 8.04, afilamento: 2.5, area_ft2: 27.994, t_raiz: 16.0, washout: 4.5, reynolds: 4.32e6,
+     cla: 0.0820, clmax: 1.54, alpha0: -2.9, cdmin: 0.0090, ldmax: 27.8}
+  - {nome: 2.5-10-44.20, AR: 10.05, afilamento: 2.5, area_ft2: 22.393, t_raiz: 20.0, washout: 3.5, reynolds: 3.49e6,
+     cla: 0.0860, clmax: 1.43, alpha0: -3.2, cdmin: null, ldmax: 31.6}
+  - {nome: 2.5-12-44.24, AR: 12.06, afilamento: 2.5, area_ft2: 18.661, t_raiz: 24.0, washout: 3.0, reynolds: 2.87e6,
+     cla: 0.0870, clmax: 1.27, alpha0: -3.2, cdmin: 0.0091, ldmax: 33.4}
+  - {nome: 2.5-8-44.24, AR: 8.04, afilamento: 2.5, area_ft2: 27.994, t_raiz: 24.0, washout: 2.4, reynolds: 4.32e6,
+     cla: 0.0795, clmax: 1.37, alpha0: -3.4, cdmin: 0.0081, ldmax: 26.1}
+  - {nome: 3.5-8-44.14.7, AR: 8.03, afilamento: 3.5, area_ft2: 28.021, t_raiz: 14.7, washout: 3.0, reynolds: 4.00e6,
+     cla: 0.0812, clmax: 1.54, alpha0: -3.5, cdmin: 0.0074, ldmax: 29.5}
+  - {nome: 3.5-10-44.18.4, AR: 10.04, afilamento: 3.5, area_ft2: 22.418, t_raiz: 18.4, washout: 3.0, reynolds: 4.00e6,
+     cla: 0.0852, clmax: 1.45, alpha0: -3.5, cdmin: 0.0082, ldmax: 31.1}
+  - {nome: 3.5-12-44.22.1, AR: 12.06, afilamento: 3.5, area_ft2: 18.656, t_raiz: 22.1, washout: 3.0, reynolds: 4.00e6,
+     cla: 0.0870, clmax: 1.33, alpha0: -3.2, cdmin: 0.0088, ldmax: 33.0}

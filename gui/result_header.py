@@ -160,10 +160,20 @@ class ResultHeader(ttk.Frame):
         cols = [f"c{k}" for k in range(len(columns))]
         tree = ttk.Treeview(self.list_frame, columns=cols, show="headings", height=min(len(rows), 5),
                             selectmode="browse")
+        # A coluna do nome (a primeira que não é "#") ganha a largura do texto; os números ficam estreitos.
+        name_col = next((k for k, t in enumerate(columns) if t != "#"), 0)
+        longest = max((len(str(v[name_col])) for v, _key in rows if len(v) > name_col), default=10)
         for k, (cid, title) in enumerate(zip(cols, columns)):
             tree.heading(cid, text=title)
             narrow = title in ("#",)
-            tree.column(cid, width=36 if narrow else 90, stretch=not narrow, anchor="w" if k <= 1 else "e")
+            if narrow:
+                width = 36
+            elif k == name_col:
+                width = max(90, min(7 * longest + 12, 280))
+            else:
+                width = 72
+            tree.column(cid, width=width, minwidth=30, stretch=k == name_col,
+                        anchor="w" if k <= name_col else "e")
         for values, key in rows:
             iid = tree.insert("", "end", values=values)
             self._row_keys[iid] = key

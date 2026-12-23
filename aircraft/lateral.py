@@ -46,6 +46,10 @@ inclinação. Como o solver é linear no ângulo, a diferença centrada é exata
 dentro do modelo — o passo só precisa ser pequeno o bastante para não sair da
 faixa em que a geometria da esteira fixa faz sentido.
 
+A fuselagem, se a aeronave tem uma, entra no momento de guinada pela mesma
+fórmula de Munk usada na arfagem: um corpo alongado desestabiliza nos dois
+eixos, e sem ela a deriva parece maior do que é.
+
 Limitações honestas: o VLM é potencial, então nada aqui inclui o arrasto da
 deriva estolada, o efeito da hélice, nem o bloqueio da fuselagem sobre a
 deriva. Para uma asa voadora com *endplates* — sem fuselagem longa e sem
@@ -397,6 +401,8 @@ class LateralAnalyzer:
             cg=(aircraft.cg_x, 0.0, aircraft.cg_z),
             ground_height=ground_height,
         )
+        #: Parcela instável da fuselagem em Cn_beta [1/rad] (positiva).
+        self.body_cn = body_yaw_slope(aircraft)
 
     # ------------------------------------------------------------------ #
     def evaluate(self, alpha_deg: float) -> LateralDerivatives:
@@ -417,7 +423,7 @@ class LateralAnalyzer:
         # No fim, os sinais são os que qualquer relatório de projeto espera:
         # ``Cn_beta > 0`` e ``Cl_beta < 0`` são estáveis, ``Cy_beta < 0``.
         cy_beta = -(plus.cy - minus.cy) / denominator
-        cn_beta = (plus.cn - minus.cn) / denominator
+        cn_beta = (plus.cn - minus.cn) / denominator - self.body_cn
         cl_beta = (plus.croll - minus.croll) / denominator
 
         cy_p, cl_p, cn_p = self._rate_derivatives(alpha_deg, axis=0)
@@ -470,7 +476,7 @@ class LateralAnalyzer:
             # regra das derivadas.
             solution = self.solver.solve(alpha_deg, float(beta))
             cy.append(-solution.cy)
-            cn.append(solution.cn)
+            cn.append(solution.cn - self._body_cn_at(float(beta)))
             croll.append(solution.croll)
 
         cn_array = np.asarray(cn, float)
@@ -519,6 +525,7 @@ class LateralAnalyzer:
         beta = math.degrees(math.atan2(abs(crosswind_ms), speed_ms))
         solution = self.solver.solve(alpha_deg, beta)
 
+        cn = float(solution.cn) - self._body_cn_at(beta)
         total_speed = math.hypot(speed_ms, crosswind_ms)
         pressure = 0.5 * density * total_speed**2
         area = self.aircraft.reference_area
@@ -530,15 +537,19 @@ class LateralAnalyzer:
             speed_ms=float(speed_ms),
             beta_deg=float(beta),
             cy=float(cy),
-            cn=float(solution.cn),
+            cn=cn,
             croll=float(solution.croll),
             side_force_n=float(cy * pressure * area),
-            yaw_moment_nm=float(solution.cn * pressure * area * span),
+            yaw_moment_nm=float(cn * pressure * area * span),
             roll_moment_nm=float(solution.croll * pressure * area * span),
             within_linear=bool(beta <= linear_limit_deg + 1e-9),
         )
 
     # ------------------------------------------------------------------ #
+    def _body_cn_at(self, beta_deg: float) -> float:
+        """Momento de Munk da fuselagem: ∝ sen β · cos β."""
+        return self.body_cn * 0.5 * math.sin(2.0 * math.radians(beta_deg))
+
     def _rate_derivatives(
         self, alpha_deg: float, axis: int
     ) -> Tuple[float, float, float]:
@@ -598,7 +609,17 @@ class LateralAnalyzer:
                     cn_beta=yaw / (0.5 * area * span) / denominator,
                 )
             )
+        if self.body_cn > 0:
+            shares.append(SurfaceShare("fuselagem", 0.0, -self.body_cn, 0.0))
         return shares
+
+
+def body_yaw_slope(aircraft: Aircraft) -> float:
+    """Parcela da fuselagem em Cn_beta [1/rad], positiva = desestabiliza."""
+    fus = aircraft.fuselage
+    if fus is None:
+        return 0.0
+    return float(fus.pitching_moment_slope(aircraft.reference_area, aircraft.reference_span))
 
 
 def _linear_limit(
