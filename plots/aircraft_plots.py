@@ -497,13 +497,15 @@ def plot_control_trim(
         ),
         0.0,
     )
+    up = next((d.limit(-1.0) for d in assessment.derivatives if d.name == assessment.pitch_control), limit)
 
     figure, axis = plt.subplots(figsize=(8.0, 4.6))
     if limit > 0:
-        axis.axhspan(-limit, limit, color="#4C9F70", alpha=0.10,
-                     label=f"curso disponível (±{limit:.0f}°)")
+        axis.axhspan(-up, limit, color="#4C9F70", alpha=0.10,
+                     label=(f"curso disponível (±{limit:.0f}°)" if up == limit else
+                            f"curso disponível (−{up:.0f}° a +{limit:.0f}°)"))
         axis.axhline(+limit, color="#4C9F70", lw=1.0, linestyle="--")
-        axis.axhline(-limit, color="#4C9F70", lw=1.0, linestyle="--")
+        axis.axhline(-up, color="#4C9F70", lw=1.0, linestyle="--")
 
     axis.plot(alphas, deflections, color=color(0), lw=1.9,
               label=f"'{assessment.pitch_control}' para equilibrar")

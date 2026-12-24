@@ -29,7 +29,7 @@ AIRCRAFT_PAGES = {
     "geometry_page", "view3d_tab", "aircraft_tab", "drag_tab", "stall_tab", "slipstream_tab", "winglet_tab",
     "vlm_conv_tab", "xflr_tab", "panel3d_tab", "static_page", "crosswind_page", "tail_wake_tab", "dynamics_page",
     "robust_tab", "control_page", "hinge_tab", "flight_tab", "sim6dof_tab", "wb_page", "vn_page",
-    "control_sizing_tab", "flight_show_tab", "stall_fix_tab",
+    "control_sizing_tab", "flight_show_tab", "stall_fix_tab", "flight_log_tab",
     "structure_page", "aeroelastic_tab", "pareto_tab", "takeoff_page", "cfd3d_tab", "home_page",
 }
 #: Páginas cujo resultado depende de enxergar o estol da aeronave.

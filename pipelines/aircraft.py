@@ -106,6 +106,8 @@ class AircraftPipelineResult:
     reynolds: List[float] = field(default_factory=list)
     failures: List[Tuple[str, str]] = field(default_factory=list)
     outputs: Dict[str, List[Path]] = field(default_factory=dict)
+    #: Correção de CLmax com que as polares foram montadas (:mod:`aircraft.clmax_correction`).
+    clmax_key: Tuple = ("",)
 
 
 class _Skipped(Exception):
@@ -254,11 +256,18 @@ def run_aircraft(
     if reporter.cancelled():
         raise PipelineCancelled("análise cancelada pelo usuário")
     outcome.polar = polar
+    from aircraft.clmax_correction import describe, key_of
+
+    outcome.clmax_key = key_of(config)
+    polar.clmax_info = describe(config.analysis, polar.cl_max,
+                                [airfoils[s.airfoil] for s in plane.wing.sections if s.airfoil in airfoils])
 
     reporter.message(
         f"CLmax utilizável {polar.cl_max:.3f} a {polar.stall_alpha:.1f}°; "
         f"margem estática {polar.static_margin:.3f}."
     )
+    for name, value in polar.clmax_info.items():
+        reporter.message(f"{name}: {value}.")
     for warning in polar.warnings:
         reporter.message(f"Atenção: {warning}")
 
@@ -326,34 +335,8 @@ def run_aircraft(
             logger.error("[ERROR] esteira × profundor não calculada: %s", error)
 
     # ------------------------------------------------------------------ #
-    if compute_payload and performance.aircraft.ground_effect:
-        reporter.stage("Resolvendo a aeronave em várias alturas do solo")
-        outcome.ground_set = build_ground_set(
-            plane, bank, settings, performance.aircraft.wing_height_m,
-            parasite_cd=parasite, free_air_polar=polar,
-            progress=reporter.progress, cancelled=reporter.cancelled,
-        )
-        if reporter.cancelled():
-            raise PipelineCancelled("análise cancelada pelo usuário")
-        outcome.ground_polar = outcome.ground_set.at_ground()
-        reporter.message(
-            f"CLmax de {outcome.ground_polar.cl_max:.3f} junto ao solo contra "
-            f"{polar.cl_max:.3f} em ar livre."
-        )
-
     if compute_payload:
-        reporter.stage("Calculando carga útil com a polar 3D")
-        try:
-            outcome.payload = _payload_from_polar(
-                context, plane, polar, outcome.ground_set
-            )
-            reporter.message(
-                f"Carga útil máxima: {outcome.payload.payload_kg:.2f} kg "
-                f"(limitado por {outcome.payload.limiting})."
-            )
-        except (ValueError, GeometryError) as error:
-            outcome.failures.append(("carga útil", str(error)))
-            logger.error("[ERROR] carga útil não calculada: %s", error)
+        complete_payload(context, outcome, settings, parasite)
 
     # ------------------------------------------------------------------ #
     if performance.mission.crosswind_ms > 0 and lateral_analyzer is not None and settings.crosswind_check:
@@ -670,6 +653,50 @@ def _resolve_airfoils(
 def _key(name: str) -> str:
     """Chave de comparação tolerante para nomes de perfil."""
     return "".join(ch for ch in name.lower() if ch.isalnum())
+
+
+def complete_payload(context: RunContext, outcome: AircraftPipelineResult,
+                     settings: Optional[Analysis3DConfig] = None, parasite: Optional[float] = None) -> None:
+    """Efeito solo e carga útil de uma análise que já tem a polar.
+
+    É a parte mais demorada da análise completa (três alturas do solo). As
+    páginas que só usam a polar livre não a rodam; quando outra precisar da
+    carga, ela é acrescentada aqui ao mesmo resultado.
+    """
+    from aircraft.drag_buildup import parasite_for_analysis
+    from aircraft.slipstream import attach_to_settings
+
+    performance, reporter = context.config.performance, context.reporter
+    plane, polar = outcome.aircraft, outcome.polar
+    if settings is None:
+        settings = copy.deepcopy(performance.analysis3d)
+        attach_to_settings(settings, performance, aircraft=plane)
+    if parasite is None:
+        parasite = parasite_for_analysis(plane, performance)
+    if performance.aircraft.ground_effect:
+        reporter.stage("Resolvendo a aeronave em várias alturas do solo")
+        outcome.ground_set = build_ground_set(
+            plane, outcome.bank, settings, performance.aircraft.wing_height_m,
+            parasite_cd=parasite, free_air_polar=polar,
+            progress=reporter.progress, cancelled=reporter.cancelled,
+        )
+        if reporter.cancelled():
+            raise PipelineCancelled("análise cancelada pelo usuário")
+        outcome.ground_polar = outcome.ground_set.at_ground()
+        reporter.message(
+            f"CLmax de {outcome.ground_polar.cl_max:.3f} junto ao solo contra "
+            f"{polar.cl_max:.3f} em ar livre."
+        )
+    reporter.stage("Calculando carga útil com a polar 3D")
+    try:
+        outcome.payload = _payload_from_polar(context, plane, polar, outcome.ground_set)
+        reporter.message(
+            f"Carga útil máxima: {outcome.payload.payload_kg:.2f} kg "
+            f"(limitado por {outcome.payload.limiting})."
+        )
+    except (ValueError, GeometryError) as error:
+        outcome.failures.append(("carga útil", str(error)))
+        logger.error("[ERROR] carga útil não calculada: %s", error)
 
 
 def _payload_from_polar(

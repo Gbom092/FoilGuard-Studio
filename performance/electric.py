@@ -454,12 +454,15 @@ class ElectricPropulsion:
         )
 
     # ------------------------------------------------------------------ #
+    #: Tração real / prevista, medida em voo.
+    flight_factor: float = 1.0
+
     def thrust(self, speed, soc_percent: float = 100.0):
         """Tração disponível [N]; aceita escalar ou vetor de velocidades."""
         values = np.atleast_1d(np.asarray(speed, dtype=float))
         result = np.array(
             [self.operate(float(v), soc_percent).thrust_n for v in values]
-        )
+        ) * self.flight_factor
         return result if np.ndim(speed) else float(result[0])
 
     def describe(self) -> dict:

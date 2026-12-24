@@ -136,6 +136,21 @@ class HomePage(_NoRun, QWidget):
 
         self.subtitle = hint("")
         self.body.addWidget(self.subtitle)
+        self.verdict_card = Card("Situação do projeto")
+        self.verdict_head = QLabel("")
+        self.verdict_card.add(self.verdict_head)
+        self.verdict_host = QWidget()
+        self.verdict_grid = QGridLayout(self.verdict_host)
+        self.verdict_grid.setContentsMargins(0, 0, 0, 0)
+        self.verdict_grid.setVerticalSpacing(4)
+        self.verdict_grid.setHorizontalSpacing(12)
+        self.verdict_grid.setColumnStretch(2, 1)
+        self.verdict_card.add(self.verdict_host)
+        self.verdict_card.add(hint("Lê os resultados já calculados, sem rodar nada. Se a geometria mudou depois, o item "
+                                   "pede para rodar de novo."))
+        self.body.addWidget(self.verdict_card)
+        self.verdicts: list = []
+
         self.tiles_card = Card("Números da aeronave")
         self.tiles_host = QWidget()
         self.tiles = QGridLayout(self.tiles_host)
@@ -190,6 +205,7 @@ class HomePage(_NoRun, QWidget):
         self.subtitle.setText(f"Projeto: {name}   ·   Aeronave: {getattr(plane, 'name', '—') or '—'}")
         self._token += 1
         token = self._token
+        self._show_verdict(config, plane)
 
         def work():
             from core import dashboard, preflight
@@ -217,6 +233,35 @@ class HomePage(_NoRun, QWidget):
             work()
         else:
             threading.Thread(target=work, daemon=True).start()
+
+    def _show_verdict(self, config, plane) -> None:
+        from core.verdict import headline, project_verdict
+
+        found = {k: getattr(p, "last_result", None) for k, p in self.app.pages.items()}
+        try:
+            self.verdicts = project_verdict(found, config, plane)
+        except Exception as exc:  # noqa: BLE001
+            self.verdicts = []
+            self.verdict_head.setText(f"Não deu para montar a situação do projeto: {exc}")
+        while self.verdict_grid.count():
+            w = self.verdict_grid.takeAt(0).widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        if not self.verdicts:
+            return
+        self.verdict_head.setText(headline(self.verdicts))
+        labels = {GOOD: "passa", WARN: "atenção", BAD: "falha", NEUTRAL: "sem cálculo"}
+        for i, v in enumerate(self.verdicts):
+            color, mark = STATUS_STYLE[v.status]
+            state = QLabel(f"{mark or '○'} {labels[v.status]}")
+            state.setStyleSheet(f"color: {color}; font-weight: 600;")
+            text = QLabel(v.text)
+            text.setWordWrap(True)
+            go = QPushButton(v.action)
+            go.clicked.connect(lambda _=False, p=v.page: self.app.goto(p))
+            for c, w in enumerate((state, QLabel(v.name), text, go)):
+                self.verdict_grid.addWidget(w, i, c)
 
     def _show(self, payload) -> None:
         token, metrics, issues, full = payload

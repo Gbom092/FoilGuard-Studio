@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -35,7 +36,7 @@ def run_stall_fix(context: RunContext, aircraft: Aircraft, profiles_folder=None,
     out = ExtraResult("correção do estol", aircraft=plane0)
     root = _root(context, "correcao_estol")
     out.figure_dir = root / "figuras"
-    base = _ensure_base(context, plane0, base, profiles_folder)
+    base = _ensure_base(context, plane0, base, profiles_folder, perf.studies3d.sim_payload_kg < 0)
     out.base = base
     if getattr(base, "bank", None) is None:
         raise ValueError("A correção do estol precisa das polares das seções. Rode Polar e estabilidade com a parte "
@@ -103,12 +104,12 @@ def run_stall_fix(context: RunContext, aircraft: Aircraft, profiles_folder=None,
 
         Devolve ``(curso, α máximo, chega ao estol)`` ou ``None``."""
         tab = copy.deepcopy(option.show.tables)
-        full = math.degrees(tab.limits["pitch"])
+        full = math.degrees(tab.limit("pitch", tab.nose_up))
         onset = float(np.min(tab.strip_alpha_stall))
         for travel in np.arange(math.floor(full - 0.5), max(0.4 * full, 4.0) - 0.1, -1.0):
             if rep.cancelled():
                 raise PipelineCancelled("cancelado")
-            tab.limits["pitch"] = math.radians(float(travel))
+            tab.set_nose_up(math.radians(float(travel)))
             good, top = True, 0.0
             for a in (asym, -asym):
                 ff = FreeFlight(tab, mass, settings.inertia, rho, False)
@@ -121,6 +122,25 @@ def run_stall_fix(context: RunContext, aircraft: Aircraft, profiles_folder=None,
             if good:
                 return float(travel), top, top >= onset
         return None
+
+    def travel_checks(plane, option):
+        """``(θ̈ na rotação [°/s²], deflexão [°] que trima a aproximação)`` com o curso novo."""
+        from aircraft.rotation import case_from_config, rotation_acceleration
+        from performance.propulsion import build_thrust_model
+
+        try:
+            model = build_thrust_model(perf.propulsion, base_dir=context.workspace.root, density=rho)
+            turn = rotation_acceleration(plane, base.polar, mass, case_from_config(plane, perf, model, rho))
+        except Exception as exc:  # noqa: BLE001 - sem trem ou propulsão: só a trimagem
+            res.warnings.append(f"Rotação na decolagem não conferida: {exc}")
+            turn = math.nan
+        tab = copy.deepcopy(current.show.tables)
+        ff = FreeFlight(tab, mass, settings.inertia, rho, False)
+        tab.limits["pitch"], tab.limits_up = math.radians(60.0), {}
+        need = 0.0
+        for v in np.linspace(perf.flight.approach_factor * current.v_stall, current.show.v_cruise, 5):
+            need = max(need, math.degrees(ff.trim(float(v))[1]) * tab.nose_up)
+        return turn, need
 
     rep.stage("Ensaio de estol da aeronave atual")
     current = option("atual", 0.0, "sem mudança", plane0, base.bank)
@@ -182,7 +202,7 @@ def run_stall_fix(context: RunContext, aircraft: Aircraft, profiles_folder=None,
             rep.stage(f"Perfil da ponta: {name}")
             try:
                 p = fx.change_tip_airfoil(plane0, name)
-                b2 = _ensure_base(context, p, None, profiles_folder)
+                b2 = _ensure_base(context, p, None, profiles_folder, False)
                 t, _s = fly(p, b2.bank, b2.polar, name)
                 if t.ok:
                     found.append((fx.FOIL, 1.0, f"{name} do começo do aileron até a ponta", p, b2.bank, []))
@@ -203,24 +223,38 @@ def run_stall_fix(context: RunContext, aircraft: Aircraft, profiles_folder=None,
                 p2.validate()
                 o = option(kind, x2, label(x2), p2, bank)
             res.options.append(o)
-        good = [o for o in res.options if o.test.ok]
+        rep.stage("Curso para cabrar")
+        hold = travel_limit(current)
+        if hold is not None:
+            travel, top, reaches = hold
+            tab0 = current.show.tables
+            name = "elevon" if tab0.elevon else "profundor"
+            now = math.degrees(tab0.limit("pitch", tab0.nose_up))
+            p = fx.limit_nose_up(plane0, travel)
+            o = option(fx.TRAVEL, travel, f"curso do {name} para cabrar de {now:.0f}° para {travel:.0f}°", p, base.bank)
+            turn, need = travel_checks(p, o)
+            o.blocked = [t for t, bad in (("com esse curso o nariz não levanta na velocidade de rotação" if turn <= 0 else
+                                           f"a aceleração na rotação cai a {turn:.1f} °/s² (mínimo "
+                                           f"{perf.flight.rotation_accel_deg_s2:.0f})",
+                                           math.isfinite(turn) and turn < perf.flight.rotation_accel_deg_s2),
+                                          (f"trimar a aproximação pede {need:.1f}°, mais que o curso", need > travel)) if bad]
+            res.options.append(o)
+            what = ("chega ao estol e ainda obedece" if reaches else "não chega ao estol em voo lento e reto")
+            text = (f"Limitar o curso do {name} para {travel:.0f}° ao cabrar não mexe na asa: o α para em {top:.1f}° e a aeronave "
+                    f"{what}. ")
+            if o.blocked:
+                text += "Mas não use assim: " + " e ".join(o.blocked) + "."
+            else:
+                text += (f"Rotação na decolagem ({turn:.0f} °/s²) e trimagem na aproximação ({need:.1f}°) cabem. "
+                         if math.isfinite(turn) else f"A trimagem na aproximação ({need:.1f}°) cabe. ")
+                text += "Rajada ou CG mais atrás ainda podem levar ao estol."
+            res.warnings.append(re.sub(r"(?<=\d)\.(?=\d)", ",", text))
+        good = [o for o in res.options if o.test.ok and not o.blocked]
         if good:
             res.best = max(good, key=lambda o: (o.payload if math.isfinite(o.payload) else -1e9, o.ld_max))
         else:
             res.warnings.append("Nenhuma opção resolveu dentro dos limites. Aumente os limites, teste um perfil de "
                                 "estol mais suave na ponta ou reduza o alcance do aileron na envergadura.")
-        rep.stage("Curso para cabrar")
-        hold = travel_limit(current)
-        name = "elevon" if current.show.tables.elevon else "profundor"
-        if hold is not None:
-            travel, top, reaches = hold
-            now = math.degrees(current.show.tables.limits["pitch"])
-            what = ("a aeronave chega ao estol e ainda obedece" if reaches else
-                    "a aeronave não chega ao estol em voo lento e reto")
-            res.warnings.append(
-                f"Outra saída, sem mexer na asa: limitar o curso do {name} para cabrar de {now:.0f}° para "
-                f"{travel:.0f}°. Assim o α para em {top:.1f}° e {what}. Confira se a rotação na decolagem e a "
-                "trimagem ainda cabem nesse curso; rajada ou CG mais atrás ainda podem levar ao estol.")
     if any(o.test.verdict.startswith("responde pouco") for o in [res.best] if o):
         res.warnings.append("A aeronave não cai de asa, mas quase não inclina: o aileron é pequeno. Veja Dimensionar "
                             "comandos.")

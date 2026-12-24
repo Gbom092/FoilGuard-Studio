@@ -102,6 +102,8 @@ class DragPage(AircraftToolPage):
         S("Build-up do arrasto parasita", [
             F("performance.drag.enabled", "Usar o build-up na polar 3D (no lugar do parasita da fuselagem)", "bool"),
             F("performance.drag.include_fuselage", "Incluir o arrasto parasita da fuselagem", "bool"),
+            F("performance.drag.flight_cd0", "CD0 a mais medido em voo", wide=True,
+              tip="Preenchido pela página Voo real. Soma ao parasita em todas as análises da aeronave."),
             F("performance.drag.transition", "Fração laminar da fuselagem",
               tip="0 = toda turbulenta. Fuselagem lisa de balsa/fibra: 0,1 a 0,3."),
             F("performance.drag.roughness_um", "Rugosidade [µm]", tip="Raymer: pintura lisa 10; entelado 20 a 30."),
@@ -550,11 +552,12 @@ class WingletPage(AircraftToolPage):
             return
         try:
             n_span = int(self.app.app_config.performance.winglet.n_span)
-            self.app.plane.set(attach_winglets(self.app.plane.aircraft, design, n_span))
+            note = self.app.plane.apply_design(attach_winglets(self.app.plane.aircraft, design, n_span),
+                                               self.app.app_config)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Winglet na geometria", f"Não foi possível montar o winglet: {exc}")
             return
-        self.app.set_status(f"Winglet na geometria: {design.label()}. Rode a análise completa de novo.")
+        self.app.set_status(f"Winglet na geometria: {design.label()}. {note} Rode a análise completa de novo.")
         self.app.goto("geometry_page")
 
     def _remove(self) -> None:
@@ -562,8 +565,8 @@ class WingletPage(AircraftToolPage):
 
         if QMessageBox.question(self, "Winglet na geometria", "Tirar o winglet da geometria?") != QMessageBox.Yes:
             return
-        self.app.plane.set(strip_winglets(self.app.plane.aircraft))
-        self.app.set_status("Winglet retirado da geometria. Rode a análise completa de novo.")
+        note = self.app.plane.apply_design(strip_winglets(self.app.plane.aircraft), self.app.app_config)
+        self.app.set_status(f"Winglet retirado da geometria. {note} Rode a análise completa de novo.")
 
 
 # --------------------------------------------------------------------------- #

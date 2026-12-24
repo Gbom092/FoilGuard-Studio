@@ -54,7 +54,7 @@ import numpy as np
 from scipy.optimize import differential_evolution
 
 from aircraft.analysis import AircraftAnalyzer, AircraftPolar
-from aircraft.geometry import SURFACE_HTAIL, SURFACE_WING, Aircraft
+from aircraft.geometry import SURFACE_HTAIL, SURFACE_VTAIL, SURFACE_WING, Aircraft
 from aircraft.ground_set import build_ground_set
 from aircraft.performance_link import Polar3DAerodynamics, sync_performance_config
 from aircraft.strip import SectionPolarBank
@@ -83,7 +83,8 @@ class DesignVariable:
 
     Attributes:
         name: Rótulo legível.
-        kind: ``twist``, ``chord``, ``span`` ou ``elevator``.
+        kind: ``twist``, ``chord``, ``span``, ``elevator``, ``washout``,
+            ``sweep``, ``cg`` ou ``elevon``.
         surface: Índice da superfície afetada.
         section: Índice da seção afetada (ignorado em ``span``/``elevator``).
         low: Limite inferior.
@@ -211,6 +212,8 @@ def build_variables(
                         initial=1.0,
                     )
                 )
+            if surface is aircraft.wing:
+                variables += _whole_wing_variables(aircraft, index, config)
         elif surface.kind == SURFACE_HTAIL and config.optimize_elevator:
             variables.append(
                 DesignVariable(
@@ -222,6 +225,42 @@ def build_variables(
             )
 
     return variables
+
+
+def _whole_wing_variables(aircraft: Aircraft, index: int, config) -> List[DesignVariable]:
+    """Torção linear, enflechamento, CG e início do comando de rolamento."""
+    wing, out = aircraft.surfaces[index], []
+
+    def add(name, kind, low, high, initial=0.0, section=-1):
+        out.append(DesignVariable(name, kind, index, section, float(low), float(high), float(initial)))
+
+    if getattr(config, "optimize_washout", False) and not config.optimize_twist:
+        add("torção a mais na ponta [°]", "washout", *config.washout_range)
+    if getattr(config, "optimize_sweep", False):
+        add("enflechamento a mais [°]", "sweep", -config.sweep_change_deg, config.sweep_change_deg)
+    if getattr(config, "optimize_cg", False):
+        add("posição do CG em x [m]", "cg", aircraft.cg_x - config.cg_shift_m, aircraft.cg_x + config.cg_shift_m,
+            aircraft.cg_x)
+    if getattr(config, "optimize_elevon", False):
+        moving = [c for c in wing.controls if c.antisymmetric]
+        if moving:
+            c = max(moving, key=lambda k: k.y_end - k.y_start)
+            tip = wing.sections[-1].y
+            low, high = (f * tip for f in config.elevon_start_range)
+            high = min(high, c.y_end - 0.10 * tip)
+            if high > low:
+                add("elevon ou aileron começa em y [m]", "elevon", low, high, c.y_start)
+    return out
+
+
+def _move_tip_fins(aircraft: Aircraft, index: int, before: Tuple[float, float]) -> None:
+    """Endplates e winglets acompanham a ponta da asa que mudou de lugar."""
+    wing = aircraft.surfaces[index]
+    tip = wing.sections[-1]
+    for s in aircraft.surfaces:
+        x, y, z = s.position
+        if s.kind == SURFACE_VTAIL and abs(abs(y) - wing.position[1] - before[0]) < 0.03 * max(before[0], 1e-9):
+            s.position = (x + tip.offset - before[1], math.copysign(abs(y) + tip.y - before[0], y), z)
 
 
 def apply_variables(
@@ -240,9 +279,32 @@ def apply_variables(
             surface.incidence = float(value)
         elif variable.kind == "span":
             scale = float(max(1e-3, value))
+            before = (surface.sections[-1].y, surface.sections[-1].offset)
             for section in surface.sections:
                 section.y *= scale
                 section.offset *= scale
+            for item in surface.controls:
+                item.y_start, item.y_end = item.y_start * scale, item.y_end * scale
+            _move_tip_fins(candidate, variable.surface, before)
+        elif variable.kind == "washout":
+            y0, y1 = surface.sections[0].y, surface.sections[-1].y
+            for section in surface.sections:
+                section.twist += float(value) * (section.y - y0) / max(y1 - y0, 1e-9)
+        elif variable.kind == "sweep":
+            before = (surface.sections[-1].y, surface.sections[-1].offset)
+            y0, k = surface.sections[0].y, math.tan(math.radians(float(value)))
+            for section in surface.sections:
+                section.offset += k * (section.y - y0)
+            _move_tip_fins(candidate, variable.surface, before)
+        elif variable.kind == "cg":
+            candidate.cg_x = float(value)
+        elif variable.kind == "elevon":
+            moving = [c for c in surface.controls if c.antisymmetric]
+            old = max(moving, key=lambda k: k.y_end - k.y_start).y_start
+            # O elevon são dois comandos no mesmo trecho: mudam juntos.
+            for item in surface.controls:
+                if abs(item.y_start - old) < 1e-6:
+                    item.y_start = float(value)
 
     return candidate
 
@@ -276,7 +338,13 @@ class ConfigurationOptimizer:
         progress: Optional[Callable[[int, int, str, str], None]] = None,
         cancelled: Optional[Callable[[], bool]] = None,
         workers: int = 1,
+        mass_budget=None,
+        spar_kg_per_m: float = 0.0,
     ) -> None:
+        from core.config import MassBudgetConfig
+
+        self.mass_budget = mass_budget or MassBudgetConfig()
+        self.spar_kg_per_m = float(spar_kg_per_m)
         self.aircraft = aircraft
         self.bank = bank
         self.performance = performance
@@ -288,6 +356,7 @@ class ConfigurationOptimizer:
         self.variables = build_variables(aircraft, config)
         self._evaluations = 0
         self._history: List[float] = []
+        self._feasible: List[Tuple[float, np.ndarray]] = []
         self.archive: List[Dict[str, float]] = []
         self._best = FAILURE_SCORE
         self._best_merit = float("nan")
@@ -300,6 +369,7 @@ class ConfigurationOptimizer:
         self._sx: List[np.ndarray] = []
         self._sy: List[float] = []
         self.screened = 0
+        self.fast = bool(getattr(config, "fast_search", False))
         self._screen_rng = np.random.default_rng(int(getattr(config, "seed", 0)) + 1)
 
         _, _, self.density = isa_conditions(
@@ -331,7 +401,7 @@ class ConfigurationOptimizer:
         return settings
 
     # ------------------------------------------------------------------ #
-    def evaluate(self, aircraft: Aircraft, settings: Optional[Analysis3DConfig] = None):
+    def evaluate(self, aircraft: Aircraft, settings: Optional[Analysis3DConfig] = None, fast: bool = False):
         """Resolve uma configuração e devolve ``(polar, carga útil, penalidade)``.
 
         Quando o efeito solo está ligado, cada candidato é resolvido **duas
@@ -341,17 +411,21 @@ class ConfigurationOptimizer:
         invertesse entre a busca e o relatório.
         """
         used = settings or self._search_settings
+        if fast:
+            from aircraft.stall_fix import draft
+
+            aircraft = draft(aircraft)
         from aircraft.drag_buildup import parasite_for_analysis
 
         parasite = parasite_for_analysis(aircraft, self.performance)
         analyzer = AircraftAnalyzer(
             aircraft, self.bank, used, parasite_cd=parasite,
-            trim_control=used.trim_control, cancelled=self.cancelled,
+            trim_control=self._trim_name(used), cancelled=self.cancelled,
         )
         polar = analyzer.run()
 
         ground_set = None
-        if self.performance.aircraft.ground_effect:
+        if self.performance.aircraft.ground_effect and not fast:
             ground_set = build_ground_set(
                 aircraft, self.bank, used,
                 self.performance.aircraft.wing_height_m,
@@ -372,7 +446,45 @@ class ConfigurationOptimizer:
             accel = self.rotation_of(aircraft, polar, payload)
             if math.isfinite(accel) and accel < self.rotation.required:
                 penalty += ((self.rotation.required - accel) / 40.0) ** 2
+        if getattr(self.config, "require_roll", False):
+            t30, goal = self.roll_time_of(aircraft, polar, payload), self.performance.flight.roll_time_30_s
+            if t30 > goal:
+                penalty += min(((t30 - goal) / goal) / 0.2, 10.0) ** 2
         return polar, payload, penalty
+
+    def roll_time_of(self, aircraft: Aircraft, polar: AircraftPolar, payload: float) -> float:
+        """Tempo para 30° [s] com a carga útil do próprio candidato."""
+        from aircraft.control_sizing import aircraft_roll_time
+
+        extra = max(float(payload), 0.0) if math.isfinite(payload) else 0.0
+        try:
+            return aircraft_roll_time(aircraft, polar, aircraft.empty_mass_kg + extra, self.performance.flight,
+                                      self.density)
+        except Exception as error:  # noqa: BLE001
+            logger.debug("rolamento não calculado: %s", error)
+            return math.inf
+
+    def candidate(self, vector) -> Aircraft:
+        """Aeronave do vetor, com a massa que a geometria dela pede.
+
+        O CG só acompanha a massa quando não é variável da busca."""
+        plane = apply_variables(self.aircraft, self.variables, vector)
+        if not getattr(self.config, "update_mass", False):
+            return plane
+        from structure.mass_change import with_mass
+
+        return with_mass(self.aircraft, plane, self.mass_budget, not any(v.kind == "cg" for v in self.variables),
+                         self.spar_kg_per_m)[0]
+
+    def _trim_name(self, settings: Analysis3DConfig) -> str:
+        """Comando de trimagem: exigir equilíbrio liga o automático."""
+        return settings.trim_control or ("auto" if getattr(self.config, "require_trim", False) else "")
+
+    @staticmethod
+    def untrimmed(polar: AircraftPolar) -> float:
+        """Fração da faixa de voo (CL de 0,2 até o estol) em que o comando não equilibra."""
+        flying = [p for p in polar.usable() if p.cl > 0.2]
+        return sum(1 for p in flying if p.trim_clamped) / len(flying) if flying else 1.0
 
     def rotation_of(self, aircraft: Aircraft, polar: AircraftPolar, payload: float) -> float:
         """θ̈ [°/s²] em V_R com a carga útil do próprio candidato."""
@@ -450,6 +562,9 @@ class ConfigurationOptimizer:
             # Estol não encontrado: a configuração não pode ser julgada.
             penalty += 4.0
 
+        if getattr(config, "require_trim", False):
+            penalty += 4.0 * self.untrimmed(polar)
+
         return float(penalty)
 
     def violated_constraints(
@@ -500,6 +615,16 @@ class ConfigurationOptimizer:
                 f"limite de {config.max_stall_position:.0%}"
             )
 
+        if getattr(config, "require_trim", False) and self.untrimmed(polar) > 0:
+            problems.append(f"o comando não equilibra a aeronave em {100 * self.untrimmed(polar):.0f} % da faixa de voo "
+                            "até o estol")
+
+        if getattr(config, "require_roll", False):
+            t30, goal = self.roll_time_of(aircraft, polar, payload), self.performance.flight.roll_time_30_s
+            if t30 > goal:
+                problems.append("sem aileron ou elevon que role a aeronave" if not math.isfinite(t30) else
+                                f"rola devagar: {t30:.2f} s para 30° na aproximação, contra o máximo de {goal:.1f} s")
+
         accel = self.rotation_of(aircraft, polar, payload)
         if math.isfinite(accel) and accel < self.rotation.required:
             problems.append(
@@ -518,13 +643,13 @@ class ConfigurationOptimizer:
         nem chegou a ser resolvida.
         """
         vector = np.asarray(vector, float)
-        candidate = apply_variables(self.aircraft, self.variables, vector)
         try:
+            candidate = self.candidate(vector)
             candidate.validate()
         except Exception:  # noqa: BLE001 - geometria inválida é só um candidato ruim
             return {"score": FAILURE_SCORE, "counted": False}
         try:
-            polar, payload, penalty = self.evaluate(candidate)
+            polar, payload, penalty = self.evaluate(candidate, fast=self.fast)
         except Exception as error:  # noqa: BLE001
             logger.debug("avaliação falhou: %s", error)
             return {"score": FAILURE_SCORE, "counted": False}
@@ -550,6 +675,12 @@ class ConfigurationOptimizer:
             self._sy.append(score)
         merit = float(out.get("merit", float("nan")))
         self._evaluations += 1
+        if math.isfinite(merit) and float(out.get("penalty", 1.0)) <= 1e-6:
+            # Os melhores que cumprem tudo: a penalidade é suave e, sozinha,
+            # deixaria ganhar quem viola um limite por pouco.
+            self._feasible.append((merit, np.array(vector, float)))
+            self._feasible.sort(key=lambda k: -k[0])
+            del self._feasible[6:]
         if score < self._best:
             self._best = score
             self._best_merit = merit
@@ -674,7 +805,7 @@ class ConfigurationOptimizer:
             from concurrent.futures import ProcessPoolExecutor
 
             state = dict(aircraft=self.aircraft, bank=self.bank, performance=self.performance, thrust=self.thrust,
-                         config=self.config)
+                         config=self.config, mass_budget=self.mass_budget, spar_kg_per_m=self.spar_kg_per_m)
             import multiprocessing
 
             # "spawn": o VLM usa OpenMP (numba), e um fork depois disso aborta o filho.
@@ -803,7 +934,10 @@ class ConfigurationOptimizer:
             outcome.aircraft = copy.deepcopy(self.aircraft)
             return outcome
 
-        base_polar, base_payload, base_penalty = self.evaluate(self.aircraft)
+        # Na busca rápida a partida é julgada como o vencedor será: na análise
+        # completa. Senão a malha leve decidiria a comparação do relatório.
+        base_polar, base_payload, base_penalty = self.evaluate(
+            self.aircraft, self.performance.analysis3d if self.fast else None)
         outcome.baseline_payload_kg = base_payload
         base_merit = self.merit(self.aircraft, base_polar, base_payload)
         outcome.baseline_merit = base_merit
@@ -854,19 +988,43 @@ class ConfigurationOptimizer:
             -base_merit + 10.0 * base_penalty
             if math.isfinite(base_merit) else FAILURE_SCORE
         )
-        if baseline_score <= best_score:
+        if not self.fast and baseline_score <= best_score:
             best_vector = initial
             outcome.messages.append(
                 "A busca não superou a configuração de partida; ela foi mantida."
             )
 
-        best_aircraft = apply_variables(self.aircraft, self.variables, best_vector)
+        best_aircraft = self.candidate(best_vector)
         best_aircraft.name = f"{self.aircraft.name}_otimizada"
 
         # Reavaliação final com o passo angular completo.
         polar, payload, penalty = self.evaluate(
             best_aircraft, self.performance.analysis3d
         )
+        if self.fast and penalty > 1e-6:
+            # O vencedor viola algo na análise completa: tenta os melhores que
+            # cumpriram tudo na busca.
+            for _merit, vector in self._feasible[:3]:
+                if self.cancelled():
+                    break
+                if np.allclose(vector, best_vector):
+                    continue
+                other = self.candidate(vector)
+                other.name = best_aircraft.name
+                trial = self.evaluate(other, self.performance.analysis3d)
+                if trial[2] < penalty:
+                    best_vector, best_aircraft = vector, other
+                    polar, payload, penalty = trial
+                if penalty <= 1e-6:
+                    break
+        if self.fast:
+            merit = self.merit(best_aircraft, polar, payload)
+            score = -merit + 10.0 * penalty if math.isfinite(merit) else FAILURE_SCORE
+            if baseline_score <= score:
+                best_vector, best_aircraft = initial, copy.deepcopy(self.aircraft)
+                polar, payload, penalty = base_polar, base_payload, base_penalty
+                outcome.messages.append("Na análise completa a busca não superou a configuração de partida; ela foi "
+                                        "mantida.")
         outcome.aircraft = best_aircraft
         outcome.polar = polar
         outcome.payload_kg = payload
@@ -875,6 +1033,18 @@ class ConfigurationOptimizer:
         outcome.pareto = pareto_front(self.archive)
         outcome.best_vector = [float(v) for v in best_vector]
 
+        if base_penalty > 1e-6:
+            wrong = self.violated_constraints(self.aircraft, base_polar, base_payload)
+            if wrong:
+                outcome.messages.append(f"A configuração de partida não cumpre: {'; '.join(wrong)}.")
+        if getattr(self.config, "require_roll", False):
+            t0, t1 = (self.roll_time_of(*k) for k in ((self.aircraft, base_polar, base_payload),
+                                                      (best_aircraft, polar, payload)))
+            outcome.messages.append(f"Tempo para 30° na aproximação: {t0:.2f} → {t1:.2f} s (máximo "
+                                    f"{self.performance.flight.roll_time_30_s:.1f}).")
+        elif any(v.kind == "elevon" for v in self.variables):
+            outcome.messages.append("O rolamento não entra nesta busca: depois de aplicar, confira o tempo para 30° em "
+                                    "Dimensionar comandos.")
         if penalty > 1e-6:
             problems = self.violated_constraints(best_aircraft, polar, payload)
             detail = "; ".join(problems) if problems else "verifique os limites"
@@ -890,6 +1060,12 @@ class ConfigurationOptimizer:
                 f"(mínimo {self.rotation.required:.0f}).")
         elif self._rotation_note:
             outcome.messages.append(self._rotation_note)
+        if abs(best_aircraft.empty_mass_kg - self.aircraft.empty_mass_kg) > 5e-4:
+            outcome.messages.append(f"Massa vazia: {self.aircraft.empty_mass_kg:.3f} → "
+                                    f"{best_aircraft.empty_mass_kg:.3f} kg, pela geometria nova.")
+        if any(v.kind == "cg" for v in self.variables):
+            outcome.messages.append(f"O CG de x = {best_aircraft.cg_x:.3f} m é a posição pedida pela busca: arrume bateria "
+                                    "e carga para chegar nela.")
         if math.isfinite(base_payload) and math.isfinite(payload):
             gain = payload - base_payload
             outcome.messages.append(

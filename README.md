@@ -43,6 +43,16 @@ estol, CLmax e (L/D) máxima. Cada número tem um estado (✓ ok, ⚠ atenção,
 projeto inteiro e atalhos (Geometria, rodar a análise completa, comparar
 versões, validar o solver).
 
+
+O cartão **Situação do projeto** junta tudo numa tela: margem estática, trimagem,
+início do estol, CLmax, decolagem, rotação, rolamento, modos, controle no estol,
+longarina, servos e flutter, cada um com *passa*, *atenção*, *falha* ou *sem
+cálculo* e um botão para a página que resolve. Ele só lê resultados prontos; se
+a geometria mudou depois, o item pede para rodar de novo.
+
+**Quadros.** Figuras com vários gráficos ganham abas embaixo do nome: *Todos* ou
+um quadro por vez, no tamanho cheio. *Abrir em janela* abre o quadro escolhido.
+
 ### Checagem antes de rodar
 
 Ao abrir uma página e ao clicar em rodar, o programa confere o que já dá para
@@ -2321,7 +2331,29 @@ menor mudança que resolve. A forma e o ponto de 1/4 da corda da raiz não mudam
   e a estabilidade pedir maior, a empenagem fica como está e a figura "Tamanho
   da empenagem" mostra o compromisso e o través que o leme segura.
 
-A massa e o CG não são recalculados: atualize-os na Geometria depois de aplicar.
+**Massa e CG ao aplicar.** Quando uma página aplica uma geometria nova (comandos,
+endplate, winglet, asa corrigida ou otimizada), a massa vazia e o CG que você informou
+recebem só a diferença das superfícies que mudaram, com as massas por m² de Estrutura
+(`structure/mass_change.py`). Enflechar não muda a massa, mas leva o CG junto. A
+longarina entra quando a análise de Estrutura a dimensionou. Desligue em *Geometria ›
+Atualizar massa e CG*. A planilha de Peso e balanceamento não muda sozinha.
+
+**Curso diferente para cabrar e para picar** (opção). Rotação, aproximação e
+estol definem o curso para cabrar; para picar fica só o que a trimagem pede, no
+mínimo 5°. Na Geometria a coluna *curso p/ cima* guarda o curso com o bordo de
+fuga para cima (0 = igual ao de baixo). Trimagem, 6-DOF, voo simulado, charneira
+e rotação respeitam os dois.
+
+**Leme nos endplates** (opção, desligada por padrão). Usa os endplates da
+Geometria ou, se a aeronave não tem superfície vertical, cria um par na ponta da
+asa com a menor altura que cumpre: derrapagem ao rolar até 45° com o curso todo
+(padrão 12°) e Cnβ mínimo (padrão 0,02 /rad). A derrapagem sai das equações
+látero-direcionais linearizadas na aproximação, com o leme cancelando a guinada
+do rolamento; num caso de teste deu 12,0°, contra 12,6° no voo simulado. O lado
+pode ser centrado, para cima, para baixo ou o que resolver com menos altura.
+O vento de través só entra se você informar um: endplate dá pouco braço ao leme.
+Para ver o leme trabalhando, ligue *Usar o leme para coordenar o rolamento* no
+Voo simulado. Ao aplicar, os endplates entram junto.
 
 **Aplicar na Geometria** troca os comandos marcados na aeronave ativa e
 **Desfazer** devolve os anteriores. Se um requisito não couber nos limites, a
@@ -2393,12 +2425,13 @@ aileron, procura a menor mudança que resolve:
 
 Cada opção mostra carga útil, L/D e V de estol, com a mesma massa no ensaio. A
 recomendada é a de maior carga útil. A vista 3D compara a atual (A) com a opção
-(B), e **Aplicar na Geometria** troca a asa, com **Desfazer**. Massa, CG e
-estrutura não são recalculados.
+(B), e **Aplicar na Geometria** troca a asa, com **Desfazer**. Massa e CG acompanham.
 
 A busca usa a asa em malha leve (30 faixas × 8 painéis) e só o que ela achar é
 confirmado na malha da análise. No fim, o programa testa também limitar o curso
-para cabrar, sem mexer na asa, e avisa se isso resolve. Além do último α da
+para cabrar, sem mexer na asa. Essa saída entra na lista como as outras, com
+Aplicar, depois de conferir se a aeronave ainda roda na decolagem e trima a
+aproximação; se não couber, aparece como *não use assim*, com o motivo. Além do último α da
 tabela, o voo segue uma placa plana, cujo centro de pressão recuado empurra o
 nariz para baixo.
 
@@ -2759,6 +2792,35 @@ deriva real provavelmente já estolou.
 ```bash
 python main.py aircraft --crosswind 4 --beta-max 20
 ```
+
+### Correção do CLmax (`aircraft/clmax_correction.py`)
+
+XFOIL e NeuralFoil erram o clmax para cima, e mais em perfil grosso. Em **Polar e
+estabilidade › Correção do CLmax**:
+
+| Opção | O que faz |
+|---|---|
+| Nenhuma (padrão) | valor direto do solver; o resumo mostra a faixa provável em voo |
+| Calibrada com ensaios | clmax de cada seção × 0,95 (até 12 % de espessura), 0,89 (15 %), 0,78 (24 %) |
+| Fator manual | o fator que você medir (por exemplo em Voo real) |
+
+A calibração usa as sete asas do NACA TN 1270: o erro médio do CLmax cai de 17 %
+para 1 %, com desvio de 2 %. Em perfil fino e Re de 200 a 300 mil, o Eppler 387
+(TM-4062) dá 0,92 a 0,94 com o XFOIL e o S1223 (Guglielmo e Selig, 1997), 0,96. A
+faixa mostrada é de ±5 %. Só a parte da curva perto do estol muda, então inclinação e
+ângulo do pico ficam iguais, e estol, decolagem, carga útil e voo simulado seguem a
+mesma tabela. Como as sete asas foram usadas no ajuste, a página Asas em túnel não é
+mais uma conferência independente do CLmax com a correção ligada.
+
+**Correção do arrasto de perfil** (`aircraft/drag_correction.py`, opção ao lado). Fator
+de 1,11 a Re 250 mil (Eppler 387, TM-4062) a 1,22 a Re 4 milhões (TN 1270), reta em
+log Re, voltando a 1 perto do estol. Nas sete asas o erro do CDmin vai de −18 % a −1 %
+e o do L/D máximo, que não entrou no ajuste, de +12 % a +2 %. Entre 300 mil e 3 milhões não
+há ensaio aqui: o fator é interpolado. Se já aplicou uma calibração de Voo real, rode o
+Voo real de novo depois de ligar.
+
+**Efeito solo sob demanda.** As páginas que só usam a polar livre não calculam mais as
+três alturas do solo nem a carga útil; quem precisar completa a mesma análise.
 
 ### Superfícies de controle
 
@@ -4010,6 +4072,38 @@ cada geração: num caso de teste o mérito saiu 2 % menor que avaliando um por
 vez com o mesmo número de gerações. Para o modo antigo, desligue a pré-triagem
 e use 1 processo. O
 progresso mostra quantos foram descartados e quanto tempo falta.
+
+**Asa inteira de uma vez.** O botão *Preparar: asa inteira de uma vez* liga
+quatro variáveis juntas: torção linear até a ponta, enflechamento, posição do CG
+e onde o elevon ou aileron começa. Liga também *Exigir trimagem até o estol* (cada
+candidato voa equilibrado; quem fica sem curso perde), a rotação na decolagem e
+a *Busca rápida* (malha leve e sem efeito solo). No fim o vencedor e a aeronave
+atual passam pela análise completa, e a atual só sai se perder nela. Endplates
+acompanham a ponta. *Exigir rolamento* cobra o tempo para 30° na aproximação
+(Desempenho em voo) e *Pesar cada candidato* muda a massa vazia com a área, para asa
+maior não sair de graça. O CG que sai é uma posição a atingir com bateria e carga.
+
+### Voo real
+
+Página **Validação › Voo real** (`performance/flight_log.py`). Lê o registro de um
+voo e calibra o programa com ele.
+
+- **Arquivo**: CSV com tempo, velocidade e altitude (EdgeTX/OpenTX, planilha) ou
+  `.log` de texto do ArduPilot. Inclinação e manete melhoram o resultado. Unidades
+  entre parênteses no cabeçalho são convertidas (`kmh`, `kts`, `ft`, `rad`).
+- **Conta**: a energia que a aeronave ganha ou perde, `ḣ/V + V̇/g`, é `(T − D)/W`.
+  Mínimos quadrados robustos acham o arrasto a mais (ΔCD0) e o fator de tração; a
+  incerteza vem de reamostragem em blocos de 2 s.
+- **Como voar**: uns 10 s de planeio com motor desligado e subidas com motor cheio,
+  em ar calmo e em velocidades diferentes. Só com motor, corrige a tração; só
+  planando, o arrasto.
+- **CLmax**: marque *O voo chegou ao estol* só se estolou em voo lento. Vale o maior
+  CL sustentado por 0,3 s.
+- **Aplicar** grava o CD0 a mais em Polar de arrasto, o fator em Decolagem e o fator
+  do clmax em Polar e estabilidade. *Voltar ao original* tira os dois primeiros.
+
+Num voo sintético com ruído (ΔCD0 = 0,020 e tração a 80 %) o ajuste devolveu
+0,0203 e 79 %.
 
 ### Robustez e limites do CG
 

@@ -762,6 +762,9 @@ class _FitArea(QWidget):
             self.w_in, self.h_in = w * k, h * k
             # Sobra altura: usa, porque aumenta os gráficos sem mexer na letra.
             self.h_in = max(self.h_in, min(self.w_in * self.height() / self.width(), 1.35 * self.h_in))
+            if getattr(self.fig, "_fg_solo", False):
+                self.h_in = 3.4
+                self.w_in = self.h_in * min(max(self.width() / self.height(), 1.2), 2.6)
             self._wrap_titles()
         dpi = max(30.0, 0.985 * min(self.width() / self.w_in, self.height() / self.h_in))
         ratio = float(self.canvas.devicePixelRatioF() or 1.0)
@@ -809,7 +812,27 @@ class PlotCanvas(QWidget):
         self._resize_timer.setInterval(180)
         self._resize_timer.timeout.connect(self._resized)
         self._last_size = None
+        #: Quadro mostrado (−1 = todos) e os títulos dos quadros da figura.
+        self.panel = -1
+        self.panel_titles: list = []
         self.setMinimumHeight(240)
+
+    def _isolate(self, fig, ready: bool):
+        """A figura só com o quadro escolhido; ``ready``: figura pronta, que o
+        desenhista guarda para a próxima vez, então o corte é feito numa cópia."""
+        import pickle
+
+        from gui_qt.live_figures import load
+        from gui_qt.panels import panels, solo
+
+        try:
+            self.panel_titles = [t for t, _a in panels(fig)]
+            if 0 <= self.panel < len(self.panel_titles):
+                fig = load(pickle.dumps(fig)) if ready else fig
+                solo(fig, self.panel, ready)
+        except Exception:  # noqa: BLE001 - figura fora do padrão aparece inteira
+            self.panel_titles = []
+        return fig
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - API do Qt
         super().resizeEvent(event)
@@ -838,6 +861,7 @@ class PlotCanvas(QWidget):
         if self.palette is None:
             return
         out = None
+        self.panel_titles = []
         with matplotlib.rc_context(mpl_style(self.palette)):
             self.figure.clear()
             self.figure.set_layout_engine("constrained")
@@ -857,6 +881,10 @@ class PlotCanvas(QWidget):
                     ax.set_axis_off()
                     ax.text(0.5, 0.5, f"Gráfico indisponível: {exc}", ha="center", va="center",
                             color=self.palette.muted, transform=ax.transAxes, wrap=True)
+        if self._painter is not None:
+            ready = isinstance(out, Figure)
+            fig = self._isolate(out if ready else self.figure, ready)
+            out = fig if ready else out
         if isinstance(out, Figure):
             self.fit.set_figure(out, self.palette.card)
             self.stack.setCurrentWidget(self.fit)
@@ -922,12 +950,23 @@ class ChartDeck(Card):
         lay.addWidget(wide)
         canvas = PlotCanvas()
         canvas.set_palette(self.palette)
+        # Figura com vários gráficos: uma aba para cada quadro, no tamanho cheio.
+        from PySide6.QtWidgets import QTabBar
+
+        bar = QTabBar()
+        bar.setDrawBase(False)
+        bar.setElideMode(Qt.ElideNone)
+        bar.setUsesScrollButtons(True)
+        bar.setExpanding(False)
+        bar.setVisible(False)
+        bar.currentChanged.connect(lambda i, n=name: self._panel_changed(n, i))
+        lay.addWidget(bar)
         lay.addWidget(canvas, 1)
         note = QLabel("")
         note.setObjectName("Hint")
         note.setWordWrap(True)
         lay.addWidget(note)
-        g = {"combo": combo, "inline": inline, "wide": wide, "wide_lay": wide_lay, "controls": [], "canvas": canvas, "note": note, "views": [], "dirty": True,
+        g = {"combo": combo, "bar": bar, "panel": {}, "inline": inline, "wide": wide, "wide_lay": wide_lay, "controls": [], "canvas": canvas, "note": note, "views": [], "dirty": True,
              "index": self.tabs.addTab(page, name)}
         combo.currentIndexChanged.connect(lambda _i, n=name: self._view_changed(n))
         self.groups[name] = g
@@ -998,6 +1037,7 @@ class ChartDeck(Card):
         lay = QVBoxLayout(dlg)
         canvas = PlotCanvas()
         canvas.set_palette(self.palette)
+        canvas.panel = g["canvas"].panel        # a janela abre no quadro escolhido
         lay.addWidget(canvas, 1)
         if note:
             lab = QLabel(note)
@@ -1061,6 +1101,29 @@ class ChartDeck(Card):
         if self.tabs.currentIndex() == g["index"]:
             self._refresh_current()
 
+    def _panel_changed(self, group: str, index: int) -> None:
+        g = self.groups.get(group)
+        if g is None or index < 0:
+            return
+        g["panel"][g["combo"].currentText()] = index - 1
+        g["canvas"].panel = index - 1
+        g["canvas"].redraw()
+
+    @staticmethod
+    def _load_bar(g) -> None:
+        """Abas dos quadros da figura que acabou de ser desenhada."""
+        bar, titles = g["bar"], g["canvas"].panel_titles
+        bar.blockSignals(True)
+        while bar.count():
+            bar.removeTab(0)
+        if titles:
+            bar.addTab("Todos")
+            for t in titles:
+                bar.setTabToolTip(bar.addTab(t if len(t) <= 26 else t[:25] + "…"), t)
+            bar.setCurrentIndex(min(max(g["canvas"].panel + 1, 0), len(titles)))
+        bar.setVisible(bool(titles))
+        bar.blockSignals(False)
+
     def set_palette(self, palette) -> None:
         self.palette = palette
         for g in self.groups.values():
@@ -1087,7 +1150,9 @@ class ChartDeck(Card):
         g["dirty"] = False
         if not self.available:
             g["canvas"].draw(None)
+            self._load_bar(g)
             return
+        g["canvas"].panel = g["panel"].get(g["combo"].currentText(), -1)
         painter = g["views"][max(g["combo"].currentIndex(), 0)][1]
         from PySide6.QtWidgets import QApplication
 
@@ -1096,6 +1161,7 @@ class ChartDeck(Card):
             g["canvas"].draw(painter)
         finally:
             QApplication.restoreOverrideCursor()
+        self._load_bar(g)
 
 
 class RecordTable(QWidget):

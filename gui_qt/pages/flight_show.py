@@ -41,7 +41,25 @@ class ControlSizingPage(_Study):
             F(CS + "aileron", "Aileron", "bool"),
             F(CS + "elevator", "Profundor", "bool"),
             F(CS + "rudder", "Leme", "bool"),
+            F(CS + "split_travel", "Curso diferente para cabrar e para picar", "bool",
+              tip="Profundor ou elevon. Rotação, aproximação e estol definem o curso para cabrar; para picar fica só o "
+                  "que a trimagem pede (no mínimo 5°)."),
         ]),
+        S("Leme nos endplates", [
+            F(CS + "endplate_rudder", "Pôr leme nos endplates", "bool",
+              tip="Usa os endplates da Geometria. Se a aeronave não tem nenhuma superfície vertical, cria um par na ponta "
+                  "da asa com a menor altura que cumpre os requisitos."),
+            F(CS + "sideslip_max_deg", "Derrapagem ao rolar, máxima [°]",
+              tip="Rolando até 45° com o aileron ou elevon no curso todo, na aproximação, com o leme ajudando."),
+            F(CS + "endplate_side", "Endplate novo", "choice", options={"auto": "O que resolver com menos altura", "both": "Centrado na asa", "up": "Para cima", "down": "Para baixo"},
+              tip="Para cima dá bem menos estabilidade em guinada com a asa sustentando; para baixo dá mais, mas tira "
+                  "altura do solo."),
+            F(CS + "endplate_cn_beta_min", "Estabilidade direcional Cnβ, mínima [/rad]",
+              tip="Asa voadora costuma ter menos que avião com cauda. Zero ou negativo é instável em guinada."),
+            F(CS + "endplate_height_min_m", "Altura mínima [mm]", scale=1000.0),
+            F(CS + "endplate_height_max_m", "Altura máxima [mm]", scale=1000.0),
+        ], note="Opcional. Serve para asa voadora, que sem leme derrapa ao rolar. O vento de través só entra se "
+                "você informar um em Requisitos ou na missão.", collapsible=True, open=False),
         S("Requisitos", [
             F(FL + "rotation_accel_deg_s2", "Aceleração na rotação, mínima [°/s²]",
               tip="Em torno do trem principal, em V_R, com o profundor no curso. Sadraey sugere 7 a 15 °/s²."),
@@ -165,17 +183,18 @@ class ControlSizingPage(_Study):
         chosen = {k: d for k, d in r.designs.items() if self.pick[k].isChecked()}
         current = self.app.plane.aircraft
         try:
-            plane = apply_designs(current, r.maps, chosen, r.tail)
+            plane = apply_designs(current, r.maps, chosen, r.tail, getattr(r, "added", ()))
         except Exception as exc:  # noqa: BLE001 - geometria trocada depois do dimensionamento
             QMessageBox.warning(self, "Aplicar comandos", str(exc))
             return False
         self._previous = current
-        self.app.plane.set(plane)
+        note = self.app.plane.apply_design(plane, self.app.app_config, getattr(self.last_result, "base", None))
         names = ", ".join([n.lower() for k, n in ROLE_NAMES if k in chosen]
                           + [f"{t.label} ({100 * (t.factor - 1):+.0f} % de área)" for k, t in r.tail.items()
-                             if k in chosen and t.factor != 1.0])
-        self.apply_note.setText(f"Aplicado na aeronave ativa: {names}. As análises em cache são de antes da troca; "
-                                "rode de novo as que dependem dos comandos.")
+                             if k in chosen and t.factor != 1.0]
+                          + (["endplates novos"] if getattr(r, "added", None) and "yaw" in chosen else []))
+        self.apply_note.setText(f"Aplicado na aeronave ativa: {names}. {note} As análises em cache são de antes da "
+                                "troca; rode de novo as que dependem dos comandos.")
         self.app.set_status(f"Comandos novos na aeronave ativa: {names}.")
         self._buttons()
         return True
@@ -241,6 +260,8 @@ class FlightShowPage(_Study):
         S("Condição", [
             F(FS + "speed_ms", "V nos capítulos em voo [m/s] (0 = cruzeiro)"),
             F(ST + "sim_payload_kg", "Carga útil [kg] (−1 = a da análise)"),
+            F(FS + "coordinated_roll", "Usar o leme para coordenar o rolamento", "bool",
+              tip="No capítulo Rolamento, o leme segura a derrapagem. Desligado, mostra a derrapagem que o aileron causa."),
             F(FS + "propwash", "Jato da hélice sobre profundor e leme", "bool",
               tip="Multiplica a eficácia pela razão com/sem jato do VLM, conforme a velocidade e a manete. A posição da "
                   "hélice é a da página Hélice (esteira)."),
@@ -409,7 +430,8 @@ class StallFixPage(FlightShowPage):
     pills = ("torção · afilamento · perfil da ponta", "antes e depois em 3D")
     run_text = "Procurar a correção"
     note = ("Faz o ensaio de estol do Voo simulado com a aeronave da Geometria. Se ela não obedece ao aileron, procura a "
-            "menor mudança na asa que resolve e mostra quanto cada uma custa em carga, L/D e velocidade de estol.")
+            "menor mudança na asa que resolve e mostra quanto cada uma custa em carga, L/D e velocidade de estol. "
+            "Também testa limitar o curso para cabrar, sem mexer na asa.")
     figure_names = {"correcao_estol": "Opções lado a lado"}
     sections = (
         S("O que pode mudar", [
@@ -465,7 +487,7 @@ class StallFixPage(FlightShowPage):
         self.choice.blockSignals(True)
         self.choice.clear()
         for o in getattr(r, "options", []) or []:
-            self.choice.addItem(f"{o.label}{' (recomendada)' if o is r.best else ''}: {o.change}", o)
+            self.choice.addItem(f"{o.label}{' (recomendada)' if o is r.best else ' (não use assim)' if getattr(o, 'blocked', None) else ''}: {o.change}", o)
         if r is not None and r.best is not None:
             self.choice.setCurrentIndex(r.options.index(r.best))
         self.choice.blockSignals(False)
@@ -504,9 +526,10 @@ class StallFixPage(FlightShowPage):
             QMessageBox.warning(self, "Corrigir o estol", "A aeronave da Geometria mudou depois desta busca. Rode de novo.")
             return
         self._previous = copy.deepcopy(current)
-        self.app.plane.set(copy.deepcopy(o.aircraft))
+        note = self.app.plane.apply_design(copy.deepcopy(o.aircraft), self.app.app_config,
+                                           getattr(self.last_result, "base", None))
         self.undo_btn.setEnabled(True)
-        self.apply_note.setText(f"Aplicado na aeronave ativa: {o.change}. A massa e o CG não foram recalculados.")
+        self.apply_note.setText(f"Aplicado na aeronave ativa: {o.change}. {note}")
         self.app.set_status("Asa corrigida na aeronave ativa.")
 
     def _undo(self) -> None:

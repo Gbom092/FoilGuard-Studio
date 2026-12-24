@@ -106,6 +106,13 @@ class AeroTables:
     wing_z: float                            # altura da asa acima do CG [m]
     #: Ganho dos comandos na esteira da hélice, ``(papel, V, manete) -> fator``.
     control_gain: Optional[Callable[[str, float, float], float]] = None
+    #: Curso com o bordo de fuga para cima [°], quando é diferente.
+    ctl_up: Dict[str, float] = field(default_factory=dict)
+
+    def limit(self, role: str, sign: float) -> float:
+        """Curso [rad] no sentido de ``sign`` (positivo: bordo de fuga desce)."""
+        full = self.ctl_max.get(role, 25.0)
+        return math.radians(getattr(self, "ctl_up", {}).get(role, full) if sign < 0 else full)
 
     def coeffs(self, alpha_deg: float, hb: float) -> Tuple[float, float, float]:
         cl = float(np.interp(alpha_deg, self.alpha, self.cl))
@@ -198,21 +205,24 @@ def build_tables(aircraft, polar, thrust_model, settings: SimSettings, config=No
     # Comandos.
     ctl: Dict[str, Dict[str, float]] = {}
     ctl_max: Dict[str, float] = {}
+    ctl_up: Dict[str, float] = {}
     roles: Dict[str, str] = {}
     if mesh.control_names:
         try:
             roles = classify_controls(ControlAnalyzer(aircraft, mesh=mesh).derivatives(a_ref))
         except Exception:  # noqa: BLE001
             roles = {}
-        maxes = {c.name: float(getattr(c, "max_deflection", 25.0) or 25.0)
-                 for s in aircraft.surfaces for c in s.controls}
+        maxes = {c.name: c for s in aircraft.surfaces for c in s.controls}
         for role, name in roles.items():
             sp = _std_solve(solver, a_ref, deflections={name: 2.0})
             sm = _std_solve(solver, a_ref, deflections={name: -2.0})
             k = math.radians(4.0)
             ctl[role] = {"CL": (sp[0] - sm[0]) / k, "Cm": (sp[2] - sm[2]) / k, "CY": (sp[3] - sm[3]) / k,
                          "Cl": (sp[4] - sm[4]) / k, "Cn": (sp[5] - sm[5]) / k}
-            ctl_max[role] = maxes.get(name, 25.0)
+            item = maxes.get(name)
+            ctl_max[role] = item.limit(1.0) if item is not None else 25.0
+            if item is not None and item.limit(-1.0) != ctl_max[role]:
+                ctl_up[role] = item.limit(-1.0)
         if "pitch" in ctl and np.any(np.abs(trim_defl) > 1e-9):
             cl = cl - ctl["pitch"]["CL"] * np.radians(trim_defl)
     # Efeito solo em várias alturas (h = altura da asa ao solo).
@@ -235,7 +245,7 @@ def build_tables(aircraft, polar, thrust_model, settings: SimSettings, config=No
     wing_z = float(aircraft.wing.position[2] - aircraft.cg_z)
     return AeroTables(sref, cref, bref, al, cl, cd, cm, float(np.min(cd)), float(np.max(cl)), hb,
                       np.array(k_cla), np.array(k_cdi), np.array(dcm), der, ctl, ctl_max, roles,
-                      thrust_model, 0.0, wing_z)
+                      thrust_model, 0.0, wing_z, ctl_up=ctl_up)
 
 
 # --------------------------------------------------------------------------- #
@@ -421,7 +431,6 @@ def simulate(tab: AeroTables, aircraft, s: SimSettings) -> SimResult:
                 eff *= tab.control_gain(role, v_air, min(1.0, t / 0.5) if not mode_land else 0.0)
             if abs(eff) < 1e-6:
                 return 0.0
-            lim = math.radians(tab.ctl_max.get(role, 25.0))
             qs = max(qd, 1.0) * sref * length
             if adaptive:
                 wn = wn * float(np.clip(v_air / v_ref, 0.6, 1.4))
@@ -432,13 +441,14 @@ def simulate(tab: AeroTables, aircraft, s: SimSettings) -> SimResult:
             if adaptive:
                 moment -= aero.get(role, 0.0) * qs
             delta = moment / (qs * eff)
+            lim = tab.limit(role, delta)
             if adaptive and abs(delta) > lim:
                 # Saturado: reduz a banda (não insiste num comando impossível).
                 k = lim / abs(delta)
                 moment = inertia * (k * wn * wn * err - 2.0 * zeta * math.sqrt(k) * wn * rate)
                 moment -= aero.get(role, 0.0) * qs
                 delta = moment / (qs * eff)
-            return float(np.clip(delta, -lim, lim))
+            return float(np.clip(delta, -tab.limit(role, -1.0), tab.limit(role, 1.0)))
 
         # Arfagem.
         if mode_land:
@@ -561,7 +571,7 @@ def simulate(tab: AeroTables, aircraft, s: SimSettings) -> SimResult:
         pitch_err[0] = 0.0
         de, da, dr = controls(t, xe, -ze, va, alpha, beta, phi, theta, psi, p, q, r, ye, qd, ipitch, aero,
                               tuple((R @ vel_b)[1:3]))
-        lim = math.radians(tab.ctl_max.get("pitch", 25.0))
+        lim = tab.limit("pitch", de)
         saturated = abs(de) >= lim - 1e-9 and pitch_err[0] * ipitch > 0
         dint = 0.0 if saturated else pitch_err[0]
         for role, dlt in (("pitch", de), ("roll", da), ("yaw", dr)):

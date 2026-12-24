@@ -34,6 +34,7 @@ from gui_qt.aircraft_state import PlaneState
 from gui_qt.pages.aero_extras import DragPage, HingePage, SlipstreamPage, StallPage, TailWakePage, WingletPage
 from gui_qt.pages.aircraft import AircraftPage, CrosswindPage, StaticPage, StructurePage, TakeoffPage
 from gui_qt.pages.aircraft_studies import STUDY_PAGES
+from gui_qt.pages.flight_log import LOG_PAGES
 from gui_qt.pages.flight_show import CONTROL_PAGES
 from gui_qt.pages.flight import ControlPage, DynamicsPage, FlightPage, VnPage, WeightBalancePage
 from gui_qt.pages.geometry import GeometryPage
@@ -57,7 +58,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PAGES = (SelectionPage, OptimizationPage, SensitivityPage, GeometryPage, AircraftPage, StructurePage, TakeoffPage,
          StaticPage, CrosswindPage, DragPage, SlipstreamPage, WingletPage, StallPage, TailWakePage, HingePage, FlightPage, WeightBalancePage, VnPage, DynamicsPage, ControlPage,
          OpenFoamPage, ReportPage, EditorPage, FlapPage, TunnelPage, FlowPage, DesignPage, MissionPage,
-         ValidationPage, WingValidationPage, HomePage, ComparePage) + STUDY_PAGES + CONTROL_PAGES
+         ValidationPage, WingValidationPage, HomePage, ComparePage) + STUDY_PAGES + CONTROL_PAGES + LOG_PAGES
 
 
 class PendingPage(QWidget):

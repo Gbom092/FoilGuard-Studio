@@ -653,6 +653,8 @@ def build_polar_bank(
 
     bank = SectionPolarBank()
     failures: List[Tuple[str, str]] = []
+    from aircraft.clmax_correction import clmax_factor, corrected
+    from aircraft.drag_correction import corrected as drag_corrected
 
     for label, polar in polars.items():
         name, reynolds = keys.get(label, (label, 0.0))
@@ -664,6 +666,9 @@ def build_polar_bank(
         except (ValueError, IndexError) as error:
             failures.append((label, f"polar inutilizável: {error}"))
             continue
+        if getattr(analysis, "drag_correction", False):
+            section = drag_corrected(section, reynolds)
+        section = corrected(section, clmax_factor(analysis, airfoils[name]))
         bank.data.setdefault(name, SectionData(airfoil=name)).polars.append(section)
 
     for data in bank.data.values():

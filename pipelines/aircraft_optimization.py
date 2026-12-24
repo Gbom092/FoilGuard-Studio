@@ -71,6 +71,8 @@ def run_configuration_optimization(
     if max_iterations is not None:
         settings.max_iterations = int(max_iterations)
 
+    from structure.mass_change import spar_per_metre
+
     reporter.stage("Otimizando a configuração")
     thrust = build_thrust_model(
         performance.propulsion, base_dir=context.workspace.root,
@@ -89,6 +91,8 @@ def run_configuration_optimization(
         cancelled=reporter.cancelled,
         workers=int(settings.workers) if int(getattr(settings, "workers", 0) or 0) > 0
         else context.config.runtime.resolved_workers(),
+        mass_budget=config.structure.mass,
+        spar_kg_per_m=spar_per_metre(analysis),
     )
     reporter.message(
         f"{len(optimizer.variables)} variável(is) de projeto; orçamento de "

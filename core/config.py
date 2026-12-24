@@ -226,12 +226,23 @@ class AnalysisConfig:
     #: docilidade. Quando o pico cai no fim da faixa, a seleção reroda o
     #: XFOIL com ``alpha_max`` estendido. Zero desativa.
     extend_past_stall: float = 4.0
+    #: Correção do ``clmax`` das seções na aeronave completa: ``""`` (como sai
+    #: do solver), ``ensaios`` (fator por espessura calibrado com túnel, ver
+    #: :mod:`aircraft.clmax_correction`) ou ``manual`` (``clmax_factor``).
+    clmax_correction: str = ""
+    clmax_factor: float = 0.93
+    #: Arrasto de perfil calibrado com ensaios (:mod:`aircraft.drag_correction`).
+    drag_correction: bool = False
     trim: TrimConfig = field(default_factory=TrimConfig)
 
     def validate(self) -> None:
         self.trim.validate()
         if self.extend_past_stall < 0:
             raise ConfigError("analysis.extend_past_stall não pode ser negativo.")
+        if self.clmax_correction not in ("", "ensaios", "manual"):
+            raise ConfigError("analysis.clmax_correction deve ser vazio, 'ensaios' ou 'manual'.")
+        if not 0.5 <= self.clmax_factor <= 1.2:
+            raise ConfigError("analysis.clmax_factor fora da faixa 0,5 a 1,2.")
         if self.alpha_max <= self.alpha_min:
             raise ConfigError("analysis.alpha_max deve ser maior que alpha_min.")
         if self.alpha_step <= 0:
@@ -1328,6 +1339,8 @@ class PropulsionConfig:
     zero_thrust_speed_ms: float = 28.0
     thrust_curve_csv: str = ""
     installed_efficiency: float = 1.0
+    #: Tração real / prevista, medida em voo (Voo real); vale para todo modelo.
+    flight_factor: float = 1.0
     #: ``quadratic``, ``table`` ou ``electric``.
     model: str = "quadratic"
     motor: MotorConfig = field(default_factory=MotorConfig)
@@ -1335,6 +1348,8 @@ class PropulsionConfig:
     battery: BatteryConfig = field(default_factory=BatteryConfig)
 
     def validate(self) -> None:
+        if not 0.2 <= self.flight_factor <= 2.0:
+            raise ConfigError("propulsion.flight_factor fora de 0,2 a 2.")
         if self.model not in ("quadratic", "table", "electric"):
             raise ConfigError("propulsion.model inválido.")
         if self.model == "electric":
@@ -1658,6 +1673,25 @@ class ConfigurationOptimizerConfig:
     optimize_chord: bool = True
     optimize_span: bool = False
     optimize_elevator: bool = True
+    #: Variáveis da asa inteira: torção linear até a ponta (uma variável só),
+    #: enflechamento, posição do CG e onde o elevon ou aileron começa.
+    optimize_washout: bool = False
+    optimize_sweep: bool = False
+    optimize_cg: bool = False
+    optimize_elevon: bool = False
+    washout_range: List[float] = field(default_factory=lambda: [-5.0, 2.0])
+    sweep_change_deg: float = 10.0
+    cg_shift_m: float = 0.05
+    elevon_start_range: List[float] = field(default_factory=lambda: [0.10, 0.70])
+    #: Exige que o comando de trimagem equilibre a aeronave até o estol.
+    require_trim: bool = False
+    #: Exige o tempo para 30° de inclinação de Desempenho em voo.
+    require_roll: bool = False
+    #: Cada candidato leva a massa (e o CG) que a geometria dele pede.
+    update_mass: bool = False
+    #: Busca em malha leve e sem efeito solo; o vencedor e a aeronave de
+    #: partida são comparados depois na análise completa.
+    fast_search: bool = False
 
     twist_range: List[float] = field(default_factory=lambda: [-6.0, 2.0])
     chord_scale_range: List[float] = field(default_factory=lambda: [0.75, 1.30])
@@ -1714,6 +1748,12 @@ class ConfigurationOptimizerConfig:
             or self.chord_scale_range[0] >= self.chord_scale_range[1]
         ):
             raise ConfigError("configuration_optimizer.chord_scale_range inválido.")
+        if len(self.washout_range) != 2 or self.washout_range[0] >= self.washout_range[1]:
+            raise ConfigError("configuration_optimizer.washout_range inválido.")
+        if not 0 < self.sweep_change_deg <= 40 or not 0 < self.cg_shift_m <= 1:
+            raise ConfigError("configuration_optimizer: mudança de enflechamento (até 40°) ou de CG (até 1 m) inválida.")
+        if len(self.elevon_start_range) != 2 or not 0 <= self.elevon_start_range[0] < self.elevon_start_range[1] <= 0.9:
+            raise ConfigError("configuration_optimizer.elevon_start_range inválido.")
         if self.max_static_margin <= self.min_static_margin:
             raise ConfigError(
                 "configuration_optimizer.max_static_margin deve superar o mínimo."
@@ -1929,6 +1969,8 @@ class DragConfig:
 
     enabled: bool = False
     include_fuselage: bool = True
+    #: CD0 a mais (ou a menos) medido em voo real, somado ao parasita.
+    flight_cd0: float = 0.0
     transition: float = 0.1
     roughness_um: float = 20.0
     fuselage_interference: float = 1.0
@@ -1942,6 +1984,8 @@ class DragConfig:
     ])
 
     def validate(self) -> None:
+        if not -0.05 <= self.flight_cd0 <= 0.2:
+            raise ConfigError("drag.flight_cd0 fora de −0,05 a 0,2.")
         if not 0 <= self.transition <= 1:
             raise ConfigError("drag.transition fora de [0, 1].")
         if self.roughness_um < 0 or self.interference_pct < 0 or self.protuberance_pct < 0:
@@ -2289,6 +2333,16 @@ class ControlSizingConfig:
     rudder: bool = True
     #: "" (automático), "separados" (aileron e profundor) ou "elevon".
     pitch_roll: str = ""
+    #: Curso para picar só do tamanho que a trimagem pede (cabrar é outro).
+    split_travel: bool = False
+    #: Leme nos endplates: usa os que a aeronave tem ou cria um par na ponta da
+    #: asa, com a menor altura que limita a derrapagem ao rolar.
+    endplate_rudder: bool = False
+    endplate_side: str = "auto"
+    endplate_cn_beta_min: float = 0.02
+    endplate_height_min_m: float = 0.08
+    endplate_height_max_m: float = 0.30
+    sideslip_max_deg: float = 12.0
     elevon_y0_min: float = 0.10
     elevon_y0_max: float = 0.75
     flap_min: float = 0.18
@@ -2335,6 +2389,14 @@ class ControlSizingConfig:
         if not 0.4 <= self.tail_area_min <= 1.0 <= self.tail_area_max <= 3.0:
             raise ConfigError("control_sizing: a área da empenagem vai de 40 a 100 % (mínima) e de 100 a 300 % "
                               "(máxima) da atual.")
+        if self.endplate_side not in ("auto", "both", "up", "down"):
+            raise ConfigError("control_sizing.endplate_side deve ser auto, both, up ou down.")
+        if self.endplate_cn_beta_min < 0:
+            raise ConfigError("control_sizing.endplate_cn_beta_min não pode ser negativo.")
+        if not 0.02 <= self.endplate_height_min_m < self.endplate_height_max_m <= 1.0:
+            raise ConfigError("control_sizing: altura do endplate fora de 0,02 a 1 m ou faixa invertida.")
+        if not 0.5 <= self.sideslip_max_deg <= 30.0:
+            raise ConfigError("control_sizing.sideslip_max_deg fora de 0,5 a 30°.")
         if self.stall_reach not in ("", "alcanca", "evita"):
             raise ConfigError("control_sizing.stall_reach deve ser vazio, alcanca ou evita.")
         if self.cn_beta_min < 0:
@@ -2352,6 +2414,7 @@ class FlightShowConfig:
 
     speed_ms: float = 0.0                  # 0 = cruzeiro de Desempenho, ou máx. L/D (mín. 1,3 Vs)
     propwash: bool = True                  # jato da hélice sobre profundor e leme
+    coordinated_roll: bool = False         # leme segura a derrapagem no capítulo Rolamento
     takeoff: bool = True
     modes: bool = True
     wakes: bool = True
@@ -2376,6 +2439,28 @@ class FlightShowConfig:
             raise ConfigError("flight_show: rajada de 0,1 a 5 s e de até 20 m/s.")
         if not (self.takeoff or self.modes or self.wakes or self.stall or self.gust or self.landing):
             raise ConfigError("flight_show: escolha ao menos um capítulo.")
+
+
+@dataclass
+class FlightLogConfig:
+    """Calibração com o registro de um voo real."""
+
+    file: str = ""
+    speed_kind: str = "indicada"           # indicada (pitot) ou verdadeira
+    motor: str = "registro"                # registro (coluna da manete), cheio ou desligado
+    mass_kg: float = 0.0                   # massa total no voo; 0 = vazia + carga da análise
+    smooth_s: float = 1.0                  # janela do filtro
+    t_start_s: float = 0.0
+    t_end_s: float = 0.0                   # 0 = até o fim
+    stalled: bool = False                  # o voo chegou ao estol
+
+    def validate(self) -> None:
+        if self.speed_kind not in ("indicada", "verdadeira"):
+            raise ConfigError("flight_log.speed_kind deve ser indicada ou verdadeira.")
+        if self.motor not in ("registro", "cheio", "desligado"):
+            raise ConfigError("flight_log.motor deve ser registro, cheio ou desligado.")
+        if self.mass_kg < 0 or not 0.3 <= self.smooth_s <= 5:
+            raise ConfigError("flight_log: massa negativa ou filtro fora de 0,3 a 5 s.")
 
 
 @dataclass
@@ -2418,6 +2503,7 @@ class PerformanceConfig:
     control_sizing: ControlSizingConfig = field(default_factory=ControlSizingConfig)
     flight_show: FlightShowConfig = field(default_factory=FlightShowConfig)
     stall_fix: StallFixConfig = field(default_factory=StallFixConfig)
+    flight_log: FlightLogConfig = field(default_factory=FlightLogConfig)
     #: Arquivo YAML da aeronave usada pelo módulo 5.
     aircraft_file: str = "config/aeronave.yaml"
 
@@ -2436,6 +2522,7 @@ class PerformanceConfig:
         self.studies3d.validate()
         self.control_sizing.validate()
         self.flight_show.validate()
+        self.flight_log.validate()
 
 
 @dataclass
@@ -2576,6 +2663,8 @@ class MassBudgetConfig:
     tail_mass_per_area: float = 0.9
     fuselage_mass_per_length: float = 0.35
     contingency: float = 0.10
+    #: Atualiza massa vazia e CG quando uma página aplica uma geometria nova.
+    auto_update: bool = True
     fixed_items: Dict[str, float] = field(
         default_factory=lambda: {
             "motor": 0.20,
@@ -3063,6 +3152,7 @@ for _klass in (
     ControlSizingConfig,
     FlightShowConfig,
     StallFixConfig,
+    FlightLogConfig,
     AircraftConfig,
     PropulsionConfig,
     MissionConfig,

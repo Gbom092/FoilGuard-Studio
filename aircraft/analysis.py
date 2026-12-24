@@ -185,6 +185,8 @@ class AircraftPolar:
     neutral_point: float = float("nan")
     ground_height: Optional[float] = None
     warnings: List[str] = field(default_factory=list)
+    #: Correção do CLmax usada e faixa provável, para o resumo.
+    clmax_info: Dict[str, str] = field(default_factory=dict)
 
     # -- consultas ---------------------------------------------------------- #
     @property
@@ -230,6 +232,7 @@ class AircraftPolar:
         best = self.best_efficiency()
         return {
             "CLmax utilizável": round(self.cl_max, 4),
+            **getattr(self, "clmax_info", {}),
             "Alpha de estol [°]": (round(self.stall_alpha, 2) if math.isfinite(self.stall_alpha) else
                                    "não atingido na faixa de α"),
             "Estol começa em |y|/(b/2)": (round(self.stall_relative, 3) if math.isfinite(self.stall_relative)
@@ -362,6 +365,10 @@ class AircraftAnalyzer:
         self.trim_control = self._resolve_trim_control(trim_control)
         self.trim_limit = (
             float(self.mesh.control_limits.get(self.trim_control, 25.0))
+            if self.trim_control else 0.0
+        )
+        self.trim_limit_up = (
+            float(self.mesh.control_limits_up.get(self.trim_control, self.trim_limit))
             if self.trim_control else 0.0
         )
 
@@ -555,7 +562,6 @@ class AircraftAnalyzer:
                 neutral = self._assemble(self._solve(alpha_deg))
             return neutral, 0.0, False, neutral.cm
 
-        limit = self.trim_limit
         clamped = False
         history: List[Tuple[float, float, AeroPoint]] = []
         if neutral is not None:
@@ -573,6 +579,7 @@ class AircraftAnalyzer:
         point = neutral
         slope = known_slope
         for _ in range(self.TRIM_ITERATIONS):
+            limit = self.trim_limit_up if deflection < 0 else self.trim_limit
             if limit > 0 and abs(deflection) > limit:
                 deflection = math.copysign(limit, deflection)
                 clamped = True
@@ -1251,7 +1258,7 @@ class AircraftAnalyzer:
                     f"O comando '{self.trim_control}' satura antes de "
                     f"equilibrar a partir de {min(p.alpha for p in clamped):.1f}° "
                     f"(até {worst.alpha:.1f}°): o curso de "
-                    f"{self.trim_limit:.0f}° não é suficiente. Nessa faixa a "
+                    f"{abs(worst.deflection):.0f}° não é suficiente. Nessa faixa a "
                     "polar não é de voo equilibrado."
                 )
         else:

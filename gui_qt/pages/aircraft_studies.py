@@ -233,7 +233,8 @@ class ParetoPage(_Study):
     title = "Otimização: pontuação e frente de Pareto"
     pills = ("evolução diferencial · NSGA-II", "carga × margem × envergadura")
     run_text = "Otimizar a configuração"
-    note = ("Busca torções, cordas, envergadura e incidência do profundor. O objetivo pode ser a carga útil, o "
+    note = ("Busca torções, cordas, envergadura e incidência do profundor, ou a asa inteira de uma vez: torção, "
+            "enflechamento, CG e elevon juntos. O objetivo pode ser a carga útil, o "
             "CL/CD ou a pontuação da competição escrita como expressão; todas as avaliações ficam guardadas e "
             "formam a frente de Pareto carga útil × margem estática × envergadura.")
     figure_names = {"pareto": "Busca e frente de Pareto"}
@@ -254,11 +255,25 @@ class ParetoPage(_Study):
             F(OPT + "optimize_chord", "Cordas", "bool"),
             F(OPT + "optimize_span", "Envergadura", "bool"),
             F(OPT + "optimize_elevator", "Incidência do profundor", "bool"),
+            F(OPT + "optimize_washout", "Torção linear até a ponta (com Torções desligado)", "bool"),
+            F(OPT + "optimize_sweep", "Enflechamento", "bool"),
+            F(OPT + "optimize_cg", "Posição do CG", "bool"),
+            F(OPT + "optimize_elevon", "Onde o elevon ou aileron começa", "bool"),
+            F(OPT + "washout_range", "Torção a mais na ponta, de e até [°]", "list"),
+            F(OPT + "sweep_change_deg", "Enflechamento: mudança máxima, ± [°]"),
+            F(OPT + "cg_shift_m", "CG: mudança máxima, ± [mm]", scale=1000.0),
             F(OPT + "max_span_m", "Envergadura máxima [m]"),
             F(OPT + "max_area_m2", "Área máxima [m²] (0 = livre)"),
             F(OPT + "min_static_margin", "Margem estática mínima"),
             F(OPT + "max_static_margin", "Margem estática máxima"),
             F(OPT + "max_stall_position", "Início do estol até [fração de b/2]"),
+            F(OPT + "require_trim", "Exigir trimagem até o estol", "bool",
+              tip="Cada candidato voa equilibrado pelo profundor ou elevon; quem fica sem curso antes do estol perde."),
+            F(OPT + "require_roll", "Exigir rolamento", "bool",
+              tip="Tempo para 30° na aproximação, com a carga do candidato, até o máximo de Desempenho em voo."),
+            F(OPT + "update_mass", "Pesar cada candidato", "bool",
+              tip="Massa vazia (e CG, se ele não for variável) mudam com a área e a forma, pelas massas por m² de "
+                  "Estrutura. Desligado, asa maior sai de graça."),
             F(OPT + "check_rotation", "Exigir que rode na decolagem", "bool",
               tip="Com a carga útil do candidato e o profundor no curso, a aceleração em arfagem em V_R tem de "
                   "passar do mínimo (o mesmo do dimensionamento dos comandos)."),
@@ -267,6 +282,9 @@ class ParetoPage(_Study):
             F(OPT + "max_iterations", "Gerações", "int", minimum=1),
             F(OPT + "population", "Multiplicador da população", "int", minimum=1),
             F(OPT + "alpha_step", "Passo de α na busca [°]"),
+            F(OPT + "fast_search", "Busca rápida", "bool",
+              tip="Malha leve e sem efeito solo durante a busca. O vencedor e a aeronave atual são comparados no fim com a "
+                  "análise completa."),
             F(OPT + "surrogate", "Pré-triagem por modelo substituto", "bool",
               tip="Um RBF ajustado às avaliações já feitas descarta, sem rodar o VLM, os candidatos que ficam "
                   "claramente piores que a mediana mesmo com o erro do modelo a favor."),
@@ -274,6 +292,31 @@ class ParetoPage(_Study):
               tip="Cada candidato roda num processo; 0 usa o número de núcleos menos um."),
         ], collapsible=True, open=False),
     )
+
+    def extra_form_top(self, form: QVBoxLayout) -> None:
+        super().extra_form_top(form)
+        c = Card("Asa voadora")
+        c.add(hint("Marca de uma vez torção, enflechamento, CG e elevon, exige trimagem, rotação, rolamento e estol bom, e liga a "
+                   "busca rápida. Confira os limites abaixo antes de rodar."))
+        row = QHBoxLayout()
+        b = QPushButton("Preparar: asa inteira de uma vez")
+        b.clicked.connect(self._whole_wing)
+        row.addWidget(b)
+        row.addStretch(1)
+        c.add_layout(row)
+        form.addWidget(c)
+
+    def _whole_wing(self) -> None:
+        cfg = self.app.app_config
+        self.apply_to_config(cfg)
+        o = cfg.performance.configuration_optimizer
+        o.optimize_twist = o.optimize_chord = o.optimize_span = o.optimize_elevator = False
+        o.optimize_washout = o.optimize_sweep = o.optimize_cg = o.optimize_elevon = True
+        o.require_trim = o.check_rotation = o.require_roll = o.update_mass = True
+        o.fast_search = o.surrogate = True
+        o.max_iterations, o.population = 12, 6
+        self.load_from_config(cfg)
+        self.app.set_status("Otimização preparada para a asa inteira: confira os limites e rode.")
 
     def extra_form(self, form: QVBoxLayout) -> None:
         c = Card("Resultado")
@@ -300,8 +343,16 @@ class ParetoPage(_Study):
     def _apply(self) -> None:
         r = getattr(self, "last_result", None)
         plane = getattr(getattr(getattr(r, "result", None), "outcome", None), "aircraft", None)
-        if plane is not None:
-            self.app.plane.set(plane.__class__.from_dict(plane.to_dict()))
+        if plane is None:
+            return
+        plane = plane.__class__.from_dict(plane.to_dict())
+        kinds = {v.kind for v in r.result.outcome.variables}
+        if getattr(r.result, "mass_updated", False):
+            self.app.plane.set(plane)       # a busca já pesou a geometria nova
+            note = f"Massa vazia {plane.empty_mass_kg:.3f} kg, CG x {1000 * plane.cg_x:.1f} mm.".replace(".", ",", 2)
+        else:
+            note = self.app.plane.apply_design(plane, self.app.app_config, getattr(r, "base", None), "cg" not in kinds)
+        self.app.set_status(f"Configuração otimizada na Geometria. {note}")
 
     def summary_rows(self, result):
         rows = super().summary_rows(result)

@@ -33,15 +33,30 @@ class ExtraResult:
         return list(getattr(self.result, "warnings", []) or [])
 
 
-def _ensure_base(context: RunContext, plane: Aircraft, base, profiles_folder):
-    from pipelines.aircraft import run_aircraft
+def _ensure_base(context: RunContext, plane: Aircraft, base, profiles_folder, payload: bool = True):
+    """Análise completa desta geometria, reaproveitada quando existe.
+
+    ``payload=False`` dispensa o efeito solo e a carga útil, que são a maior
+    parte do tempo: só quem usa a carga pede.
+    """
+    from pipelines.aircraft import complete_payload, run_aircraft
     from pipelines.flight import same_geometry
 
-    if base is None or getattr(base, "polar", None) is None or not same_geometry(plane, base.aircraft):
+    from aircraft.clmax_correction import key_of
+
+    fresh = base is not None and getattr(base, "polar", None) is not None and same_geometry(plane, base.aircraft)
+    same_clmax = fresh and tuple(getattr(base, "clmax_key", ("",))) == key_of(context.config)
+    if not same_clmax:
         context.reporter.stage("Análise completa da aeronave (polar 3D)")
-        context.reporter.message("Sem análise completa recente desta geometria: rodando Polar e estabilidade antes.")
-        base = run_aircraft(context, aircraft=plane, profiles_folder=profiles_folder, compute_payload=True,
+        context.reporter.message("A correção do CLmax ou do arrasto mudou desde a última análise: rodando Polar e estabilidade de "
+                                 "novo." if fresh else
+                                 "Sem análise completa recente desta geometria: rodando Polar e estabilidade antes.")
+        base = run_aircraft(context, aircraft=plane, profiles_folder=profiles_folder, compute_payload=payload,
                             generate_plots=False, generate_report=False)
+    elif payload and getattr(base, "payload", None) is None and getattr(base, "bank", None) is not None \
+            and not any(f[0] == "carga útil" for f in getattr(base, "failures", [])):
+        context.reporter.message("A análise anterior foi feita sem a carga útil: calculando só o que falta.")
+        complete_payload(context, base)
     if context.reporter.cancelled():
         raise PipelineCancelled("cancelado")
     return base
@@ -87,7 +102,7 @@ def run_drag_polar(context: RunContext, aircraft: Aircraft, profiles_folder=None
     out = ExtraResult("arrasto", aircraft=plane)
     root = context.workspace.aircraft / "polar_arrasto"
     out.figure_dir = root / "figuras"
-    base = _ensure_base(context, plane, base, profiles_folder)
+    base = _ensure_base(context, plane, base, profiles_folder, mass_kg <= 0 and perf.flight.payload_kg <= 0)
     out.base = base
 
     context.reporter.stage("Polar de arrasto")

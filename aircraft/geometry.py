@@ -150,7 +150,10 @@ class ControlSurface:
             duas superfícies com amplitudes diferentes, ou inverta o sentido
             de uma delas com valor negativo.
         max_deflection: Maior deflexão admitida [graus], usada nos avisos e
-            nos limites de trimagem.
+            nos limites de trimagem. Com ``up_deflection``, vale só para baixo.
+        up_deflection: Curso para cima (bordo de fuga sobe) [graus]; zero usa
+            ``max_deflection`` nos dois sentidos. Não se aplica a comando
+            antissimétrico, em que um lado sobe e o outro desce.
         deflection: Deflexão atual [graus]. É o estado guardado na geometria;
             as análises normalmente informam a deflexão que querem.
     """
@@ -163,6 +166,13 @@ class ControlSurface:
     gain: float = 1.0
     max_deflection: float = 25.0
     deflection: float = 0.0
+    up_deflection: float = 0.0
+
+    def limit(self, sign: float) -> float:
+        """Curso no sentido de ``sign``: positivo desce o bordo de fuga."""
+        if sign < 0 and self.up_deflection > 0 and not self.antisymmetric:
+            return float(self.up_deflection)
+        return float(self.max_deflection)
 
     def validate(self, surface_span: float) -> None:
         """Confere a coerência do comando dentro da superfície.
@@ -194,6 +204,8 @@ class ControlSurface:
             raise GeometryError(
                 f"Comando '{self.name}': max_deflection deve ser positivo."
             )
+        if self.up_deflection < 0:
+            raise GeometryError(f"Comando '{self.name}': o curso para cima não pode ser negativo (0 = igual ao de baixo).")
 
     def covers(self, y: float) -> bool:
         """Indica se a estação ``y`` está dentro do trecho articulado."""
@@ -210,6 +222,7 @@ class ControlSurface:
             "gain": self.gain,
             "max_deflection": self.max_deflection,
             "deflection": self.deflection,
+            "up_deflection": self.up_deflection,
         }
 
 

@@ -60,7 +60,7 @@ def _effect_scale(bank, plane, base, roles, aircraft_controls) -> dict:
 def run_control_sizing(context: RunContext, aircraft: Aircraft, profiles_folder=None, base=None,
                        generate_report: bool = True) -> ExtraResult:
     from aircraft.control_sizing import (ELEVON_TAIL_MSG, GOOD_ROLES_MSG, ROLE_LABEL, Requirements, SizingBounds, figures,
-                                         plain_flap_factor, size_controls)
+                                         fit_endplates, plain_flap_factor, size_controls, tip_fin, with_endplates)
     from aircraft.sim6dof import build_tables
     from performance.envelope import PolarCurve
     from performance.weight_balance import analyze_weight_balance
@@ -71,7 +71,7 @@ def run_control_sizing(context: RunContext, aircraft: Aircraft, profiles_folder=
     plane = copy.deepcopy(aircraft)
     plane.validate()
     roles = [r for r, on in (("roll", cfg.aileron), ("pitch", cfg.elevator), ("yaw", cfg.rudder)) if on]
-    if not roles:
+    if not roles and not cfg.endplate_rudder:
         raise ValueError(GOOD_ROLES_MSG)
     if cfg.uses_elevon(plane):
         if plane.horizontal_tail is not None:
@@ -80,7 +80,7 @@ def run_control_sizing(context: RunContext, aircraft: Aircraft, profiles_folder=
     out = ExtraResult("dimensionamento dos comandos", aircraft=plane)
     root = _root(context, "comandos")
     out.figure_dir = root / "figuras"
-    base = _ensure_base(context, plane, base, profiles_folder)
+    base = _ensure_base(context, plane, base, profiles_folder, perf.studies3d.sim_payload_kg < 0)
     out.base = base
     settings, thrust, _pl = sim_settings(context, plane, base)
     fl = perf.flight
@@ -107,7 +107,8 @@ def run_control_sizing(context: RunContext, aircraft: Aircraft, profiles_folder=
         crosswind=wind, max_usage=cfg.max_usage, servo_kgfcm=cfg.servo_kgfcm,
         hinge_factor=perf.hinge.safety_factor * perf.hinge.linkage_ratio * perf.hinge.viscous_factor,
         roll_helix=cfg.roll_helix, cn_beta_min=cfg.cn_beta_min if cfg.resize_tail else 0.0, friction=settings.rolling_friction,
-        stall_reach=cfg.stall_reach, extra_cases=((wb.empty.mass_kg, wb.empty.cg_x),))
+        stall_reach=cfg.stall_reach, extra_cases=((wb.empty.mass_kg, wb.empty.cg_x),),
+        sideslip_max=cfg.sideslip_max_deg if cfg.endplate_rudder else 0.0)
     flap, defl = (cfg.flap_min, cfg.flap_max), (cfg.deflection_min, cfg.deflection_max)
     tail_y0 = (0.0, 0.3) if cfg.tail_free_span else (0.0, 0.0)
     tail_y1 = (0.7, 1.0) if cfg.tail_free_span else (1.0, 1.0)
@@ -129,15 +130,44 @@ def run_control_sizing(context: RunContext, aircraft: Aircraft, profiles_folder=
                           alphas=[perf.hinge.alpha_min_deg, perf.hinge.alpha_max_deg])
         return {c.name: c.servo_torque_kgfcm for c in h.controls}
 
+    def factor(role, d, r):
+        return plain_flap_factor(d, r) * scale.get(role, 1.0)
+
+    curve = PolarCurve.from_polar(base.polar)
+    drawn, plate = plane, {}
+    if cfg.endplate_rudder:
+        req.cn_beta_min = cfg.endplate_cn_beta_min
+        if cfg.crosswind_ms <= 0 and perf.mission.crosswind_ms <= 0:
+            req.crosswind = wind = 0.0
+        roles = [r for r in roles if r != "yaw"] + ["yaw"]
+        if tip_fin(plane) is None and plane.vertical_tail is None:
+            context.reporter.stage("Tamanho do endplate")
+            lo, hi = cfg.endplate_height_min_m, cfg.endplate_height_max_m
+            sides = ("both", "down", "up") if cfg.endplate_side == "auto" else (cfg.endplate_side,)
+            h, side, solved = fit_endplates(plane, req, curve, bounds, "elevon" if cfg.uses_elevon(plane) else "roll",
+                                            (lo, hi), sides, effectiveness=factor, coeffs=tables.coeffs,
+                                            cancelled=context.reporter.cancelled, message=context.reporter.message)
+            if context.reporter.cancelled():
+                raise PipelineCancelled("cancelado")
+            drawn = with_endplates(plane, h, side)
+            c = float(drawn.surfaces[-1].sections[0].chord)
+            plate = {"height": h, "chord": c, "area": h * c, "side": side}
+            if not solved:
+                out.warnings_extra = [f"Nem o endplate mais alto da faixa ({1000 * hi:.0f} mm) cumpre todos os requisitos "
+                                      "do leme."]
     context.reporter.stage("Mapas de eficácia e otimização")
-    res = size_controls(plane, req, PolarCurve.from_polar(base.polar), bounds, roles,
-                        effectiveness=lambda role, d, r: plain_flap_factor(d, r) * scale.get(role, 1.0),
+    res = size_controls(drawn, req, curve, bounds, roles, effectiveness=factor, split_travel=cfg.split_travel,
                         coeffs=tables.coeffs, hinge=hinge,
                         weights=(cfg.weight_area, cfg.weight_torque, cfg.weight_deflection),
-                        tail_range=(cfg.tail_area_min, cfg.tail_area_max) if cfg.resize_tail else None,
+                        tail_range=(cfg.tail_area_min, cfg.tail_area_max) if cfg.resize_tail and not plate else None,
                         cancelled=context.reporter.cancelled, message=context.reporter.message)
     if context.reporter.cancelled():
         raise PipelineCancelled("cancelado")
+    if plate:
+        res.endplate, res.added, res.original = plate, copy.deepcopy(drawn.surfaces[len(plane.surfaces):]), plane
+        res.warnings += getattr(out, "warnings_extra", [])
+        res.warnings.append("Os endplates são novos: a polar, o arrasto, a massa e o CG usados aqui são os da aeronave sem "
+                            "eles. Depois de aplicar, rode Polar e estabilidade de novo.")
     if scale:
         res.eff_source = "curva de projeto calibrada pelas polares defletidas: " + ", ".join(
             f"{ROLE_LABEL[k]} ×{v:.2f}" for k, v in scale.items())
@@ -200,7 +230,7 @@ def run_flight_show(context: RunContext, aircraft: Aircraft, profiles_folder=Non
     out = ExtraResult("voo simulado", aircraft=plane)
     root = _root(context, "voo_simulado")
     out.figure_dir = root / "figuras"
-    base = _ensure_base(context, plane, base, profiles_folder)
+    base = _ensure_base(context, plane, base, profiles_folder, perf.studies3d.sim_payload_kg < 0)
     out.base = base
     if getattr(base, "bank", None) is None:
         raise ValueError("O voo simulado precisa das polares das seções. Rode Polar e estabilidade com a parte "
@@ -262,6 +292,7 @@ def run_flight_show(context: RunContext, aircraft: Aircraft, profiles_folder=Non
     ff.asymmetry = float(cfg.stall_asymmetry_deg)
     ff.gust_case = (float(cfg.gust_up_ms), float(cfg.gust_side_ms), float(cfg.gust_length_s))
     ff.stall_hold, ff.stall_bank = float(cfg.stall_hold_s), float(cfg.stall_bank_deg)
+    ff.coordinate = bool(cfg.coordinated_roll)
     air, warn = build_chapters(ff, vc, vs, modes, keys, rep.message, rep.cancelled)
     chapters += air
     if cfg.landing:

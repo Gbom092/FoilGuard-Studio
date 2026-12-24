@@ -360,7 +360,10 @@ class AircraftTab(BaseTab):
         if surface is None or index is None or index >= len(surface.controls):
             messagebox.showinfo("Comando", "Selecione um comando na lista.")
             return
-        surface.controls[index] = self._control_from_fields()
+        new = self._control_from_fields()
+        # Esta tela não edita o curso para cima: mantém o que veio do projeto.
+        new.up_deflection = getattr(surface.controls[index], "up_deflection", 0.0)
+        surface.controls[index] = new
         self._commit_controls(surface)
 
     def _remove_control(self) -> None:

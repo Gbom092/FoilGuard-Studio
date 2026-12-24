@@ -148,6 +148,8 @@ class WingValidation:
     cases: List[WingCase] = field(default_factory=list)
     metrics: Dict[str, Dict[str, Dict[str, float]]] = field(default_factory=dict)
     polars: Dict[str, object] = field(default_factory=dict)
+    clmax_mode: str = ""
+    drag_mode: str = ""
     warnings: List[str] = field(default_factory=list)
 
     def bias(self) -> Dict[str, Dict[str, float]]:
@@ -182,6 +184,10 @@ class WingValidation:
             tt = f"{100 * tol:.0f} %" if rel else f"{tol:g}".replace(".", ",")
             out[f"{lab}: erro médio"] = (f"{self._err(k, b['mean'])} (absoluto {self._err(k, b['abs']).lstrip('+')}); "
                                         f"{ok} de {b['n']:.0f} dentro de ±{tt}")
+        if getattr(self, "clmax_mode", ""):
+            out["Correção do CLmax"] = self.clmax_mode
+        if getattr(self, "drag_mode", ""):
+            out["Correção do arrasto"] = self.drag_mode
         thin = [m for c in self.cases if c.root_t <= 16.5 and (m := self.metrics.get(c.name))]
         if thin and len(thin) < len(self.metrics):
             parts = [f"{METRICS[k][0]} {self._err(k, float(np.mean([m[k]['err'] for m in thin if k in m])))}"
@@ -189,8 +195,8 @@ class WingValidation:
             out["Só as asas de raiz até 16 % de espessura"] = "; ".join(parts)
         b = self.bias().get("clmax")
         if b and b["mean"] > 0.05:
-            out["Leitura"] = (f"o CLmax sai em média {b['mean']:.2f} acima do ensaio. Isso vem das polares 2D: decole e "
-                              "pouse com margem sobre a V de estol calculada").replace(".", ",", 1)
+            out["Leitura"] = (f"o CLmax sai em média {b['mean']:.2f} acima do ensaio. Isso vem das polares 2D: ligue a "
+                              "Correção do CLmax em Polar e estabilidade, ou deixe margem sobre a V de estol").replace(".", ",", 1)
         if self.cases:
             out["Fonte"] = self.cases[0].source
             out["Reynolds"] = "3 a 4 milhões, acima do de aeromodelo: confere o método 3D, não o perfil a Re baixo"
@@ -209,6 +215,8 @@ def run_validation3d(context: RunContext, cases: Optional[Sequence[WingCase]] = 
     root = context.workspace.outputs / "validacao_asas"
     root.mkdir(parents=True, exist_ok=True)
     original = context.config.performance.analysis3d
+    config_mode = {"": "nenhuma", "ensaios": "calibrada com ensaios (com estas mesmas asas, então o acerto aqui não é independente)", "manual":
+                   f"fator manual {context.config.analysis.clmax_factor:.2f}"}[context.config.analysis.clmax_correction]
     st = copy.deepcopy(original)
     st.alpha_min, st.alpha_max, st.alpha_step = -5.0, 27.0, 1.0
     st.viscous = st.nonlinear_lift = st.camber_correction = True
@@ -242,6 +250,9 @@ def run_validation3d(context: RunContext, cases: Optional[Sequence[WingCase]] = 
     if not res.metrics:
         raise ValueError("Nenhuma asa pôde ser calculada. " + " ".join(res.warnings))
     rep.progress(len(cases), len(cases), "", "pronto")
+    res.clmax_mode = config_mode
+    if context.config.analysis.drag_correction:
+        res.drag_mode = "calibrada com ensaios (o CDmin destas asas entrou no ajuste; o L/D, não)"
     out = ToolResult("validação 3D", res, figures=[_figure(res, root)])
     if generate_report:
         from iolayer.report import ReportBuilder

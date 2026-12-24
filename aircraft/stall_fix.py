@@ -21,9 +21,9 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from aircraft.geometry import Aircraft
 
-TWIST, TAPER, FOIL, BOTH = "torcao", "afilamento", "perfil", "combinado"
+TWIST, TAPER, FOIL, BOTH, TRAVEL = "torcao", "afilamento", "perfil", "combinado", "curso"
 LABEL = {"atual": "Atual", TWIST: "Mais torção", TAPER: "Ponta mais larga", FOIL: "Outro perfil na ponta",
-         BOTH: "Torção e ponta mais larga"}
+         BOTH: "Torção e ponta mais larga", TRAVEL: "Menos curso para cabrar"}
 
 
 def add_washout(aircraft: Aircraft, degrees: float) -> Aircraft:
@@ -58,6 +58,27 @@ def widen_tip(aircraft: Aircraft, ratio: float) -> Aircraft:
     for s, (_c, quarter) in zip(secs, old):
         s.chord = float(s.chord * k)
         s.offset = float(quarter - 0.25 * s.chord)
+    return plane
+
+
+def limit_nose_up(aircraft: Aircraft, travel: float) -> Aircraft:
+    """Cópia com o curso do profundor (ou elevon) para cabrar em ``travel`` [°]."""
+    from aircraft.rotation import elevator
+
+    plane = copy.deepcopy(aircraft)
+    ctl = elevator(plane)
+    if ctl is None:
+        raise ValueError("Sem profundor declarado.")
+    tail = plane.horizontal_tail
+    front = tail is not None and tail.position[0] + 0.5 * tail.sections[0].chord < plane.cg_x
+    for s in plane.surfaces:
+        for c in s.controls:
+            if c.name != ctl[0]:
+                continue
+            if front:
+                c.up_deflection, c.max_deflection = c.limit(-1.0), float(travel)
+            else:
+                c.up_deflection = float(travel)
     return plane
 
 
@@ -98,6 +119,8 @@ class Option:
     v_stall: float = math.nan
     ld_max: float = math.nan
     show: object = None
+    #: Por que não usar esta opção, mesmo resolvendo o estol.
+    blocked: List[str] = field(default_factory=list)
 
     @property
     def label(self) -> str:

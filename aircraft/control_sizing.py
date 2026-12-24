@@ -76,7 +76,7 @@ from __future__ import annotations
 
 import copy
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -120,6 +120,57 @@ def plain_flap_factor(delta_deg: float, flap_ratio: float) -> float:
     return float(np.clip(0.85 - drop, 0.45, 0.85))
 
 
+def time_to_bank(croll: float, clp: float, ixx: float, rho: float, speed: float, area: float, span: float,
+                 bank_deg: float = 30.0) -> Tuple[float, float]:
+    """``(tempo até a inclinação [s], pb/2V)`` com o comando dando ``croll`` de Cl."""
+    helix = croll / max(abs(clp), 1e-9)
+    p = helix * 2.0 * speed / span
+    q = 0.5 * rho * speed ** 2
+    tau = ixx / max(abs(clp) * q * area * span * span / (2 * speed), 1e-12)
+    if p < 1e-9:
+        return 99.0, 0.0
+    # φ(t) = p·(t − τ(1 − e^{−t/τ})), resposta de 1ª ordem.
+    target = math.radians(bank_deg) / p
+    t = target + tau
+    for _ in range(12):
+        f = t - tau * (1 - math.exp(-t / tau)) - target
+        t = max(t - f / max(1 - math.exp(-t / tau), 1e-6), 1e-6)
+    return t, helix
+
+
+def aircraft_roll_time(aircraft: Aircraft, polar, mass: float, flight, rho: float) -> float:
+    """Tempo para 30° [s] na aproximação com o aileron ou elevon todo; ``inf`` sem ele.
+
+    A mesma conta do dimensionamento, sobre a geometria pronta. ``flight``:
+    :class:`core.config.FlightConfig`."""
+    from aircraft.controls import ControlAnalyzer
+    from aircraft.lateral import LateralAnalyzer
+
+    moving = [c for c in aircraft.wing.controls if c.antisymmetric]
+    if not moving or not math.isfinite(polar.cl_max) or polar.cl_max <= 0:
+        return math.inf
+    c = max(moving, key=lambda k: (k.y_end - k.y_start) * (1 - k.hinge_chord))
+    s, b = aircraft.reference_area, aircraft.reference_span
+    v = flight.approach_factor * math.sqrt(2 * mass * G / (rho * s * polar.cl_max))
+    need = polar.cl_max / flight.approach_factor ** 2
+    pts = sorted(polar.usable(), key=lambda p: p.cl)
+    alpha = float(np.interp(need, [p.cl for p in pts], [p.alpha for p in pts]))
+    ratio = 1.0 - c.hinge_chord
+
+    def eff(angle: float) -> float:
+        return math.radians(angle) * plain_flap_factor(angle, ratio)
+
+    throw = eff(c.max_deflection)
+    if _elevon_pair(aircraft.wing) is not None:     # em cima da deflexão que trima
+        t0 = float(np.interp(need, [p.cl for p in pts], [getattr(p, "deflection", 0.0) or 0.0 for p in pts]))
+        throw = 0.5 * (eff(t0 + c.max_deflection) - eff(t0 - c.max_deflection))
+    an = ControlAnalyzer(aircraft)
+    cld = abs(an.derivative(c.name, alpha).croll_delta)
+    clp = LateralAnalyzer(aircraft, mesh=an.mesh).evaluate(alpha).cl_p
+    ixx = float(flight.inertia_kgm2[0]) or mass * (b * float(flight.gyration_radii[0]) / 2) ** 2
+    return time_to_bank(cld * max(throw, 0.0), clp, ixx, rho, v, s, b)[0]
+
+
 def _pin_controls(surface) -> None:
     """Seções extras nas pontas dos comandos, para a malha terminar ali."""
     from aircraft.geometry import Section
@@ -148,11 +199,17 @@ class ControlDesign:
     y1: float                   # fim
     deflection: float           # curso [°] (no elevon, o total)
     roll: float = 0.0           # elevon: parte do curso para rolar [°]; o resto arfa
+    down: float = 0.0           # curso de arfagem para picar [°]; 0 = igual ao de cabrar
 
     @property
     def pitch(self) -> float:
         """Curso disponível para arfar [°]."""
         return self.deflection - self.roll if self.role == "elevon" else self.deflection
+
+    @property
+    def pitch_down(self) -> float:
+        """Curso para picar [°]."""
+        return self.down if self.down > 0 else self.pitch
 
     def as_tuple(self) -> Tuple[float, float, float, float]:
         return self.flap_ratio, self.y0, self.y1, self.deflection
@@ -225,6 +282,8 @@ class Requirements:
     stall_reach: str = ""
     #: Outras condições de carga para a trimagem: ``(massa, x do CG)``.
     extra_cases: Tuple[Tuple[float, float], ...] = ()
+    #: Derrapagem ao rolar com o curso todo [°]; 0 não exige do leme.
+    sideslip_max: float = 0.0
 
 
 @dataclass
@@ -318,6 +377,15 @@ def _behind_hinge(mesh, ci: int) -> Tuple[np.ndarray, np.ndarray]:
     return frac, point
 
 
+def _light(aircraft: Aircraft, index: int) -> Aircraft:
+    """Malha mais leve nas superfícies que só interferem na ``index``."""
+    plane = copy.deepcopy(aircraft)
+    for i, s in enumerate(plane.surfaces):
+        if i != index:
+            s.n_span, s.n_chord = min(int(s.n_span), 30), min(int(s.n_chord), 8)
+    return plane
+
+
 def build_map(aircraft: Aircraft, role: str, alpha: float, ground_height: Optional[float] = None,
               ratios: Sequence[float] = MAP_RATIOS, segments: int = MAP_SEGMENTS,
               cancelled: Callable[[], bool] = lambda: False) -> Optional[SurfaceMap]:
@@ -325,6 +393,7 @@ def build_map(aircraft: Aircraft, role: str, alpha: float, ground_height: Option
     index = next((i for i, s in enumerate(aircraft.surfaces) if s.kind == ROLE_KIND[role]), None)
     if index is None:
         return None
+    aircraft = _light(aircraft, index)
     if role == "elevon":
         # O mapa simétrico dá arfagem, sustentação e charneira; o antissimétrico,
         # rolamento e guinada.
@@ -395,7 +464,8 @@ def _wing_map(aircraft: Aircraft, index: int, antisymmetric: bool, alpha: float,
 def scale_tail(aircraft: Aircraft, index: int, k: float) -> Aircraft:
     """Cópia com a área da superfície ``index`` multiplicada por ``k``.
 
-    A forma não muda (corda e envergadura por √k), o ponto de 1/4 da corda da
+    A forma não muda (corda e envergadura por √k; num endplate, só a altura,
+    por k), o ponto de 1/4 da corda da
     raiz fica no lugar (o braço de cauda também) e as medidas saem em
     milímetros inteiros. Derivas presas nas pontas da horizontal acompanham.
     """
@@ -403,13 +473,18 @@ def scale_tail(aircraft: Aircraft, index: int, k: float) -> Aircraft:
     if abs(k - 1.0) < 1e-9:
         return plane
     surf = plane.surfaces[index]
-    f = math.sqrt(k)
+    f = g = math.sqrt(k)
+    if surf.kind == SURFACE_VTAIL and tip_fin(plane) == index:
+        # Endplate: só a altura muda. Com a corda maior que a da ponta ele
+        # passaria do bordo de fuga e o vórtice de ponta da asa cairia dentro
+        # da malha dele, o que estraga a solução do VLM.
+        f, g = k, 1.0
     root, tip = float(surf.sections[0].chord), float(surf.sections[-1].y)
     old_y = [float(q.y) for q in surf.sections]
     y0 = old_y[0]
     for q in surf.sections:
         q.y = round(y0 + (q.y - y0) * f, 3)
-        q.chord, q.offset = round(q.chord * f, 3), round(q.offset * f, 3)
+        q.chord, q.offset = round(q.chord * g, 4 if g == 1.0 else 3), round(q.offset * f, 3)
     new_y = [float(q.y) for q in surf.sections]
     for c in surf.controls:
         c.y_start, c.y_end = (float(np.interp(v, old_y, new_y)) for v in (c.y_start, c.y_end))
@@ -424,12 +499,105 @@ def scale_tail(aircraft: Aircraft, index: int, k: float) -> Aircraft:
     return plane
 
 
+SIDE_LABEL = {"both": "centrado na asa", "up": "para cima", "down": "para baixo"}
+
+
+def tip_fin(aircraft: Aircraft) -> Optional[int]:
+    """Índice do endplate (superfície vertical na ponta da asa), se houver."""
+    wing = aircraft.wing
+    tip = wing.position[1] + wing.sections[-1].y
+    return next((i for i, s in enumerate(aircraft.surfaces) if s.kind == SURFACE_VTAIL
+                 and abs(abs(s.position[1]) - tip) < 0.03 * tip), None)
+
+
+def endplates(aircraft: Aircraft, height: float, side: str = "both", airfoil: str = "NACA0009") -> List[object]:
+    """Par de endplates retangulares, com a corda da ponta da asa.
+
+    ``side``: ``both`` (metade para cima, metade para baixo), ``up`` ou
+    ``down``. O centrado é uma superfície só, com o leme de ponta a ponta."""
+    from aircraft.winglet import WingletDesign, winglet_surfaces
+
+    out = winglet_surfaces(aircraft, WingletDesign("up" if side == "both" else side, height, airfoil=airfoil,
+                                                   family="endplate"))
+    if side == "both":
+        for s in out:
+            x, y, z = s.position
+            t = math.radians(s.tilt)
+            s.position = (x, y - 0.5 * height * math.sin(t), z - 0.5 * height * math.cos(t))
+            s.n_span = 6                    # par: uma borda da malha cai no plano da asa
+    used = {s.name for s in aircraft.surfaces}
+    for s in out:
+        s.name = "endplate" if "endplate" not in used else "endplate do leme"
+    return out
+
+
+def with_endplates(aircraft: Aircraft, height: float, side: str = "both", airfoil: str = "NACA0009") -> Aircraft:
+    plane = copy.deepcopy(aircraft)
+    plane.surfaces.extend(endplates(plane, height, side, airfoil))
+    plane.validate()
+    return plane
+
+
+def fit_endplates(aircraft: Aircraft, req: Requirements, polar_curve, bounds: Dict[str, "SizingBounds"], roll_role: str,
+                  heights: Tuple[float, float], sides: Sequence[str] = ("both",), airfoil: str = "NACA0009",
+                  step: float = 0.01, effectiveness=None, coeffs=None, cancelled=lambda: False,
+                  message=lambda _m: None) -> Tuple[float, str, bool]:
+    """Menor altura de endplate cujo leme cumpre os requisitos: ``(altura, lado, cumpre?)``.
+
+    Bisseção na altura, com a asa em malha leve; o dimensionamento final roda
+    depois na malha da aeronave."""
+    from aircraft.stall_fix import draft
+
+    light = draft(aircraft)
+    first = ControlSizer(light, req, polar_curve, (roll_role,), effectiveness, coeffs, cancelled, lambda _m: None)
+    if cancelled() or roll_role not in first.maps:
+        return heights[1], sides[0], False
+    first.set_roll(first.optimize(roll_role, bounds[roll_role]))
+
+    def works(h: float, side: str) -> bool:
+        message(f"Endplate {SIDE_LABEL[side]} de {1000 * h:.0f} mm")
+        sz = ControlSizer(with_endplates(light, h, side, airfoil), req, polar_curve, ("yaw",), effectiveness, coeffs,
+                          cancelled, lambda _m: None)
+        if cancelled() or "yaw" not in sz.maps:
+            return False
+        sz.roll_moments = first.roll_moments
+        cs = sz.checks(sz.optimize("yaw", bounds["yaw"]))
+        worst[side] = max(c.shortfall for c in cs)
+        return all(c.ok for c in cs)
+
+    n_lo, n_hi = (int(round(h / step)) for h in heights)
+    best: Optional[Tuple[int, str]] = None
+    worst: Dict[str, float] = {}            # quanto falta em cada lado, no último teste
+    for side in sides:
+        lo, hi = n_lo, n_hi if best is None else best[0] - 1
+        if hi < lo or cancelled() or not works(hi * step, side):
+            continue
+        if works(lo * step, side):
+            best = (lo, side)
+            break
+        while hi - lo > 1 and not cancelled():
+            mid = (lo + hi) // 2
+            if works(mid * step, side):
+                hi = mid
+            else:
+                lo = mid
+        best = (hi, side)
+    if best is None:
+        return n_hi * step, min(worst, key=worst.get) if worst else sides[0], False
+    return best[0] * step, best[1], True
+
+
 def apply_designs(aircraft: Aircraft, maps: Dict[str, SurfaceMap], designs: Dict[str, ControlDesign],
-                  tail: Optional[Dict[str, "TailChange"]] = None) -> Aircraft:
+                  tail: Optional[Dict[str, "TailChange"]] = None, added: Sequence[object] = ()) -> Aircraft:
     """Cópia da aeronave com os comandos novos (mantém nome e ganho dos
     existentes; os outros comandos da superfície não mudam). ``tail`` muda
-    antes o tamanho das empenagens dos comandos pedidos."""
+    antes o tamanho das empenagens dos comandos pedidos; ``added`` são os
+    endplates criados, que entram junto com o leme."""
     plane = copy.deepcopy(aircraft)
+    if added and "yaw" in designs:
+        if len(plane.surfaces) != maps["yaw"].surface_index:
+            raise ValueError("As superfícies da aeronave mudaram desde o dimensionamento. Rode de novo.")
+        plane.surfaces.extend(copy.deepcopy(list(added)))
     for role in designs:
         t = (tail or {}).get(role)
         if t is not None and abs(t.factor - 1.0) > 1e-9:
@@ -444,7 +612,7 @@ def apply_designs(aircraft: Aircraft, maps: Dict[str, SurfaceMap], designs: Dict
             raise ValueError(f"A superfície do {ROLE_LABEL[role]} mudou desde o dimensionamento. Rode de novo.")
         y0 = float(surf.sections[0].y)
         if role == "elevon":
-            _place_elevon(plane, surf, d, y0, m.span)
+            _place_elevon(plane, surf, d, y0, m.span, _travels(m, d))
             continue
         same = [c for c in surf.controls if c.antisymmetric == (role == "roll")]
         old = max(same, key=lambda k: (k.y_end - k.y_start) * (1 - k.hinge_chord)) if same else None
@@ -456,6 +624,8 @@ def apply_designs(aircraft: Aircraft, maps: Dict[str, SurfaceMap], designs: Dict
                              y_end=min(round(y0 + d.y1 * m.span, 5), float(surf.sections[-1].y)),
                              antisymmetric=role == "roll", gain=old.gain if old is not None else 1.0,
                              max_deflection=round(d.deflection, 2))
+        if role == "pitch":
+            new.max_deflection, new.up_deflection = _travels(m, d)
         if old is not None:
             surf.controls[surf.controls.index(old)] = new
         else:
@@ -474,7 +644,17 @@ def _elevon_pair(surf) -> Optional[Tuple[ControlSurface, ControlSurface]]:
     return None
 
 
-def _place_elevon(plane: Aircraft, surf, d: ControlDesign, y0: float, span: float) -> None:
+def _travels(m: SurfaceMap, d: ControlDesign) -> Tuple[float, float]:
+    """``(curso, curso para cima)`` da geometria: cabrar sobe o bordo de fuga
+    quando a superfície fica atrás do CG e desce num canard."""
+    if d.pitch_down == d.pitch:
+        return round(d.pitch, 2), 0.0
+    up, down = (d.pitch, d.pitch_down) if m.derivative("Cm", d) < 0 else (d.pitch_down, d.pitch)
+    return round(down, 2), round(up, 2)
+
+
+def _place_elevon(plane: Aircraft, surf, d: ControlDesign, y0: float, span: float,
+                  travels: Tuple[float, float]) -> None:
     """Põe o elevon na asa, no lugar dos comandos que ocupam o mesmo trecho."""
     start = round(y0 + d.y0 * span, 5)
     end = min(round(y0 + d.y1 * span, 5), float(surf.sections[-1].y))
@@ -483,13 +663,13 @@ def _place_elevon(plane: Aircraft, surf, d: ControlDesign, y0: float, span: floa
     surf.controls = [c for c in surf.controls
                      if not (pair and any(c is p for p in pair)) and (c.y_end <= start + 1e-6 or c.y_start >= end - 1e-6)]
     used = {c.name for s in plane.surfaces for c in s.controls}
-    for name, anti, travel in zip(names, (False, True), (d.pitch, d.roll)):
+    for name, anti, travel, up in ((names[0], False, travels[0], travels[1]), (names[1], True, d.roll, 0.0)):
         while name in used:
             name += "_2"
         used.add(name)
         surf.controls.append(ControlSurface(name=name, hinge_chord=round(1.0 - d.flap_ratio, 4), y_start=start,
                                             y_end=end, antisymmetric=anti, gain=1.0,
-                                            max_deflection=round(travel, 2)))
+                                            max_deflection=round(travel, 2), up_deflection=round(up, 2)))
 
 
 # --------------------------------------------------------------------------- #
@@ -540,6 +720,11 @@ class SizingResult:
     verification: List[Dict[str, object]] = field(default_factory=list)
     evaluations: int = 0
     tail: Dict[str, TailChange] = field(default_factory=dict)
+    #: Endplates criados para o leme (superfícies a acrescentar) e o tamanho.
+    added: List[object] = field(default_factory=list)
+    endplate: Dict[str, float] = field(default_factory=dict)
+    #: Derrapagem ao rolar com o curso todo: sem leme e com ele [°].
+    sideslip: Tuple[float, float] = (math.nan, math.nan)
     max_crosswind: float = math.nan      # través que o leme novo segura [m/s]
     #: Elevon: margem estática e CL que a trimagem tira na aproximação.
     elevon_info: Dict[str, float] = field(default_factory=dict)
@@ -604,8 +789,12 @@ class SizingResult:
             span = self.maps[role].span
             out[ROLE_LABEL[role]] = (f"corda móvel {100 * d.flap_ratio:.0f} %, de {1000 * d.y0 * span:.0f} a "
                                      f"{1000 * d.y1 * span:.0f} mm, curso ±{d.deflection:.0f}°")
+            arf = (f"±{d.pitch:.0f}° para arfar" if d.pitch_down == d.pitch else
+                   f"{d.pitch:.0f}° para cabrar, {d.pitch_down:.0f}° para picar")
             if role == "elevon":
-                out[ROLE_LABEL[role]] += f" (±{d.pitch:.0f}° para arfar e ±{d.roll:.0f}° para rolar)"
+                out[ROLE_LABEL[role]] += f" ({arf} e ±{d.roll:.0f}° para rolar)"
+            elif d.pitch_down != d.pitch:
+                out[ROLE_LABEL[role]] = out[ROLE_LABEL[role]].replace(f"curso ±{d.deflection:.0f}°", f"curso de {arf}")
             old = self.before_area.get(role)
             change = f" (era {1e4 * old:.0f})" if old else ""
             out[f"área móvel [cm²], {ROLE_LABEL[role]}"] = f"{1e4 * self.area[role]:.0f}{change}"
@@ -621,6 +810,13 @@ class SizingResult:
             out["elevon para trimar a aproximação [°]"] = f"{i['trim']:+.1f}"
             out["CL perdido nessa trimagem"] = f"{i['cl_lost']:.3f} ({100 * i['cl_lost'] / i['cl']:.0f} % do CL)"
             out["margem estática"] = f"{100 * i['margin']:.0f} %"
+        if self.endplate:
+            e = self.endplate
+            out["endplate novo"] = (f"{SIDE_LABEL[e['side']]}, {1000 * e['height']:.0f} mm de altura, corda {1000 * e['chord']:.0f} mm, "
+                                    f"{1e4 * e['area']:.0f} cm² por lado")
+        if math.isfinite(self.sideslip[0]):
+            out["derrapagem ao rolar até 45° no curso todo [°]"] = (f"{self.sideslip[0]:.1f} sem leme, "
+                                                            f"{self.sideslip[1]:.1f} com leme")
         if math.isfinite(self.max_crosswind):
             out["través que o leme segura na rotação [m/s]"] = f"{self.max_crosswind:.1f}"
         out["candidatos avaliados"] = self.evaluations
@@ -743,6 +939,8 @@ class ControlSizer:
                 self.cnb -= body
                 # A fuselagem desestabiliza: alivia o leme no través.
                 self.cn_beta += body * math.radians(self.beta)
+        if "yaw" in self.maps and req.sideslip_max > 0:
+            self.lat = LateralAnalyzer(clean).evaluate(self.alpha_app)
         self.free = free
 
     # ------------------------------------------------------------------ #
@@ -759,6 +957,7 @@ class ControlSizer:
                     out[role] = ControlDesign(role, 1.0 - a.hinge_chord, (a.y_start - y0) / m.span,
                                               (a.y_end - y0) / m.span, a.max_deflection + b.max_deflection,
                                               b.max_deflection)
+                    self._read_travels(out[role], m, a, b.max_deflection)
                 continue
             pool = [c for c in surf.controls if c.antisymmetric == (role == "roll")]
             if not pool:
@@ -767,7 +966,16 @@ class ControlSizer:
             y0 = float(surf.sections[0].y)
             out[role] = ControlDesign(role, 1.0 - c.hinge_chord, (c.y_start - y0) / m.span, (c.y_end - y0) / m.span,
                                       c.max_deflection)
+            if role == "pitch":
+                self._read_travels(out[role], m, c, 0.0)
         return out
+
+    @staticmethod
+    def _read_travels(d: ControlDesign, m: SurfaceMap, c: ControlSurface, roll: float) -> None:
+        if c.limit(-1.0) == c.limit(1.0):
+            return
+        nose = math.copysign(1.0, m.derivative("Cm", d))
+        d.deflection, d.down = c.limit(nose) + roll, c.limit(-nose)
 
     # -- requisitos ------------------------------------------------------ #
     def _effective(self, d: ControlDesign, angle: Optional[float] = None) -> float:
@@ -811,12 +1019,29 @@ class ControlSizer:
     def trim_usage(self, d: ControlDesign) -> Tuple[float, float]:
         """Maior fração do curso usada para trimar e a velocidade em que ocorre."""
         worst, speed = 0.0, float("nan")
+        for v, up, need in self._trim_needs(d):
+            use = need / max(d.pitch if up else d.pitch_down, 1e-6)
+            if use > worst:
+                worst, speed = use, v
+        return worst, speed
+
+    def _trim_needs(self, d: ControlDesign) -> List[Tuple[float, bool, float]]:
+        """``(V, cabrando?, deflexão [°])`` de cada ponto de trimagem."""
+        out = []
         for v, cm, dx in self.trim_cm:
             eff = abs(self._pitch_power(d, dx))
             need = math.degrees(abs(cm) / eff) / self.eff(d.role, 8.0, d.flap_ratio) if eff > 1e-9 else 999.0
-            if need > worst:
-                worst, speed = need, v
-        return worst / max(d.pitch, 1e-6), speed
+            out.append((v, cm < 0, need))
+        return out
+
+    def split_travel(self, d: ControlDesign, least: float = 5.0) -> ControlDesign:
+        """Curso para picar só do tamanho que a trimagem pede (piso ``least``).
+
+        A decolagem e a aproximação dimensionam o curso para cabrar; para picar
+        sobra curso, e curso à toa pede mais servo e folga na instalação."""
+        need = max([n for _v, up, n in self._trim_needs(d) if not up] or [0.0])
+        down = float(math.ceil(max(need / max(self.req.max_usage, 1e-6), least) - 1e-9))
+        return replace(d, down=down if down < d.pitch else 0.0)
 
     def stall_usage(self, d: ControlDesign) -> float:
         """Fração do curso para manter a aeronave no CLmax, em voo lento e reto.
@@ -834,20 +1059,56 @@ class ControlSizer:
         if d.role == "elevon":              # em cima da deflexão que já trima
             t0 = self.approach_trim(d)
             throw = 0.5 * (self._effective(d, t0 + d.roll) - self._effective(d, t0 - d.roll))
-        helix = abs(cld) * max(throw, 0.0) / max(abs(self.clp), 1e-9)
-        p = helix * 2.0 * r.v_approach / self.aircraft.reference_span
-        q = 0.5 * r.rho * r.v_approach ** 2
-        b = self.aircraft.reference_span
-        tau = r.inertia[0] / max(abs(self.clp) * q * self.aircraft.reference_area * b * b / (2 * r.v_approach), 1e-12)
-        if p < 1e-9:
-            return 99.0, 0.0
-        # φ(t) = p·(t − τ(1 − e^{−t/τ})) = 30°, resposta de 1ª ordem.
-        target = math.radians(30.0) / p
-        t = target + tau
-        for _ in range(12):
-            f = t - tau * (1 - math.exp(-t / tau)) - target
-            t = max(t - f / max(1 - math.exp(-t / tau), 1e-6), 1e-6)
-        return t, helix
+        return time_to_bank(abs(cld) * max(throw, 0.0), self.clp, r.inertia[0], r.rho, r.v_approach,
+                            self.aircraft.reference_area, self.aircraft.reference_span)
+
+    #: (Cl, Cn) do comando de rolamento no curso todo, na aproximação.
+    roll_moments: Optional[Tuple[float, float]] = None
+
+    def set_roll(self, d: ControlDesign) -> None:
+        """Guarda os momentos do comando de rolamento ``d`` no curso todo."""
+        m = self.maps[d.role]
+        throw = self._effective(d)
+        if d.role == "elevon":
+            t0 = self.approach_trim(d)
+            throw = 0.5 * (self._effective(d, t0 + d.roll) - self._effective(d, t0 - d.roll))
+        self.roll_moments = (m.derivative("Cl", d) * throw, m.derivative("Cn", d) * throw)
+
+    def roll_sideslip(self, d: Optional[ControlDesign] = None) -> float:
+        """Maior derrapagem [°] ao rolar até 45° com o curso todo.
+
+        Integra as equações látero-direcionais linearizadas na aproximação
+        (β, p, r, φ). Com ``d``, o leme cancela a guinada do rolamento e segura
+        β, até ``max_usage`` do curso: a mesma lei do capítulo Rolamento."""
+        if self.roll_moments is None:
+            return 0.0
+        r, ac, D = self.req, self.aircraft, self.lat
+        cl_a, cn_a = self.roll_moments
+        sign = math.copysign(1.0, cl_a) if cl_a else 1.0
+        cl_a, cn_a = abs(cl_a), sign * cn_a
+        cl_r = cn_r = cy_r = 0.0
+        if d is not None:
+            m, e = self.maps["yaw"], self.req.max_usage * self._effective(d)
+            cl_r, cn_r, cy_r = (m.derivative(k, d) * e for k in ("Cl", "Cn", "CY"))
+        v, b = r.v_approach, ac.reference_span
+        q = 0.5 * r.rho * v * v * ac.reference_area
+        kx, kz, ky, h = q * b / r.inertia[0], q * b / r.inertia[2], q / (r.mass * v), b / (2 * v)
+        hold = 2.0 * max(self.cnb, 0.02)
+        beta = p = yaw = phi = top = 0.0
+        dt = 0.01
+        for _ in range(300):
+            u = 0.0
+            if abs(cn_r) > 1e-9:
+                u = min(max((-cn_a - D.cn_p * p * h + hold * beta) / cn_r, -1.0), 1.0)
+            dp = kx * (cl_a + D.cl_p * p * h + D.cl_beta * beta + D.cl_r * yaw * h + cl_r * u)
+            dr = kz * (cn_a + D.cn_p * p * h + self.cnb * beta + D.cn_r * yaw * h + cn_r * u)
+            db = ky * (D.cy_beta * beta + cy_r * u) - yaw + G / v * math.sin(phi)
+            p, yaw = p + dt * dp, yaw + dt * dr
+            beta, phi = beta + dt * db, phi + dt * p
+            top = max(top, abs(beta))
+            if abs(phi) >= math.radians(45.0) or top > 1.5:
+                break
+        return min(math.degrees(top), 90.0)
 
     def rudder_usage(self, d: ControlDesign) -> float:
         """Fração do curso do leme que o vento de través na rotação consome."""
@@ -890,7 +1151,10 @@ class ControlSizer:
             if r.roll_helix > 0:
                 add("ângulo de hélice pb/2V", helix, r.roll_helix, "", True)
         if d.role == "yaw":
-            add("curso usado no través", 100 * self.rudder_usage(d), 100 * r.max_usage, "%", False)
+            if r.crosswind > 0:
+                add("curso usado no través", 100 * self.rudder_usage(d), 100 * r.max_usage, "%", False)
+            if r.sideslip_max > 0 and self.roll_moments is not None:
+                add("derrapagem ao rolar", self.roll_sideslip(d), r.sideslip_max, "°", False)
             if r.cn_beta_min > 0:
                 add("estabilidade direcional Cnβ", self.cnb, r.cn_beta_min, "/rad", True)
         if r.servo_kgfcm > 0:
@@ -1025,7 +1289,7 @@ class ControlSizer:
 def size_controls(aircraft: Aircraft, req: Requirements, polar_curve, bounds: Dict[str, SizingBounds],
                   roles: Sequence[str] = ROLES, effectiveness=None, coeffs=None, weights=None, hinge=None,
                   tail_range: Optional[Tuple[float, float]] = None,
-                  cancelled=lambda: False, message=lambda _m: None) -> SizingResult:
+                  cancelled=lambda: False, message=lambda _m: None, split_travel: bool = False) -> SizingResult:
     """Dimensiona os comandos pedidos e devolve a aeronave com eles.
 
     ``hinge``: função ``aeronave -> {comando: torque do servo [kgf·cm]}``
@@ -1044,7 +1308,8 @@ def size_controls(aircraft: Aircraft, req: Requirements, polar_curve, bounds: Di
     res.maps = sizer.maps
     for role in roles:
         if role not in sizer.maps:
-            res.warnings.append(f"Sem superfície para o {ROLE_LABEL[role]} (falta uma empenagem desse tipo).")
+            res.warnings.append(f"Sem superfície para o {ROLE_LABEL[role]} (falta uma empenagem desse tipo)."
+                                + (" Para criar uma, ligue Leme nos endplates." if role == "yaw" else ""))
     res.before = {k: v for k, v in sizer.current().items() if k in roles}
     now = _torques(hinge, aircraft, sizer.maps, res.before)
     for role, value in now.items():
@@ -1062,6 +1327,11 @@ def size_controls(aircraft: Aircraft, req: Requirements, polar_curve, bounds: Di
             continue
         message(f"Otimizando o {ROLE_LABEL[role]}")
         b = bounds[role]
+        if role == "yaw":
+            now = first.current()
+            rolling = next((d for d in (res.designs.get(r) or now.get(r) for r in ("elevon", "roll")) if d), None)
+            if rolling is not None:
+                sizer.set_roll(rolling)
         d = sizer.rounded(sizer.optimize(role, b), b)
         if tail_range is not None and role in ("pitch", "yaw") and not all(c.ok for c in sizer.checks(d)):
             change, better, best = resize_tail(aircraft, sizer, role, b, d, polar_curve, coeffs, tail_range, cancelled,
@@ -1084,6 +1354,8 @@ def size_controls(aircraft: Aircraft, req: Requirements, polar_curve, bounds: Di
                 break
             d = sizer.rounded(sizer.optimize(role, b), b)
             res.designs[role] = d
+        if split_travel and role in ("pitch", "elevon"):
+            d = res.designs[role] = sizer.split_travel(d)
         cs = sizer.checks(d)
         sizer.last = d
         res.checks += cs
@@ -1092,6 +1364,8 @@ def size_controls(aircraft: Aircraft, req: Requirements, polar_curve, bounds: Di
         res.sweeps[role] = sizer.sweep(role, d, b)
         if role == "yaw":
             res.max_crosswind = sizer.max_crosswind(d)
+            if sizer.roll_moments is not None and req.sideslip_max > 0:
+                res.sideslip = (sizer.roll_sideslip(), sizer.roll_sideslip(d))
         if role == "elevon":
             _elevon_notes(res, sizer, d)
         if sizer is not first:
@@ -1185,7 +1459,7 @@ def resize_tail(aircraft: Aircraft, base: ControlSizer, role: str, bounds: Sizin
             plane = scale_tail(aircraft, index, k)
             sz = ControlSizer(plane, base.req, polar_curve, (role,), base.eff,
                               _shifted_coeffs(aircraft, plane, coeffs, base.req), cancelled)
-            sz.weights, sz.hinge_scale = base.weights, dict(base.hinge_scale)
+            sz.weights, sz.hinge_scale, sz.roll_moments = base.weights, dict(base.hinge_scale), base.roll_moments
             d = sz.rounded(sz.optimize(role, bounds), bounds)
         cs = sz.checks(d)
         done[k] = (sz, d, cs, all(c.ok for c in cs))
@@ -1225,8 +1499,8 @@ def resize_tail(aircraft: Aircraft, base: ControlSizer, role: str, bounds: Sizin
 def _tail_notes(t: TailChange) -> List[str]:
     """Avisos sobre a empenagem mudada, ou por que ela não mudou."""
     if t.solved:
-        out = [f"A {t.label} muda {100 * (t.factor - 1):+.0f} % de área. A massa e o CG da aeronave não foram "
-               "recalculados: atualize-os na Geometria e rode de novo."]
+        out = [f"A {t.label} muda {100 * (t.factor - 1):+.0f} % de área. Os números aqui usam a massa e o CG "
+               "antigos: depois de aplicar, rode de novo."]
         if t.role == "pitch" and t.margin_after > 0.25:
             out.append(f"A margem estática vai a {100 * t.margin_after:.0f} %: a aeronave fica mais pesada de "
                        "arfagem. Recuar o CG pode dispensar parte da empenagem.")
@@ -1250,7 +1524,7 @@ def _torques(hinge, plane: Aircraft, maps, designs) -> Dict[str, float]:
         pair = _elevon_pair(surf)
         if pair is not None:
             surf.controls = [c for c in surf.controls if c is not pair[1]]
-            pair[0].max_deflection = d.deflection
+            pair[0].max_deflection, pair[0].up_deflection = d.deflection, 0.0
             value = hinge(one).get(pair[0].name)
             if value is not None:
                 out["elevon"] = float(value)
@@ -1279,6 +1553,7 @@ def _advice(role: str, c: Check, sizer: ControlSizer) -> str:
         "ângulo de hélice pb/2V": "aumente a faixa do aileron na envergadura ou o curso máximo",
         "curso usado no través": f"o leme segura {wind:.1f} m/s; uma "
                                 "deriva maior piora o través (aponta mais para o vento)",
+        "derrapagem ao rolar": "aumente a altura máxima do endplate ou a área da deriva, ou reduza o curso de rolamento",
         "estabilidade direcional Cnβ": "aumente a deriva ou o braço de cauda",
         "torque do servo": "use um servo mais forte ou reduza a velocidade de dimensionamento",
     }[c.name]

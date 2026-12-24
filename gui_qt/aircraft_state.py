@@ -66,6 +66,32 @@ class PlaneState(QObject):
         self.validate()
         self.changed.emit()
 
+    def apply_design(self, new: Aircraft, config: Any, analysis: Any = None, move_cg: bool = True) -> str:
+        """Põe na Geometria uma aeronave mudada por uma análise.
+
+        Com a opção ligada, massa vazia e CG acompanham as superfícies que
+        mudaram. Devolve o que dizer ao usuário."""
+        from structure.mass_change import spar_per_metre, with_mass
+
+        old, note = self.aircraft, "Massa e CG não mudam."
+        if not config.structure.mass.auto_update:
+            note = "Massa e CG não foram recalculados (a opção está desligada na Geometria)."
+        else:
+            try:
+                plane, change = with_mass(old, new, config.structure.mass, move_cg, spar_per_metre(analysis))
+                if change.matters:
+                    plane.empty_mass_kg = round(plane.empty_mass_kg, 4)     # 0,1 g e 0,1 mm bastam
+                    plane.cg_x, plane.cg_z = round(plane.cg_x, 4), round(plane.cg_z, 4)
+                    new = plane
+                    note = f"Atualizado: {change.text(move_cg)}."
+                    if config.performance.flight.items:
+                        note += " A planilha de Peso e balanceamento não muda sozinha: ajuste os itens lá."
+            except Exception as error:  # noqa: BLE001 - a geometria vale mesmo sem a conta de massa
+                logger.warning("Massa e CG não recalculados: %s", error)
+                note = f"Massa e CG não foram recalculados: {error}."
+        self.set(new)
+        return note
+
     def touch(self) -> None:
         """A geometria foi editada no lugar."""
         self.validate()

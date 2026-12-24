@@ -59,6 +59,7 @@ class TrimLine:
     speeds: np.ndarray
     deflection: np.ndarray
     limit: float
+    limit_up: float = 0.0
 
 
 @dataclass
@@ -149,8 +150,8 @@ def analyze_control(aircraft, polar_curve, roles: Dict[str, str], wb, perf, dyn,
     if pitch:
         ground = ControlAnalyzer(aircraft, ground_height=perf_cfg.wing_height_m)
         der = ground.derivative(pitch, perf_cfg.ground_alpha_deg)
-        dmax = der.max_deflection
         # Curso que cabra: mesmo sinal de Cm_delta (momento positivo = cabrar).
+        dmax = der.limit(der.cm_delta)
         delta = math.copysign(dmax, der.cm_delta)
         # O VLM superestima a eficácia de um flape simples; com as polares
         # defletidas do XFOIL a deflexão vira a equivalente viscosa.
@@ -234,11 +235,12 @@ def analyze_control(aircraft, polar_curve, roles: Dict[str, str], wb, perf, dyn,
                     defl.append(ca.trim(polar_curve.alpha_at(cl), pitch).deflection)
                 except Exception:  # noqa: BLE001
                     defl.append(float("nan"))
-            lim = ca.derivative(pitch, 0.0).max_deflection
-            line = TrimLine(name, case.cg_x, speeds, np.array(defl), lim)
+            pd = ca.derivative(pitch, 0.0)
+            line = TrimLine(name, case.cg_x, speeds, np.array(defl), pd.limit(1.0), pd.limit(-1.0))
             res.trims.append(line)
-            if np.nanmax(np.abs(line.deflection)) > lim:
-                res.warnings.append(f"Trimagem com o CG {name} passa do curso do profundor ({lim:.0f}°) em parte "
+            over = [pd.limit(d) for d in line.deflection if np.isfinite(d) and abs(d) > pd.limit(d)]
+            if over:
+                res.warnings.append(f"Trimagem com o CG {name} passa do curso do profundor ({over[0]:.0f}°) em parte "
                                     "do envelope.")
     return res
 
@@ -266,7 +268,7 @@ def figures(res: ControlAuthority, out_dir) -> List[Tuple[object, str]]:
     for t in res.trims:
         a2.plot(t.speeds, t.deflection, color=colors.get(t.name, "#555"), marker="o", ms=3, label=f"CG {t.name}")
         a2.axhline(t.limit, color="#999999", ls="--", lw=1)
-        a2.axhline(-t.limit, color="#999999", ls="--", lw=1)
+        a2.axhline(-(getattr(t, "limit_up", 0.0) or t.limit), color="#999999", ls="--", lw=1)
     a2.set_xlabel("V [m/s]")
     a2.set_ylabel("deflexão do profundor para trimar [°]")
     a2.set_title("Trimagem no envelope", fontsize=10)

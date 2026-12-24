@@ -64,7 +64,8 @@ QT_NAVIGATION: Sequence[Tuple[str, Sequence[Node]]] = (
                                        ("Aeroelasticidade", "aeroelastic_tab"))),
                        ("Projeto", (("Otimização e Pareto", "pareto_tab"),)))),
     NAVIGATION[3],
-    ("Validação", (("Ensaios de túnel", "validation_tab"), ("Asas em túnel (3D)", "validation3d_tab"),
+    ("Validação", (("Voo real", "flight_log_tab"),
+                   ("Ensaios de túnel", "validation_tab"), ("Asas em túnel (3D)", "validation3d_tab"),
                    ("CFD (OpenFOAM)", "openfoam_tab"),
                    ("CFD 3D da aeronave", "cfd3d_tab"))),
 )

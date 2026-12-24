@@ -129,7 +129,7 @@ def run_xflr5_compare(context: RunContext, aircraft: Aircraft, files: List[str],
     out = ExtraResult("XFLR5 e AVL", aircraft=plane)
     root = _root(context, "xflr5_avl")
     out.figure_dir = root / "figuras"
-    base = _ensure_base(context, plane, base, profiles_folder)
+    base = _ensure_base(context, plane, base, profiles_folder, False)
     out.base = base
     externals = []
     for f in files or []:
@@ -484,6 +484,7 @@ def run_pareto(context: RunContext, aircraft: Aircraft, profiles_folder=None, ba
     out.base = base
     res = ParetoStudy(outcome, float(getattr(getattr(base, "payload", None), "payload_kg", float("nan"))))
     res.optimized = optimized
+    res.mass_updated = bool(cfg.update_mass)
     out.result = res
     out.figures = pareto_figures(outcome, out.figure_dir)
     if generate_report:
@@ -842,7 +843,7 @@ def run_sim6dof(context: RunContext, aircraft: Aircraft, profiles_folder=None, b
     out = ExtraResult("simulação 6-DOF", aircraft=plane)
     root = _root(context, "sim6dof")
     out.figure_dir = root / "figuras"
-    base = _ensure_base(context, plane, base, profiles_folder)
+    base = _ensure_base(context, plane, base, profiles_folder, st.sim_payload_kg < 0 or st.sim_mode != "pouso")
     out.base = base
     settings, thrust, pl = sim_settings(context, plane, base)
     fl = perf.flight
@@ -887,7 +888,7 @@ def run_panel3d(context: RunContext, aircraft: Aircraft, profiles_folder=None,
     out.figure_dir = root / "figuras"
     bank, speed, nu = None, 0.0, 1.5e-5
     if getattr(st, "pan_viscous", False):
-        base = _ensure_base(context, plane, base, profiles_folder)
+        base = _ensure_base(context, plane, base, profiles_folder, False)
         out.base = base
         bank = getattr(base, "bank", None)
         speed = float(perf.analysis3d.velocity_ms)

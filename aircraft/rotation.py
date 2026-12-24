@@ -44,7 +44,7 @@ class RotationCase:
 
 
 def elevator(aircraft: Aircraft) -> Optional[Tuple[str, float, float]]:
-    """``(nome, curso máximo [°], corda do comando / corda)`` do profundor."""
+    """``(nome, curso para cabrar [°], corda do comando / corda)`` do profundor."""
     tail = aircraft.horizontal_tail
     pool = [c for c in (tail.controls if tail is not None else []) if not c.antisymmetric]
     if not pool:                            # asa voadora: elevon simétrico na asa
@@ -52,7 +52,9 @@ def elevator(aircraft: Aircraft) -> Optional[Tuple[str, float, float]]:
     if not pool:
         return None
     c = max(pool, key=lambda k: (k.y_end - k.y_start) * (1 - k.hinge_chord))
-    return c.name, float(c.max_deflection), float(1 - c.hinge_chord)
+    # Atrás do CG, cabrar é subir o bordo de fuga; num canard, descer.
+    front = tail is not None and tail.position[0] + 0.5 * tail.sections[0].chord < aircraft.cg_x
+    return c.name, c.limit(1.0 if front else -1.0), float(1 - c.hinge_chord)
 
 
 def case_from_config(aircraft: Aircraft, performance, thrust, density: float) -> RotationCase:

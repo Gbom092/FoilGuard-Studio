@@ -117,6 +117,29 @@ class ShowTables:
     #: Depois do fim da tabela (α até 90°): placa plana, para o voo que passa
     #: dela. Chaves alpha, cl, cd, cm, strip_cl, strip_cd; vazio = congela.
     deep: Dict[str, np.ndarray] = field(default_factory=dict)
+    #: Curso com o bordo de fuga para cima [rad], quando é diferente.
+    limits_up: Dict[str, float] = field(default_factory=dict)
+
+    def limit(self, role: str, sign: float) -> float:
+        """Curso [rad] no sentido de ``sign`` (positivo: bordo de fuga desce)."""
+        full = self.limits.get(role, 0.4)
+        return getattr(self, "limits_up", {}).get(role, full) if sign < 0 else full
+
+    def clip(self, role: str, value):
+        return np.clip(value, -self.limit(role, -1.0), self.limit(role, 1.0))
+
+    @property
+    def nose_up(self) -> float:
+        """Sentido do profundor que cabra: −1 (bordo de fuga para cima) atrás do CG."""
+        return math.copysign(1.0, float(self.cm_de[self.i_ref]))
+
+    def set_nose_up(self, travel: float) -> None:
+        """Troca só o curso para cabrar [rad]."""
+        if self.nose_up < 0:
+            self.limits_up = dict(getattr(self, "limits_up", {}), pitch=travel)
+        else:
+            self.limits_up = dict(getattr(self, "limits_up", {}), pitch=self.limit("pitch", -1.0))
+            self.limits["pitch"] = travel
 
     @property
     def i_ref(self) -> int:
@@ -382,6 +405,7 @@ def build_show_tables(aircraft: Aircraft, bank, settings, aero, parasite: float 
                      np.asarray(mesh.strip_area)[wing], tail_stall, eps, qt, clr, half, der=dict(aero.der),
                      yaw=dict(aero.ctl.get("yaw", {})),
                      limits={k: math.radians(v) for k, v in aero.ctl_max.items()}, names=dict(roles),
+                     limits_up={k: math.radians(v) for k, v in getattr(aero, "ctl_up", {}).items()},
                      s=aero.s, c=aero.c, b=aero.b)
     tab.strip_cd = np.array(cds)
     if al[-1] < 80.0:
@@ -525,8 +549,7 @@ class FreeFlight:
             cmd = t.at(t.cm_de, a) * t.at(t.q_tail, a) * g
             de = -t.at(t.cm, a) / cmd if abs(cmd) > 1e-6 else 0.0
             thr = float(np.clip(t.at(t.cd, a) * q / max(t.thrust(v), 1e-6), 0.0, 1.0))
-        lim = t.limits.get("pitch", 0.4)
-        return a, float(np.clip(de, -lim, lim)), thr
+        return a, float(t.clip("pitch", de)), thr
 
     def _gain(self, role: str, v: float, thr: float) -> float:
         return self.tab.prop_gain(role, v, thr) if self.propwash else 1.0
@@ -591,7 +614,6 @@ class FreeFlight:
         """RK4; ``pilot(t, y, info) -> (δe, δa, δr, manete)`` [rad, 0–1]."""
         dt = self.fast
         y = np.array(y0, float)
-        lim = self.tab.limits
         hist = {k: [] for k in STATE}
         ts = []
         t = 0.0
@@ -601,7 +623,7 @@ class FreeFlight:
         while t <= t_end + 1e-9:
             self._air = self.gust(t) if self.gust is not None else (0.0, 0.0)
             de, da, dr, thr = pilot(t, y, info)
-            cmd = tuple(float(np.clip(c, -lim.get(k, 0.4), lim.get(k, 0.4)))
+            cmd = tuple(float(self.tab.clip(k, c))
                         for c, k in ((de, "pitch"), (da, "roll"), (dr, "yaw"))) + (float(np.clip(thr, 0, 1)),)
             k1 = self.deriv(y, cmd, info)
             ts.append(t)
@@ -767,6 +789,16 @@ def build_chapters(ff: FreeFlight, v_cruise: float, v_stall: float, modes: Seque
             dr = ff.inertia[2] * (-3.0 * y[11]) / (qs * tab.b * tab.yaw["Cn"])
         return da, dr
 
+    def coordinate(y, info, da):
+        """Leme que cancela a guinada do rolamento e segura a derrapagem."""
+        cndr = tab.yaw.get("Cn", 0.0) if "yaw" in lim and getattr(ff, "coordinate", False) else 0.0
+        if abs(cndr) < 1e-6:
+            return 0.0
+        va = max(float(np.linalg.norm(y[3:6])), 1.0)
+        beta = math.radians(info.get("beta", 0.0))
+        cn = tab.der["Cnp"] * y[9] * tab.b / (2 * va) + tab.at(tab.cn_da, info.get("alpha", a0)) * da
+        return (-cn + 2.0 * tab.der["Cnbeta"] * beta) / (cndr * ff._gain("yaw", va, thr0))
+
     sp = 1.0          # todos os capítulos começam com 1 s trimado
     for key in keys:
         if cancelled():
@@ -778,7 +810,7 @@ def build_chapters(ff: FreeFlight, v_cruise: float, v_stall: float, modes: Seque
         if key == "curto" and "pitch" in lim:
             m = mode.get("período curto")
             width = float(np.clip(0.35 * m.period if m is not None and math.isfinite(m.period) else 0.2, 0.12, 0.5))
-            amp = min(0.35 * lim["pitch"], math.radians(8.0))
+            amp = min(0.35 * min(tab.limit("pitch", 1.0), tab.limit("pitch", -1.0)), math.radians(8.0))
             up = -math.copysign(1.0, tab.at(tab.cm_de, a0)) * -1.0      # sinal que cabra
             def pilot(t, _y, _i):
                 s = 1.0 if sp <= t < sp + width else -1.0 if sp + width <= t < sp + 2 * width else 0.0
@@ -796,7 +828,7 @@ def build_chapters(ff: FreeFlight, v_cruise: float, v_stall: float, modes: Seque
             sign = math.copysign(1.0, tab.at(tab.croll_da, a0))
             st = {"phase": 0, "t30": math.nan, "t45": math.nan}
 
-            def pilot(t, y, _i):
+            def pilot(t, y, info):
                 phi = math.degrees(y[6])
                 if t < sp:
                     return de0, 0.0, 0.0, thr0
@@ -805,9 +837,9 @@ def build_chapters(ff: FreeFlight, v_cruise: float, v_stall: float, modes: Seque
                 if st["phase"] == 0:
                     if phi >= 45 or t > sp + 6:
                         st["phase"], st["t45"] = 1, t
-                    return de0, sign * lim["roll"], 0.0, thr0
+                    return de0, sign * lim["roll"], coordinate(y, info, sign * lim["roll"]), thr0
                 da, dr = level(y)
-                return de0, da, dr, thr0
+                return de0, da, coordinate(y, info, da) if getattr(ff, "coordinate", False) else dr, thr0
             t, d = ff.fly(y0, pilot, 6.5)
             pmax = float(np.max(np.abs(d["p"])))
             helix = math.radians(pmax) * tab.b / (2 * v_cruise)
@@ -820,7 +852,9 @@ def build_chapters(ff: FreeFlight, v_cruise: float, v_stall: float, modes: Seque
             add(key, t, d, ev,
                 [("tempo para 30°", f"{st['t30']:.2f} s" if math.isfinite(st["t30"]) else "não chegou"),
                  ("taxa de rolamento máxima", f"{pmax:.0f}°/s"), ("pb/2V", f"{helix:.3f}"),
-                 ("derrapagem que o aileron causa", f"{adverse:.1f}°")] + _mode_text(mode.get("rolamento")),
+                 ("derrapagem que o aileron causa" + (", com leme" if getattr(ff, "coordinate", False) and "yaw" in lim
+                                                     else ""),
+                  f"{adverse:.1f}°")] + _mode_text(mode.get("rolamento")),
                 "Aileron no curso inteiro até 45°; depois o comando inverte e nivela as asas.")
         elif key == "dutch" and "yaw" in lim:
             m = mode.get("dutch roll")
@@ -884,13 +918,12 @@ def _quasi_static(ff: FreeFlight, t: np.ndarray, alpha: np.ndarray, v_max: float
     d.update(x=np.concatenate([[0], np.cumsum(0.5 * (v[1:] + v[:-1]) * np.diff(t))]), h=np.full_like(t, 60.0),
              theta=alpha.copy(), v=v, alpha=alpha)
     d["n"] = np.interp(alpha, tab.alpha, tab.cl) * 0.5 * ff.rho * v * v * tab.s / (ff.m * G)
-    lim = tab.limits.get("pitch", 0.4)
     de, thr = [], []
     for a, vv in zip(alpha, v):
         th = float(np.clip(0.5 * ff.rho * vv * vv * tab.s * tab.at(tab.cd, a) / max(tab.thrust(vv), 1e-6), 0, 1))
         cmd = tab.at(tab.cm_de, a) * tab.at(tab.q_tail, a) * ff._gain("pitch", vv, th)
         need = -tab.at(tab.cm, a) / cmd if abs(cmd) > 1e-6 else 0.0
-        de.append(math.degrees(np.clip(need, -lim, lim)))
+        de.append(math.degrees(tab.clip("pitch", need)))
         thr.append(th)
     d["de"], d["throttle"] = np.array(de), np.array(thr)
     return d
@@ -1006,7 +1039,6 @@ def _wake_sweep(ff: FreeFlight, v_cruise: float):
 
 def _stall_run(ff: FreeFlight, y0, a0, de0, thr0, level, v_stall):
     tab = ff.tab
-    lim = tab.limits["pitch"]
     goal = min(tab.alpha_peak + 2.0, float(tab.alpha[-1]) - 1.0)
     y0 = np.array(y0, float)
     y0[2] = -90.0                          # a recuperação de um estol ruim pede altura
@@ -1079,8 +1111,8 @@ def _stall_run(ff: FreeFlight, y0, a0, de0, thr0, level, v_stall):
             moment += 3.0 * ff.inertia[1] * wn * wn * math.radians(target - a)
         de = moment / (qs * cmd_eff) if abs(cmd_eff) > 1e-6 else 0.0
         if st["phase"] == 1:                # manche todo atrás, mantido
-            de = math.copysign(lim, cmd_eff)
-        if abs(de) >= lim and st["phase"] == 0:
+            de = math.copysign(tab.limit("pitch", cmd_eff), cmd_eff)
+        if abs(de) >= tab.limit("pitch", de) and st["phase"] == 0:
             if st["sat"] == 0.0:
                 st["t_sat"] = t
             st["sat"] += t - st["last"]

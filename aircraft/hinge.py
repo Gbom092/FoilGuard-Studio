@@ -166,12 +166,14 @@ def analyze_hinge(aircraft, settings, cfg, speed: float, density: float = 1.225,
         surface = aircraft.surfaces[surf_idx]
         vertical = surface.kind == SURFACE_VTAIL
         limit = float(mesh.control_limits.get(name, 20.0))
+        up = float(mesh.control_limits_up.get(name, limit))
         label = name
         if name in pairs:
             limit += float(pairs[name].max_deflection)
+            up += float(pairs[name].max_deflection)
             label = f"{name} + {pairs[name].name}"
-        deltas = [-limit, -0.5 * limit, 0.0, 0.5 * limit, limit]
-        ctrl = HingeControl(name=label, surface=surface.name, max_deflection=limit)
+        deltas = [-up, -0.5 * up, 0.0, 0.5 * limit, limit]
+        ctrl = HingeControl(name=label, surface=surface.name, max_deflection=max(limit, up))
         strip_side = mesh.strip_side[mesh.strip]
         sides = sorted({float(strip_side[k]) for k in np.where(mask)[0]}, reverse=True)
         side_data = {}

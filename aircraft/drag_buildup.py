@@ -221,8 +221,8 @@ def parasite_for_analysis(aircraft, performance, speed: Optional[float] = None,
     """CD0 parasita que a polar 3D deve usar (build-up se ligado)."""
     cfg = getattr(performance, "drag", None)
     if cfg is None or not cfg.enabled:
-        return legacy_parasite(aircraft, getattr(cfg, "include_fuselage", True))
+        return legacy_parasite(aircraft, getattr(cfg, "include_fuselage", True)) + getattr(cfg, "flight_cd0", 0.0)
     settings = performance.analysis3d
     v = float(speed if speed is not None else settings.velocity_ms)
     nu = float(kinematic_viscosity if kinematic_viscosity is not None else settings.kinematic_viscosity)
-    return parasite_buildup(aircraft, cfg, v, nu).total
+    return parasite_buildup(aircraft, cfg, v, nu).total + getattr(cfg, "flight_cd0", 0.0)

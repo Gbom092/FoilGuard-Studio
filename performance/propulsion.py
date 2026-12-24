@@ -188,9 +188,11 @@ def build_thrust_model(
     if config.model == "electric":
         from performance.electric import ElectricPropulsion
 
-        return ElectricPropulsion(
+        model = ElectricPropulsion(
             config.motor, config.propeller, config.battery, density=density
         )
+        model.flight_factor = float(getattr(config, "flight_factor", 1.0))
+        return model
 
     if config.thrust_curve_csv:
         candidate = Path(config.thrust_curve_csv)
@@ -207,7 +209,7 @@ def build_thrust_model(
                 thrusts=thrusts,
                 static_thrust_n=float(thrusts[0]),
                 zero_thrust_speed_ms=config.zero_thrust_speed_ms,
-                efficiency=config.installed_efficiency,
+                efficiency=config.installed_efficiency * getattr(config, "flight_factor", 1.0),
                 source=f"tabela medida ({candidate.name}, {speeds.size} pontos)",
             )
         except PropulsionError as error:
@@ -218,7 +220,7 @@ def build_thrust_model(
         thrusts=np.empty(0),
         static_thrust_n=config.static_thrust_n,
         zero_thrust_speed_ms=config.zero_thrust_speed_ms,
-        efficiency=config.installed_efficiency,
+        efficiency=config.installed_efficiency * getattr(config, "flight_factor", 1.0),
         source=(
             f"modelo quadrático (T0 = {config.static_thrust_n:.1f} N, "
             f"V(T=0) = {config.zero_thrust_speed_ms:.1f} m/s)"

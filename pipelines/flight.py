@@ -102,7 +102,7 @@ def run_flight(context: RunContext, aircraft: Aircraft, profiles_folder: Optiona
     from performance.envelope import PolarCurve, analyze_performance, figures as perf_figures
     from performance.propulsion import build_thrust_model
     from performance.weight_balance import analyze_weight_balance
-    from pipelines.aircraft import run_aircraft
+    from pipelines.aero_extras import _ensure_base
 
     config = context.config
     reporter = context.reporter
@@ -116,14 +116,8 @@ def run_flight(context: RunContext, aircraft: Aircraft, profiles_folder: Optiona
     out.figure_dir = root / "figuras"
     out.figure_dir.mkdir(parents=True, exist_ok=True)
 
-    if base is None or getattr(base, "polar", None) is None or not same_geometry(plane, base.aircraft):
-        reporter.stage("Análise completa da aeronave (polar 3D)")
-        reporter.message("Sem análise completa recente desta geometria: rodando Polar e estabilidade antes.")
-        base = run_aircraft(context, aircraft=plane, profiles_folder=profiles_folder, compute_payload=True,
-                            generate_plots=False, generate_report=False)
+    base = _ensure_base(context, plane, base, profiles_folder, cfg.payload_kg <= 0)
     out.base = base
-    if reporter.cancelled():
-        raise PipelineCancelled("cancelado")
     polar = base.polar
     curve = PolarCurve.from_polar(polar)
     payload = cfg.payload_kg if cfg.payload_kg > 0 else (

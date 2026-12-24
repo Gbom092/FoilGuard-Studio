@@ -80,7 +80,7 @@ class PanelMesh:
             pode obedecer a **mais de um** comando — é assim que um elevon
             responde ao mesmo tempo à arfagem e ao rolamento.
         control_hinges: Eixo unitário da dobradiça de cada painel, por comando.
-        control_limits: Deflexão máxima de cada comando [graus].
+        control_limits: Deflexão máxima de cada comando, para baixo [graus].
     """
 
     vortex_a: np.ndarray
@@ -111,6 +111,8 @@ class PanelMesh:
     control_signs: List[np.ndarray] = field(default_factory=list)
     control_hinges: List[np.ndarray] = field(default_factory=list)
     control_limits: Dict[str, float] = field(default_factory=dict)
+    #: Curso com o bordo de fuga para cima [graus] (igual ao outro se simétrico).
+    control_limits_up: Dict[str, float] = field(default_factory=dict)
     #: Ponto da linha de articulação na estação média da faixa, por painel.
     control_hinge_points: List[np.ndarray] = field(default_factory=list)
     #: Área da superfície móvel em cada faixa coberta (faixa -> m²), por comando.
@@ -235,6 +237,7 @@ def build_mesh(
     # um leme repartido entre dois endplates, defletem juntos.
     control_names: List[str] = []
     control_limits: Dict[str, float] = {}
+    control_limits_up: Dict[str, float] = {}
     for surface in aircraft.surfaces:
         for item in surface.controls:
             key = item.name.strip()
@@ -245,6 +248,7 @@ def build_mesh(
                 item.max_deflection if limit is None
                 else min(limit, item.max_deflection)
             )
+            control_limits_up[key] = min(control_limits_up.get(key, math.inf), item.limit(-1.0))
     for name in control_names:
         panel_signs[name] = []
         panel_hinges[name] = []
@@ -439,6 +443,7 @@ def build_mesh(
             np.asarray(panel_hinges[name], float) for name in control_names
         ],
         control_limits=control_limits,
+        control_limits_up=control_limits_up,
         control_hinge_points=[
             np.asarray(panel_hinge_points[name], float).reshape(-1, 3) for name in control_names
         ],

@@ -57,6 +57,7 @@ SECTIONS: Dict[str, str] = {
     "control_sizing_tab": "Dimensionamento dos comandos",
     "flight_show_tab": "Voo simulado em 3D",
     "stall_fix_tab": "Correção automática do estol",
+    "flight_log_tab": "Voo real",
     "validation3d_tab": "Validação da análise 3D",
     "panel3d_tab": "Método de painéis 3D",
     "home_page": "Painel do projeto",

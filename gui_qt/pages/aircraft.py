@@ -81,6 +81,17 @@ class AircraftPage(PlaneInfoMixin, SpecPage):
             F("performance.analysis3d.beta_step_deg", "Passo de β [°]"),
             F("performance.analysis3d.post_stall", "Pós-estol", "choice", options=POST_STALL,
               tip="Viterna: o cl cai até placa plana e a curva 3D tem pico; patamar: o cl fica no último valor."),
+            F("analysis.clmax_correction", "Correção do CLmax", "choice",
+              options={"": "Nenhuma (direto do solver)", "ensaios": "Calibrada com ensaios", "manual": "Fator manual"},
+              tip="XFOIL e NeuralFoil dão CLmax alto demais, e mais ainda em perfil grosso. Calibrada: baixa o clmax de "
+                  "cada seção pela espessura, com o fator que acerta as 7 asas do túnel da NACA (TN 1270). Vale para "
+                  "polar, estol, decolagem, carga útil e voo simulado."),
+            F("analysis.clmax_factor", "Fator manual do clmax", minimum=0.5,
+              tip="Só com Fator manual. Use o que saiu da página Voo real ou de um ensaio seu. 1 = sem correção."),
+            F("analysis.drag_correction", "Corrigir o arrasto de perfil pelos ensaios", "bool",
+              tip="XFOIL e NeuralFoil dão arrasto baixo no trecho colado: 11 % a Re 250 mil e 18 % a 4 milhões, contra "
+                  "túnel. Se você já aplicou uma calibração de Voo real, rode o Voo real de novo depois de ligar, "
+                  "senão parte do arrasto conta duas vezes."),
             F("performance.analysis3d.viscous", "Acoplar as polares do XFOIL faixa a faixa", "bool"),
             F("performance.analysis3d.nonlinear_lift", "Sustentação não linear (estol se espalhando)", "bool",
               tip="Corrige a torção de cada faixa até o cl do VLM bater com o viscoso (van Dam). Desligue para "
@@ -458,6 +469,8 @@ class TakeoffPage(_AircraftLinked):
         S("Conjunto motor-hélice", [
             F("performance.propulsion.model", "Como a tração é calculada", "choice", options=PROPULSION),
             F("performance.propulsion.installed_efficiency", "Fator de instalação (modelos 1 e 2)"),
+            F("performance.propulsion.flight_factor", "Tração real / prevista, medida em voo",
+              tip="Preenchido pela página Voo real. Multiplica a tração de qualquer modelo; 1 = sem calibração."),
         ]),
         S("1 · Quadrático", [
             F("performance.propulsion.static_thrust_n", "Tração estática T₀ [N]"),

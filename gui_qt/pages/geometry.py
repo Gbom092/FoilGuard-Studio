@@ -28,7 +28,7 @@ SECTION_COLS = [("y", "y [m]"), ("chord", "corda [m]"), ("offset", "recuo [m]"),
                 ("dihedral", "diedro [°]"), ("airfoil", "perfil")]
 CONTROL_COLS = [("name", "comando"), ("hinge_chord", "dobradiça x/c"), ("y_start", "y inicial [m]"),
                 ("y_end", "y final [m]"), ("antisymmetric", "antissim."), ("gain", "ganho"),
-                ("max_deflection", "curso [°]")]
+                ("max_deflection", "curso [°]"), ("up_deflection", "curso p/ cima [°]")]
 
 
 def _num(text: str) -> Optional[float]:
@@ -119,6 +119,12 @@ class GeometryPage(QWidget):
         self.cg_z = g.add("CG z [m]", NumField(0.0, width=80))
         self.empty_mass = g.add("Massa vazia [kg]", NumField(3.0, width=80))
         c.add_layout(g)
+        self.auto_mass = QCheckBox("Atualizar massa e CG quando outra página aplicar uma mudança")
+        self.auto_mass.setToolTip("Endplate, winglet, empenagem ou asa nova: soma só a diferença, com as massas por m² de "
+                                  "Estrutura. Editar as tabelas aqui à mão não muda a massa.")
+        self.auto_mass.setChecked(True)
+        self.auto_mass.toggled.connect(self._auto_mass)
+        c.add(self.auto_mass)
         for w in (self.name, self.cg_x, self.cg_z, self.empty_mass):
             w.editingFinished.connect(self._plane_fields_changed)
         form.addWidget(c)
@@ -232,7 +238,8 @@ class GeometryPage(QWidget):
         c.add_layout(row)
         c.add(hint("Comandos com o mesmo nome defletem juntos, mesmo em superfícies diferentes (elevon nas duas "
                    "semiasas, leme repartido). Positivo = bordo de fuga para baixo (horizontal) ou para a direita "
-                   "(vertical). Ganho negativo inverte o sentido nesta superfície."))
+                   "(vertical). Ganho negativo inverte o sentido nesta superfície. Curso p/ cima só se for diferente "
+                   "do curso para baixo; 0 = igual."))
         form.addWidget(c)
         form.addStretch(1)
 
@@ -298,6 +305,7 @@ class GeometryPage(QWidget):
             self.cg_x.set(p.cg_x)
             self.cg_z.set(p.cg_z)
             self.empty_mass.set(p.empty_mass_kg)
+            self.auto_mass.setChecked(bool(self.app.app_config.structure.mass.auto_update))
             self._fill_fuselage()
             self._fill_gear()
             self.surface_index = min(self.surface_index, max(len(p.surfaces) - 1, 0))
@@ -350,6 +358,9 @@ class GeometryPage(QWidget):
                     it = QTableWidgetItem(v if key == "name" else f"{v:g}")
                 self.controls.setItem(r, c, it)
         self.controls.blockSignals(False)
+
+    def _auto_mass(self, on: bool) -> None:
+        self.app.app_config.structure.mass.auto_update = bool(on)
 
     def _after_edit(self, commit: bool = True) -> None:
         if commit:

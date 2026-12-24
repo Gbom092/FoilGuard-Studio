@@ -110,6 +110,11 @@ class ControlDerivatives:
     cy_delta: float
     max_deflection: float = 25.0
     panels: int = 0
+    up_deflection: float = 0.0
+
+    def limit(self, sign: float) -> float:
+        """Curso no sentido de ``sign`` (positivo: bordo de fuga desce)."""
+        return self.up_deflection if sign < 0 and self.up_deflection > 0 else self.max_deflection
 
     @property
     def per_degree(self) -> Dict[str, float]:
@@ -159,7 +164,8 @@ class ControlDerivatives:
             "Cm por grau": round(degree["Cm_delta"], 5),
             "Cl por grau": round(degree["Cl_delta"], 5),
             "Cn por grau": round(degree["Cn_delta"], 5),
-            "Curso máximo [°]": round(self.max_deflection, 1),
+            "Curso máximo [°]": (round(self.max_deflection, 1) if self.limit(-1) == self.max_deflection else
+                                 f"{self.max_deflection:.1f} para baixo, {self.limit(-1):.1f} para cima"),
             "Painéis movidos": self.panels,
         }
 
@@ -318,6 +324,7 @@ class ControlAnalyzer:
             cy_delta=float((plus.cy - minus.cy) / denominator),
             max_deflection=float(self.mesh.control_limits.get(name, 25.0)),
             panels=int(np.count_nonzero(self.mesh.control_panels(name))),
+            up_deflection=float(self.mesh.control_limits_up.get(name, 0.0)),
         )
 
     # ------------------------------------------------------------------ #
@@ -370,7 +377,7 @@ class ControlAnalyzer:
             deflections[control] = needed
             check = self.solver.solve(alpha_deg, deflections=deflections)
 
-        limit = derivative.max_deflection
+        limit = derivative.limit(needed)
         return TrimSolution(
             control=control,
             alpha=float(alpha_deg),
@@ -571,6 +578,14 @@ def classify_controls(
             "guinada": lambda d: abs(d.cn_delta),
         }[axis]
         roles[key] = max(candidates, key=strength).name
+    if "yaw" not in roles and "roll" in roles:
+        # Leme num endplate de um lado só da asa: a força lateral fica longe do
+        # eixo e rola mais do que guina. Ainda é o leme: guina, em relação ao
+        # que rola, muito mais do que um aileron (0,5 contra 0,1).
+        rest = [d for d in derivatives if d.name not in roles.values() and d.dominant_axis == "rolamento"
+                and abs(d.cn_delta) > 0.3 * abs(d.croll_delta)]
+        if rest:
+            roles["yaw"] = max(rest, key=lambda d: abs(d.cn_delta)).name
     return roles
 
 
